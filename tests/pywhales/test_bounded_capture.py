@@ -27,7 +27,7 @@ from unittest.mock import patch
 import pytest
 
 import pywhales._readiness
-from pywhales import DockerClient
+from pywhales import CancelToken, DockerClient
 from pywhales._archive_deadline import ArchiveDeadline
 from pywhales._capture_pipes import CapturePipes
 from pywhales._observation import (
@@ -49,8 +49,9 @@ from pywhales.exceptions import (
     ObservationTimeout,
 )
 from pywhales.inventory import InspectionPolicy, InventoryRequest, capture_inventory
+from pywhales.telemetry import CompletionRecord, LaunchRecord, TelemetryRecord
 from pywhales.utils import run, stream_stdout_and_stderr
-from tests.pywhales.process_groups import Grandchild, holder
+from tests.pywhales.process_groups import Grandchild, holder, stdin_from
 
 
 def policy(response: int = 1024, argv: int = 65536) -> InspectionPolicy:
@@ -356,14 +357,23 @@ def capture_in_thread(
     *,
     pass_fds: Sequence[int] = (),
     timeout: float | None = None,
+    input: bytes | None = None,
     cancel: Event | None = None,
+    outer_cancel: Event | None = None,
+    observed: bool = True,
 ) -> BackgroundCapture:
     outcome: list[str | BaseException] = []
 
     def capture() -> None:
         try:
-            with observation(policy(), cancel=cancel):
-                outcome.append(run(args, pass_fds=pass_fds, timeout=timeout))
+            with ExitStack() as scopes:
+                if observed:
+                    if outer_cancel is not None:
+                        scopes.enter_context(observation(policy(), cancel=outer_cancel))
+                    scopes.enter_context(observation(policy(), cancel=cancel))
+                outcome.append(
+                    run(args, pass_fds=pass_fds, timeout=timeout, input=input)
+                )
         except BaseException as error:
             outcome.append(error)
 
@@ -476,6 +486,194 @@ def test_cancel_token_keeps_bounded_waits(ready_timeouts: list[float | None]) ->
     assert isinstance(capture.outcome[0], ObservationCancelled)
     assert ready_timeouts
     assert all(timeout is not None and timeout <= 0.05 for timeout in ready_timeouts)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX readiness descriptors")
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("mode", ["outer", "inner", "mixed"])
+def test_cancel_token_wakes_untimed_capture_and_unregisters(
+    mode: str,
+    children: list[subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outer = CancelToken()
+    inner = Event() if mode == "mixed" else CancelToken()
+    entered = Event()
+    timeouts: list[float | None] = []
+    ready = CapturePipes.ready
+
+    def record(self: CapturePipes, timeout: float | None) -> list[tuple[int, int]]:
+        timeouts.append(timeout)
+        entered.set()
+        return ready(self, timeout)
+
+    monkeypatch.setattr(CapturePipes, "ready", record)
+    with (
+        ExitStack() as cleanup,
+        Grandchild() as child,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        capture = capture_in_thread(
+            [sys.executable, "-c", holder("os._exit(0)\n"), *child.argv],
+            pass_fds=child.fds,
+            cancel=inner,
+            outer_cancel=outer,
+        )
+        cleanup.callback(capture.thread.join, 3)
+        child.started()
+        assert entered.wait(timeout=3)
+
+        (inner if mode == "inner" else outer).set()
+        capture.thread.join(timeout=3)
+        assert not capture.thread.is_alive(), "cancellation did not wake the selector"
+        child.assert_gone()
+
+    assert [type(result) for result in capture.outcome] == [ObservationCancelled]
+    assert timeouts
+    if mode == "mixed":
+        assert all(timeout is not None and timeout <= 0.05 for timeout in timeouts)
+    else:
+        assert all(timeout is None for timeout in timeouts)
+    assert not outer._wakers
+    if isinstance(inner, CancelToken):
+        assert not inner._wakers
+    (process,) = children
+    assert_released(process)
+
+
+def assert_idle_drain_outcome(
+    capture: BackgroundCapture,
+    exit_code: int,
+    records: list[TelemetryRecord],
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    """Check the leader's status, output, telemetry and cleanup after an abandonment."""
+    (result,) = capture.outcome
+    if exit_code == 0:
+        assert result == "captured"
+    else:
+        assert isinstance(result, NoSuchContainer)
+        assert result.return_code == exit_code
+        assert result.stdout == "captured"
+        assert result.stderr == "Error: No such container: lost"
+    launch, completion = records
+    assert isinstance(launch, LaunchRecord) and isinstance(completion, CompletionRecord)
+    assert completion.attempt_id == launch.attempt_id
+    assert completion.return_code == exit_code and completion.stop_reason is None
+    assert completion.outcome == ("success" if exit_code == 0 else "failure")
+    (process,) = children
+    assert_released(process)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group and passed fds")
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("exit_code", [0, 17])
+def test_observed_capture_idle_drain_keeps_exit_status_and_output(
+    exit_code: int, children: list[subprocess.Popen[bytes]]
+) -> None:
+    records: list[TelemetryRecord] = []
+    client = DockerClient(
+        client_call=[sys.executable],
+        post_exit_drain_idle_timeout=0.05,
+        telemetry_observer=records.append,
+    )
+    with (
+        ExitStack() as cleanup,
+        Grandchild() as child,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        script = holder(
+            "os.write(1, b'captured')\n"
+            "os.write(2, b'Error: No such container: lost')\n"
+            f"os._exit({exit_code})\n"
+        )
+        capture = capture_in_thread(
+            [*client.docker_cmd, "-c", script, *child.argv],
+            pass_fds=child.fds,
+        )
+        cleanup.callback(capture.thread.join, 3)
+        child.started()
+        capture.thread.join(timeout=3)
+        assert not capture.thread.is_alive(), "idle drain did not end"
+        child.assert_gone()
+
+    assert_idle_drain_outcome(capture, exit_code, records, children)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group and passed fds")
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("exit_code", [0, 17])
+@pytest.mark.parametrize(
+    "branch", ["own_group", "terminal", "terminal_timeout", "terminal_input"]
+)
+def test_unobserved_capture_idle_drain_keeps_exit_status_and_output(
+    branch: Literal["own_group", "terminal", "terminal_timeout", "terminal_input"],
+    exit_code: int,
+    children: list[subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    own_group = branch == "own_group"
+    monkeypatch.setattr("pywhales.utils.isolates", lambda *fds, tty=False: own_group)
+    records: list[TelemetryRecord] = []
+    client = DockerClient(
+        client_call=[sys.executable],
+        post_exit_drain_idle_timeout=0.05,
+        telemetry_observer=records.append,
+    )
+    with ExitStack() as cleanup, Grandchild() as child:
+        script = holder(
+            "os.write(1, b'captured')\n"
+            "os.write(2, b'Error: No such container: lost')\n"
+            f"os._exit({exit_code})\n"
+        )
+        capture = capture_in_thread(
+            [*client.docker_cmd, "-c", script, *child.argv],
+            pass_fds=child.fds,
+            timeout=30 if branch == "terminal_timeout" else None,
+            input=b"go" if branch == "terminal_input" else None,
+            observed=False,
+        )
+        cleanup.callback(capture.thread.join, 3)
+        child.started()
+        capture.thread.join(timeout=3)
+        assert not capture.thread.is_alive(), "idle drain did not end"
+        if own_group:
+            child.assert_gone()
+        else:
+            child.assert_alive()
+
+    assert_idle_drain_outcome(capture, exit_code, records, children)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group and passed fds")
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("scoped", [False, True])
+def test_idle_bound_leaves_descendant_alive_when_pipes_reach_eof(scoped: bool) -> None:
+    client = DockerClient(
+        client_call=[sys.executable], post_exit_drain_idle_timeout=1e-100
+    )
+    with (
+        ExitStack() as scopes,
+        Grandchild() as child,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        if scoped:
+            scopes.enter_context(observation(policy()))
+        result = run(
+            [
+                *client.docker_cmd,
+                "-c",
+                holder("os.write(1, b'done')\nos._exit(0)\n", holds_output=False),
+                *child.argv,
+            ],
+            pass_fds=child.fds,
+        )
+        assert result == "done"
+        child.started()
+        child.assert_alive()
 
 
 def test_capture_helper_start_failure_unwinds_child_and_pipes(

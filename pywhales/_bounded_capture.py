@@ -3,14 +3,21 @@
 import os
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from functools import partial
 from time import monotonic
 
 from pywhales._capture_pipes import CapturePipes
 from pywhales._execution_policy import ExecutionPolicy
-from pywhales._observation import ObservationState, check_observation
+from pywhales._observation import (
+    ObservationState,
+    cancel_wakeups,
+    check_observation,
+    needs_cancel_poll,
+)
 from pywhales._readiness import (
     CANCEL_CHECK,
+    WakeLatch,
     await_exit,
     isolates,
     kill_launch,
@@ -131,19 +138,37 @@ def bounded_capture(
     stdout = bytearray()
     stderr = bytearray()
     read_bytes = {process.stdout.fileno(): 0, process.stderr.fileno(): 0}
+    cancel_tokens = observation.cancel_tokens
+    poll_cancel = needs_cancel_poll(cancel_tokens)
+    idle_timeout = policy.post_exit_drain_idle_timeout
     completed = False
     try:
         buffers = {process.stdout.fileno(): stdout, process.stderr.fileno(): stderr}
         with (
             watch_exit(process, reservation.release) as exited,
-            CapturePipes((process.stdout, process.stderr), exited) as pipes,
-            StdinPump(process, input, telemetry, observation=observation),
+            ExitStack() as wait_resources,
         ):
+            cancel_wake = None
+            if cancel_tokens and not poll_cancel and os.name != "nt":
+                cancel_wake = WakeLatch()
+                wait_resources.callback(cancel_wake.close)
+                wait_resources.enter_context(
+                    cancel_wakeups(cancel_tokens, cancel_wake.set)
+                )
+            pipes = wait_resources.enter_context(
+                CapturePipes((process.stdout, process.stderr), exited, cancel_wake)
+            )
+            wait_resources.enter_context(
+                StdinPump(process, input, telemetry, observation=observation)
+            )
             while True:
-                if any(token.is_set() for token in observation.cancel_tokens):
+                if cancel_wake is not None and cancel_wake.is_set():
+                    cancel_wake.clear()
+                if any(token.is_set() for token in cancel_tokens):
                     raise ObservationCancelled()
                 now = monotonic()
-                if exited.is_set():
+                post_exit = exited.is_set()
+                if post_exit:
                     # A natural exit ends the selected timeout; scopes still apply.
                     deadline = None
                 if (
@@ -162,18 +187,26 @@ def bounded_capture(
                         raw_diagnostics=policy.raw_diagnostics,
                     ) from None
                 check_observation(observation)
-                if not pipes and exited.is_set():
+                if not pipes and post_exit:
                     break
-                # Wait for pipe data or child exit; only a deadline or a cancel
-                # token (a plain Event that cannot wake the wait) bounds it.
                 wait = None
+                idle_expired = False
+                if idle_timeout is not None and post_exit:
+                    wait = max(0.0, pipes.idle_remaining(now, idle_timeout))
+                    idle_expired = wait == 0
+                # Only deadlines, idle draining, and plain events need timers.
                 for end in (deadline, observation.deadline):
                     if end is not None:
                         remaining = max(0, end - now)
                         wait = remaining if wait is None else min(wait, remaining)
-                if observation.cancel_tokens:
+                if poll_cancel:
                     wait = CANCEL_CHECK if wait is None else min(wait, CANCEL_CHECK)
-                for fd, available in pipes.ready(wait):
+                reads = pipes.ready(wait)
+                if idle_expired and not reads:
+                    # Give pending bytes and EOF a chance before signalling.
+                    kill_launch(process)
+                    break
+                for fd, available in reads:
                     if available == 0:
                         pipes.discard(fd)
                         continue
@@ -185,6 +218,8 @@ def bounded_capture(
                     read_bytes[fd] += len(chunk)
                     if chunk:
                         observation.charge_response(len(chunk))
+                        if idle_timeout is not None:
+                            pipes.note_data()
                     if not chunk:
                         pipes.discard(fd)
                     elif len(chunk) > remaining:
