@@ -1320,8 +1320,10 @@ class BuildxCLI(DockerCLICaller):
                 unchanged.
 
         Returns:
-            A builder handle using the originating client configuration. Using
-            it as a context manager removes the builder on exit. `None` when
+            A builder handle keyed by the name Buildx printed, using the
+            originating client configuration, with no listing: its first
+            property read or `reload()` lists the builders. Using it as a
+            context manager removes the builder on exit. `None` when
             `leave=True`, because Buildx then prints nothing to identify a
             builder.
         """
@@ -1353,7 +1355,7 @@ class BuildxCLI(DockerCLICaller):
         output = run(full_cmd)
         if leave:
             return None
-        return Builder(self.client_config, output)
+        return Builder(self.client_config, output, is_immutable_id=True)
 
     @overload
     def disk_usage(

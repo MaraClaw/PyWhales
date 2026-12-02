@@ -578,6 +578,19 @@ def test_create_node_and_status_timeout(
     ]
 
 
+def test_create_returns_the_printed_name_without_listing_builders(
+    tmp_path: Path,
+) -> None:
+    client, log = make_fake_cli(tmp_path, _create_rules("made"))
+    builder = client.buildx.create(name="made")
+    assert isinstance(builder, Builder)
+    assert builder.name == "made"
+    assert "<not loaded>" in repr(builder)
+    assert calls(log) == [["buildx", "create", "--name", "made"]]
+    assert builder.driver == "docker"
+    assert calls(log)[1:] == [["buildx", "ls", "--format", "{{json . }}"]]
+
+
 def test_create_leave_returns_none_and_never_looks_a_builder_up(
     tmp_path: Path,
 ) -> None:
