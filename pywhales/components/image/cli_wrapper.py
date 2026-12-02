@@ -669,7 +669,9 @@ class ImageCLI(DockerCLICaller):
             platform: Set platform if server is multi-platform capable
 
         Returns:
-            The imported image, inspected using the originating configuration.
+            The imported image, keyed by the image ID Docker printed, using the
+            originating configuration. No lookup runs: its first property read
+            or `reload()` inspects it.
         """
         if tag is not None:
             validate_operands(tag)
@@ -680,7 +682,7 @@ class ImageCLI(DockerCLICaller):
         full_cmd.append(source)
         if tag is not None:
             full_cmd.append(tag)
-        return Image(self.client_config, run(full_cmd))
+        return Image(self.client_config, run(full_cmd), is_immutable_id=True)
 
     @overload
     def inspect(self, x: str, *, platform: None = None) -> Image: ...
@@ -1298,7 +1300,11 @@ class ImageCLI(DockerCLICaller):
 
         Returns:
             One image for a string, or an ordered list for iterable input when
-            `stream_logs=False`, even for one unique reference. With streaming,
+            `stream_logs=False`, even for one unique reference. A string or one
+            unique reference resolves its handle by its own inspection; several
+            unique references resolve every handle with one batch inspection,
+            checked against each requested reference and seeded onto the
+            handles in request order. With streaming,
             return an owned stream of `(image_reference, bytes)` progress records,
             without global ordering across images or stdout/stderr. Empty
             iterable input returns `[]`, or a closeable empty stream when streaming.
@@ -1314,6 +1320,8 @@ class ImageCLI(DockerCLICaller):
                 digest; this is raised before any CLI is resolved.
                 An operand starts with `-`.
             DockerException: A transfer or subsequent image inspection fails.
+            ParsingError: The batch inspection of several references cannot be
+                matched to the requested references.
             DockerTimeout: A transfer subprocess exceeds its own deadline; it is
                 killed and reaped without undoing the pull or guaranteeing that
                 daemon-side work stops.
@@ -1419,7 +1427,7 @@ class ImageCLI(DockerCLICaller):
                 )
 
             map_in_contexts(pull_one, image_names)
-            return [Image(self.client_config, image_name) for image_name in image_names]
+            return self.inspect(image_names)
 
     def _pull_multiple_tags_stream(
         self,

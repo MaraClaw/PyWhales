@@ -6,6 +6,7 @@ Every case runs a recording Python script as the Docker CLI, so no daemon is use
 import json
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -269,6 +270,93 @@ def test_pull_without_new_options_keeps_its_argv(tmp_path: Path) -> None:
         "--platform=linux/arm64",
         "alpine",
     ]
+
+
+_SINGLE_REFERENCE_PULLS: dict[str, Callable[[DockerClient], list[Image]]] = {
+    "string": lambda client: [client.image.pull("alpine", quiet=True)],
+    "single_item_list": lambda client: client.image.pull(["alpine"], quiet=True),
+}
+
+
+@pytest.mark.parametrize(
+    "pull", _SINGLE_REFERENCE_PULLS.values(), ids=list(_SINGLE_REFERENCE_PULLS)
+)
+def test_single_reference_pull_still_resolves_its_tag_to_an_id(
+    tmp_path: Path, pull: Callable[[DockerClient], list[Image]]
+) -> None:
+    client, log = make_fake_cli(tmp_path, _inspect_rules("alpine"))
+    (image,) = pull(client)
+    assert str(image) == f"sha256:{1:064x}"
+    assert calls(log) == [
+        ["image", "pull", "--quiet", "alpine"],
+        ["image", "inspect", "alpine"],
+    ]
+
+
+def test_multi_reference_pull_resolves_every_handle_with_one_batch_inspect(
+    tmp_path: Path,
+) -> None:
+    tag, digest, other = "app:1", f"app@sha256:{'d' * 64}", "other"
+    shared_id, other_id = f"sha256:{1:064x}", f"sha256:{2:064x}"
+    shared = {"Id": shared_id, "RepoTags": [tag], "RepoDigests": [digest]}
+    snapshots = [shared, shared, {"Id": other_id, "RepoTags": ["other:latest"]}]
+    client, log = make_fake_cli(
+        tmp_path,
+        [
+            Rule(match=("image", "inspect", shared_id), stdout=json.dumps([shared])),
+            Rule(
+                match=("image", "inspect", tag, digest, other),
+                stdout=json.dumps(snapshots),
+            ),
+        ],
+    )
+    images = client.image.pull([tag, digest, other, tag], quiet=True)
+    assert sorted(calls(log)[:-1]) == sorted(
+        ["image", "pull", "--quiet", reference] for reference in (tag, digest, other)
+    )
+    assert calls(log)[-1] == ["image", "inspect", tag, digest, other]
+    assert len(calls(log)) == 4
+    assert [str(image) for image in images] == [shared_id, shared_id, other_id]
+    assert images[0] == images[1]
+    with patch("pywhales.client_config.CACHE_VALIDITY_PERIOD", 3600):
+        assert images[0].repo_tags == [tag]
+        assert images[2].repo_tags == ["other:latest"]
+    assert len(calls(log)) == 4
+    images[1].reload()
+    assert calls(log)[4:] == [["image", "inspect", shared_id]]
+
+
+def test_multi_reference_pull_rejects_a_snapshot_for_another_reference(
+    tmp_path: Path,
+) -> None:
+    snapshots = [
+        {"Id": f"sha256:{1:064x}", "RepoTags": ["one:latest"]},
+        {"Id": f"sha256:{2:064x}", "RepoTags": ["three:latest"]},
+    ]
+    client, _ = make_fake_cli(
+        tmp_path,
+        [Rule(match=("image", "inspect", "one", "two"), stdout=json.dumps(snapshots))],
+    )
+    with pytest.raises(ParsingError):
+        client.image.pull(["one", "two"], quiet=True)
+
+
+def test_import_returns_the_printed_image_id_without_inspecting(tmp_path: Path) -> None:
+    client, log = make_fake_cli(
+        tmp_path,
+        [
+            Rule(match=("image", "import"), stdout=f"{ALPINE_ID}\n"),
+            Rule(
+                match=("image", "inspect"),
+                stdout=json.dumps([{"Id": ALPINE_ID, "RepoTags": ["fs:1"]}]),
+            ),
+        ],
+    )
+    image = client.image.import_("/src.tar", "fs:1")
+    assert str(image) == ALPINE_ID
+    assert calls(log) == [["image", "import", "/src.tar", "fs:1"]]
+    assert image.repo_tags == ["fs:1"]
+    assert calls(log)[1:] == [["image", "inspect", ALPINE_ID]]
 
 
 def test_pull_all_tags_returns_none_after_one_repository_pull(tmp_path: Path) -> None:

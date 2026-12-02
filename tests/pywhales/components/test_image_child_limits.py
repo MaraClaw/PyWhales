@@ -270,10 +270,11 @@ def test_public_transfers_fit_the_observation_child_limit(
 
     image = DockerClient().image
     single = blocking if mode == "blocking" else streaming
+    # The pull batch-inspects instead of building an Image per reference, so only
+    # that inspect is patched.
     with (
         patch.object(ImageCLI, f"_{operation}_single_tag", new=single),
         patch.object(ImageCLI, "inspect", return_value=[]),
-        patch("pywhales.components.image.cli_wrapper.Image"),
         observation(child_policy(2)),
     ):
         result = (image.pull if operation == "pull" else image.push)(
