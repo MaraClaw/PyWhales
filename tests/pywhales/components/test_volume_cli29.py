@@ -210,6 +210,17 @@ def test_update_releases_the_pin_of_a_hydrated_handle(
     ]
 
 
+def test_create_returns_the_printed_name_without_inspecting(tmp_path: Path) -> None:
+    client, log = make_fake_cli(
+        tmp_path, [Rule(match=("create",), stdout="vol\n"), INSPECT_RULE]
+    )
+    volume = client.volume.create(labels={"k": "v"})
+    assert str(volume) == "vol"
+    assert calls(log) == [["volume", "create", "--label", "k=v"]]
+    assert volume.driver == "local"
+    assert calls(log)[1:] == [["volume", "inspect", "vol"]]
+
+
 def test_copy_mounts_a_quoted_volume_instead_of_a_bind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

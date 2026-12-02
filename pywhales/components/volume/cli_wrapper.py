@@ -242,7 +242,7 @@ class VolumeCLI(DockerCLICaller):
         topology_preferred: Iterable[str] = (),
         topology_required: Iterable[str] = (),
     ) -> Volume:
-        """Create and inspect a Docker volume.
+        """Create a Docker volume.
 
         Any of the keyword-only options makes Docker create a Swarm cluster
         volume, which needs a Swarm manager and a cluster volume plugin.
@@ -272,7 +272,8 @@ class VolumeCLI(DockerCLICaller):
                 the same form as `topology_preferred`.
 
         Returns:
-            An inspected handle to the volume Docker created or returned.
+            A handle keyed by the volume name Docker printed, with no lookup:
+            its first property read or `reload()` inspects the volume.
 
         Raises:
             ValueError: `volume_name` starts with `-`. Nothing is launched.
@@ -300,7 +301,7 @@ class VolumeCLI(DockerCLICaller):
         if volume_name is not None:
             full_cmd.append(volume_name)
 
-        return Volume(self.client_config, run(full_cmd))
+        return Volume(self.client_config, run(full_cmd), is_immutable_id=True)
 
     @overload
     def inspect(self, x: str) -> Volume: ...
@@ -522,8 +523,8 @@ class VolumeCLI(DockerCLICaller):
             labels: Destination metadata labels; the default adds none.
             options: Destination driver options; the default adds none.
             timeout: Positive finite seconds per local CLI launch across the
-                destination creation and inspection and both copies, or `None`
-                to inherit the configured default. Validated before any launch.
+                destination creation and both copies, or `None` to inherit
+                the configured default. Validated before any launch.
 
         Returns:
             The destination volume handle after both copies complete.
