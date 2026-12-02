@@ -57,6 +57,49 @@ def test_capture_cap_config_equality_and_precedence() -> None:
     assert client.client_config is config
 
 
+@pytest.mark.parametrize(
+    "timeout", [True, False, 0, -1, float("inf"), float("nan"), "2", 10**400]
+)
+def test_post_exit_idle_bound_rejects_invalid_seconds(timeout: float) -> None:
+    with pytest.raises(ValueError, match="post_exit_drain_idle_timeout"):
+        ClientConfig(post_exit_drain_idle_timeout=timeout)
+
+
+@pytest.mark.parametrize("cap", [False, True, 0, -2, 1.5, "secret", b"secret"])
+def test_stream_stderr_retention_rejects_invalid_byte_limits(cap: int) -> None:
+    with pytest.raises(ValueError, match="stream_stderr_retention_bytes"):
+        ClientConfig(stream_stderr_retention_bytes=cap)
+
+
+def test_drain_and_stderr_settings_are_snapshotted_per_launch() -> None:
+    config = ClientConfig(
+        client_call=[sys.executable],
+        post_exit_drain_idle_timeout=2.5,
+        stream_stderr_retention_bytes=32,
+    )
+    command = config.docker_cmd
+    before = get_execution_policy(command)
+
+    config.post_exit_drain_idle_timeout = None
+    config.stream_stderr_retention_bytes = 64
+    after = get_execution_policy(command)
+
+    assert (
+        before.post_exit_drain_idle_timeout,
+        before.stream_stderr_retention_bytes,
+    ) == (
+        2.5,
+        32,
+    )
+    assert (
+        after.post_exit_drain_idle_timeout,
+        after.stream_stderr_retention_bytes,
+    ) == (
+        None,
+        64,
+    )
+
+
 def test_capture_cap_is_snapshotted_before_child_input() -> None:
     client = DockerClient(client_call=[sys.executable], max_captured_output_bytes=3)
     command = [
