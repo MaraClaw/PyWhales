@@ -160,7 +160,8 @@ def test_launch_timeout_clock_is_unchanged_after_queue_wait() -> None:
         active.set()
         assert release.wait(3)
 
-    wait = owner._condition.wait
+    waiting = owner.request(pressure, queue_timeout=2000)
+    wait = waiting._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
@@ -184,10 +185,8 @@ def test_launch_timeout_clock_is_unchanged_after_queue_wait() -> None:
         first = executor.submit(owner.request(pressure).call, hold)
         try:
             assert active.wait(3)
-            with patch.object(owner._condition, "wait", side_effect=signal_wait):
-                second = executor.submit(
-                    owner.request(pressure, queue_timeout=2000).stream, factory
-                )
+            with patch.object(waiting._ticket.wake, "wait", side_effect=signal_wait):
+                second = executor.submit(waiting.stream, factory)
                 assert queued.wait(3)
                 release.set()
                 stream = second.result(3)

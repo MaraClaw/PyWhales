@@ -75,7 +75,7 @@ def test_queue_timeout_decides_once_before_any_work(queued: bool) -> None:
             "pywhales.admission._owner.monotonic",
             side_effect=[100, 100, 101] if queued else [100, 101],
         ),
-        patch.object(owner._condition, "wait", return_value=True),
+        patch.object(request._ticket.wake, "wait", return_value=True),
         pytest.raises(AdmissionQueueTimeout),
     ):
         request.call(lambda: pytest.fail("timed-out work ran"))
@@ -197,7 +197,8 @@ def test_queued_grant_commits_once_after_release_and_before_work() -> None:
     )
     stream = owner.request(pressure).stream(lambda: nullcontext(iter(())))
     queued = Event()
-    wait = owner._condition.wait
+    request = owner.request(pressure)
+    wait = request._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
@@ -209,9 +210,9 @@ def test_queued_grant_commits_once_after_release_and_before_work() -> None:
 
     with (
         ThreadPoolExecutor(1) as executor,
-        patch.object(owner._condition, "wait", side_effect=signal_wait),
+        patch.object(request._ticket.wake, "wait", side_effect=signal_wait),
     ):
-        result = executor.submit(owner.request(pressure).call, work)
+        result = executor.submit(request.call, work)
         try:
             assert queued.wait(3)
             stream.close()

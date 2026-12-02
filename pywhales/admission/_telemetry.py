@@ -61,9 +61,9 @@ def close_pending(owner: AdmissionOwner) -> None:
                 record = commit(ticket, "closed")
                 if record is not None:
                     records.append(record)
+                ticket.wake.notify()
             bucket.pending.clear()
             bucket.pending_demand = 0
-        owner._condition.notify_all()
     if owner._telemetry_observer is not None:
         for record in records:
             deliver(owner._telemetry_observer, record)

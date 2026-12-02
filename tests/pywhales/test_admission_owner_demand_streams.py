@@ -11,6 +11,7 @@ from pywhales.admission import (
     AdmissionCancelled,
     AdmissionOwner,
     AdmissionRejected,
+    AdmissionRequest,
     ClassLimit,
     EndpointIdentity,
     PressureClass,
@@ -64,15 +65,15 @@ def owner_of(
 
 
 @contextmanager
-def queued_signal(owner: AdmissionOwner) -> Generator[Event]:
+def queued_signal(request: AdmissionRequest) -> Generator[Event]:
     queued = Event()
-    wait = owner._condition.wait
+    wait = request._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
         return wait(timeout)
 
-    with patch.object(owner._condition, "wait", side_effect=signal_wait):
+    with patch.object(request._ticket.wake, "wait", side_effect=signal_wait):
         yield queued
 
 
@@ -179,19 +180,19 @@ def test_waiting_grant_cancel_and_close_each_emit_exactly_once() -> None:
     granted, cancelled, closed = (owner.request(SECOND) for _ in range(3))
     try:
         with ThreadPoolExecutor(1) as executor:
-            with queued_signal(owner) as queued:
+            with queued_signal(granted) as queued:
                 result = executor.submit(granted.call, lambda: 8)
                 assert queued.wait(3)
             holder.close()
             assert result.result(3) == 8
             holder = owner.request(FIRST).stream(lambda: nullcontext(iter(())))
-            with queued_signal(owner) as queued:
+            with queued_signal(cancelled) as queued:
                 doomed = executor.submit(cancelled.call, lambda: pytest.fail("ran"))
                 assert queued.wait(3)
             assert cancelled.cancel()
             with pytest.raises(AdmissionCancelled):
                 doomed.result(3)
-            with queued_signal(owner) as queued:
+            with queued_signal(closed) as queued:
                 shut = executor.submit(closed.call, lambda: pytest.fail("ran"))
                 assert queued.wait(3)
             owner.close()

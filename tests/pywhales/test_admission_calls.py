@@ -110,25 +110,27 @@ def test_fifo_queue_is_bounded_and_dormant_handles_are_not_registered() -> None:
     first, output = _spawn(lambda: owner.request(pressure).call(held))
     workers: list[Thread] = []
     results: list[Queue[int | BaseException]] = []
-    wait = owner._condition.wait
     try:
         assert first_active.wait(3)
         for number in range(2):
             queued = Event()
+            request = owner.request(pressure)
 
             def signal_wait(
-                timeout: float | None = None, signal: Event = queued
+                timeout: float | None = None,
+                signal: Event = queued,
+                wait_for: Callable[[float | None], bool] = request._ticket.wake.wait,
             ) -> bool:
                 signal.set()
-                return wait(timeout)
+                return wait_for(timeout)
 
             def record(value: int = number) -> int:
                 order.append(value)
                 return value
 
-            with patch.object(owner._condition, "wait", side_effect=signal_wait):
+            with patch.object(request._ticket.wake, "wait", side_effect=signal_wait):
                 thread, result = _spawn(
-                    lambda operation=record: owner.request(pressure).call(operation)
+                    lambda operation=record, pending=request: pending.call(operation)
                 )
                 workers.append(thread)
                 results.append(result)
@@ -168,7 +170,7 @@ def test_queued_cancel_removes_ticket_and_invokes_zero_work() -> None:
         assert release.wait(3)
 
     first, first_output = _spawn(lambda: owner.request(pressure).call(held))
-    wait = owner._condition.wait
+    wait = request._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
@@ -177,7 +179,7 @@ def test_queued_cancel_removes_ticket_and_invokes_zero_work() -> None:
     calls: list[str] = []
     try:
         assert active.wait(3)
-        with patch.object(owner._condition, "wait", side_effect=signal_wait):
+        with patch.object(request._ticket.wake, "wait", side_effect=signal_wait):
             second, second_output = _spawn(
                 lambda: request.call(lambda: calls.append("preflight"))
             )
@@ -210,7 +212,7 @@ def test_queue_deadline_precedes_grant_at_release_boundary() -> None:
 
     with (
         patch("pywhales.admission._owner.monotonic", side_effect=[100, 100, 101]),
-        patch.object(owner._condition, "wait", side_effect=release_at_expiry),
+        patch.object(request._ticket.wake, "wait", side_effect=release_at_expiry),
         pytest.raises(AdmissionQueueTimeout),
     ):
         request.call(lambda: calls.append("preflight"))

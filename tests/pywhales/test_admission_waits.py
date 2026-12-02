@@ -30,7 +30,7 @@ def test_interrupted_pending_wait_is_terminal_and_records_once() -> None:
     request = owner.request(pressure)
     error = KeyboardInterrupt()
     with (
-        patch.object(owner._condition, "wait", side_effect=error),
+        patch.object(request._ticket.wake, "wait", side_effect=error),
         pytest.raises(KeyboardInterrupt) as raised,
     ):
         request.call(lambda: None)
@@ -57,7 +57,7 @@ def test_large_finite_queue_timeout_respects_platform_wait_limit() -> None:
         raise KeyboardInterrupt
 
     with (
-        patch.object(owner._condition, "wait", side_effect=interrupt),
+        patch.object(request._ticket.wake, "wait", side_effect=interrupt),
         pytest.raises(KeyboardInterrupt),
     ):
         request.call(lambda: None)
@@ -205,7 +205,7 @@ def test_close_and_queue_deadline_preserve_first_terminal_outcome(
 
     with (
         patch("pywhales.admission._owner.monotonic", side_effect=[100, 100, 101]),
-        patch.object(owner._condition, "wait", side_effect=wake),
+        patch.object(request._ticket.wake, "wait", side_effect=wake),
         pytest.raises(
             AdmissionRejected if close_first else AdmissionQueueTimeout
         ) as raised,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
+from threading import Condition
 from typing import TYPE_CHECKING
 
 from ._contracts import validate_demand
@@ -31,7 +32,7 @@ class AdmissionRequest:
         self._owner = owner
         self._bucket = bucket
         self._timeout = timeout
-        self._ticket = Ticket(demand=demand)
+        self._ticket = Ticket(Condition(owner._lock), demand=demand)
 
     def try_resize(self, demand: int) -> bool:
         """Atomically try to replace this active reservation without waiting.

@@ -63,7 +63,7 @@ def test_pending_decision_during_stream_close_releases_all_locks_before_observer
             return True
 
     queued = Event()
-    wait = owner._condition.wait
+    wait = request._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
@@ -72,7 +72,7 @@ def test_pending_decision_during_stream_close_releases_all_locks_before_observer
     with (
         ThreadPoolExecutor(1) as prober,
         ThreadPoolExecutor(2) as workers,
-        patch.object(owner._condition, "wait", side_effect=signal_wait),
+        patch.object(request._ticket.wake, "wait", side_effect=signal_wait),
     ):
         pending = workers.submit(request.call, lambda: pytest.fail("rejected work ran"))
         try:

@@ -1,5 +1,6 @@
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from threading import Barrier, Event
 from unittest.mock import patch
 
@@ -16,6 +17,25 @@ from pywhales.admission import (
     PressureClass,
     RejectionReason,
 )
+
+
+@contextmanager
+def queued_signal(*requests: AdmissionRequest) -> Generator[Event]:
+    queued = Event()
+    with ExitStack() as patches:
+        for request in requests:
+
+            def signal_wait(
+                timeout: float | None = None,
+                wait_for: Callable[[float | None], bool] = request._ticket.wake.wait,
+            ) -> bool:
+                queued.set()
+                return wait_for(timeout)
+
+            patches.enter_context(
+                patch.object(request._ticket.wake, "wait", side_effect=signal_wait)
+            )
+        yield queued
 
 
 @pytest.mark.parametrize("capacity", [None, 0, 1])
@@ -50,12 +70,8 @@ def test_exact_fit_queue_rejects_overflow_and_reuses_cancelled_demand(
         {pressure: ClassLimit(1, 3, demand_capacity=10, pending_demand_capacity=5)},
     )
     stream = owner.request(pressure, demand=4).stream(lambda: nullcontext(iter(())))
-    queued = Event()
-    wait = owner._condition.wait
-
-    def signal_wait(timeout: float | None = None) -> bool:
-        queued.set()
-        return wait(timeout)
+    request = owner.request(pressure, demand=5)
+    replacement_request = owner.request(pressure, demand=5)
 
     def work(request: AdmissionRequest) -> int:
         if streaming:
@@ -65,10 +81,9 @@ def test_exact_fit_queue_rejects_overflow_and_reuses_cancelled_demand(
 
     with (
         ThreadPoolExecutor(1) as executor,
-        patch.object(owner._condition, "wait", side_effect=signal_wait),
+        queued_signal(request, replacement_request) as queued,
     ):
         try:
-            request = owner.request(pressure, demand=5)
             result = executor.submit(work, request)
             assert queued.wait(3)
             assert owner.snapshot().classes[0].demand == DemandSnapshot(4, 5, 4, 5)
@@ -87,7 +102,7 @@ def test_exact_fit_queue_rejects_overflow_and_reuses_cancelled_demand(
                 result.result(3)
             assert owner.snapshot().classes[0].demand == DemandSnapshot(4, 0, 4, 5)
             queued.clear()
-            replacement = executor.submit(work, owner.request(pressure, demand=5))
+            replacement = executor.submit(work, replacement_request)
             assert queued.wait(3)
             stream.close()
             assert replacement.result(3) == 9
@@ -111,19 +126,13 @@ def test_competing_enqueues_atomically_share_one_pending_demand_budget() -> None
         {pressure: ClassLimit(3, 3, demand_capacity=10, pending_demand_capacity=3)},
     )
     stream = owner.request(pressure, demand=8).stream(lambda: nullcontext(iter(())))
-    start, queued, refused = Barrier(3), Event(), Event()
-    wait = owner._condition.wait
+    requests = [owner.request(pressure, demand=3) for _ in range(2)]
+    start, refused = Barrier(3), Event()
 
-    def signal_wait(timeout: float | None = None) -> bool:
-        queued.set()
-        return wait(timeout)
-
-    def compete() -> RejectionReason:
+    def compete(request: AdmissionRequest) -> RejectionReason:
         start.wait(3)
         try:
-            owner.request(pressure, demand=3).call(
-                lambda: pytest.fail("ungranted work ran")
-            )
+            request.call(lambda: pytest.fail("ungranted work ran"))
         except AdmissionRejected as error:
             refused.set()
             return error.reason
@@ -131,9 +140,9 @@ def test_competing_enqueues_atomically_share_one_pending_demand_budget() -> None
 
     with (
         ThreadPoolExecutor(2) as executor,
-        patch.object(owner._condition, "wait", side_effect=signal_wait),
+        queued_signal(*requests) as queued,
     ):
-        results = [executor.submit(compete) for _ in range(2)]
+        results = [executor.submit(compete, request) for request in requests]
         try:
             start.wait(3)
             assert queued.wait(3) and refused.wait(3)

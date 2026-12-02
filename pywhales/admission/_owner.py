@@ -1,8 +1,9 @@
 """Bounded synchronous FIFO admission independent of SDK execution."""
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from itertools import count
 from sys import float_info
-from threading import TIMEOUT_MAX, Condition
+from threading import TIMEOUT_MAX, Condition, RLock
 from time import monotonic
 from typing import assert_never
 
@@ -26,6 +27,7 @@ from ._errors import (
     AdmissionRejected,
     RejectionReason,
 )
+from ._grants import can_grant, owner_room, wake_heads
 from ._guard import check_reentry
 from ._request import AdmissionRequest
 from ._state import Bucket, Outcome
@@ -49,6 +51,7 @@ class AdmissionOwner:
         telemetry_observer: TelemetryObserver | None = None,
         owner_pending_demand_capacity: int | None = None,
         owner_demand_capacity: int | None = None,
+        fair_owner_demand: bool = False,
     ) -> None:
         """Copy limits and optionally observe payload-free admission decisions.
 
@@ -67,6 +70,13 @@ class AdmissionOwner:
                 limits for grants, queued grants and resize growth. While it is
                 set, growth also yields to pending work in any class. Requests
                 with demand above it are rejected up front. None is unbounded.
+            fair_owner_demand: With owner_demand_capacity set, grant owner demand,
+                on the fast path or to a queued head, only if every older head of
+                another class that is waiting just for owner demand still fits
+                afterwards. A refused request follows its saturation policy
+                (REJECT reports owner_demand_full) and heads blocked on their own
+                class reserve nothing. Off by default, and without effect while
+                owner_demand_capacity is None.
 
         Raises:
             ValueError: If limits is empty or an owner capacity is invalid.
@@ -86,11 +96,16 @@ class AdmissionOwner:
             )
         self._endpoint = endpoint
         self._buckets = {pressure: Bucket(limit) for pressure, limit in limits.items()}
-        self._condition = Condition()
+        self._lock = RLock()
+        self._condition = Condition(self._lock)
+        self._arrivals = count()
         self._closed = False
         self._telemetry_observer = telemetry_observer
         self._owner_pending_demand_capacity = owner_pending_demand_capacity
         self._owner_demand_capacity = owner_demand_capacity
+        self._fair_owner_demand = (
+            fair_owner_demand and owner_demand_capacity is not None
+        )
 
     def close(self) -> None:
         """Permanently reject new admission and wake all pending callers.
@@ -213,6 +228,7 @@ class AdmissionOwner:
         ticket, bucket = request._ticket, request._bucket
         deadline = None if request._timeout is None else monotonic() + request._timeout
         with acquisition(self, ticket):
+            ticket.arrival = next(self._arrivals)
             if self._closed:
                 ticket.done = True
                 bucket.record(Outcome.REJECTED_CLOSED)
@@ -223,12 +239,8 @@ class AdmissionOwner:
                 ticket.done = True
                 bucket.record(Outcome.FAILED)
                 raise
-            class_ready = (
-                bucket.active < bucket.limit.active
-                and bucket.fits(ticket.demand)
-                and not bucket.pending
-            )
-            if class_ready and self._owner_fits(ticket.demand):
+            class_ready = not bucket.pending and bucket.admits(ticket.demand)
+            if class_ready and owner_room(self, bucket, ticket):
                 if deadline is not None and monotonic() >= deadline:
                     ticket.done = True
                     bucket.record(Outcome.QUEUE_TIMED_OUT)
@@ -270,6 +282,7 @@ class AdmissionOwner:
                 case unreachable:
                     assert_never(unreachable)
             bucket.enqueue(ticket)
+            waited = False
             try:
                 while True:
                     if ticket.cancelled:
@@ -281,25 +294,23 @@ class AdmissionOwner:
                         ticket.done = True
                         bucket.record(Outcome.QUEUE_TIMED_OUT)
                         raise AdmissionQueueTimeout()
-                    if (
-                        bucket.pending[0] is ticket
-                        and bucket.active < bucket.limit.active
-                        and bucket.fits(ticket.demand)
-                        and self._owner_fits(ticket.demand)
-                    ):
+                    if bucket.head is ticket and can_grant(self, bucket, ticket):
                         bucket.reserve(ticket)
                         return
-                    self._condition.wait(
+                    if waited:
+                        wake_heads(self)
+                    ticket.wake.wait(
                         None if remaining is None else min(remaining, TIMEOUT_MAX)
                     )
+                    waited = True
             except BaseException:
                 if not ticket.done:
                     ticket.done = True
                     bucket.record(Outcome.FAILED)
                 raise
             finally:
-                bucket.dequeue(ticket)
-                self._condition.notify_all()
+                if bucket.dequeue(ticket):
+                    wake_heads(self)
 
     def _try_resize(self, request: AdmissionRequest, demand: int) -> bool:
         with self._condition:
@@ -320,7 +331,7 @@ class AdmissionOwner:
                 return False
             bucket.resize(ticket, demand)
             if delta < 0:
-                self._condition.notify_all()
+                wake_heads(self)
             return True
 
     def _begin_close(self, request: AdmissionRequest) -> None:
@@ -337,8 +348,10 @@ class AdmissionOwner:
             ticket.done = True
             bucket.record(Outcome.CANCELLED)
             record = commit(ticket, "cancelled")
-            bucket.dequeue(ticket)
-            self._condition.notify_all()
+            was_head = bucket.dequeue(ticket)
+            ticket.wake.notify()
+            if was_head:
+                wake_heads(self)
         if self._telemetry_observer is not None and record is not None:
             deliver(self._telemetry_observer, record)
         return True
@@ -350,4 +363,5 @@ class AdmissionOwner:
             request._bucket.active -= 1
             request._bucket.active_demand -= request._ticket.demand
             request._bucket.record(outcome)
+            wake_heads(self)
             self._condition.notify_all()
