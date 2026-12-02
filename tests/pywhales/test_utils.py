@@ -17,15 +17,16 @@ import sys
 import threading
 import traceback
 from collections import Counter
-from collections.abc import Buffer, Callable, Mapping, Sequence
+from collections.abc import Buffer, Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
-from typing import Annotated, Any, Literal, assert_never, override
+from typing import IO, Annotated, Any, Literal, assert_never, override
 
 import pydantic
 import pytest
@@ -36,7 +37,12 @@ import pywhales._process_stream
 import pywhales._readiness
 import pywhales._stdin_pump
 import pywhales.utils
-from pywhales._observation import ObservationState, _current_observation, observation
+from pywhales._observation import (
+    CancelToken,
+    ObservationState,
+    _current_observation,
+    observation,
+)
 from pywhales._readiness import CANCEL_CHECK, WakeLatch, wait_ready
 from pywhales._stdin_pump import StdinPump
 from pywhales._stream_buffer import StreamBuffer
@@ -46,12 +52,17 @@ from pywhales.exceptions import (
     DockerException,
     DockerTimeout,
     NoSuchContainer,
+    NoSuchImage,
+    NoSuchVolume,
     ObservationCancelled,
     ObservationLimitError,
     ObservationTimeout,
     StreamBufferCategory,
+    StreamBufferLimitError,
+    get_docker_exception_type,
 )
 from pywhales.inventory import InspectionPolicy
+from pywhales.telemetry import CompletionRecord, TelemetryRecord
 from pywhales.telemetry._lifecycle import ExecutionTelemetry
 from pywhales.utils import (
     PROJECT_ROOT,
@@ -2803,3 +2814,807 @@ def test_csv_field_keys_that_cannot_be_represented_are_rejected(key: str) -> Non
     assert key not in message
     assert "secret-value" not in message
     assert raised.value.args == (message,)
+
+
+def _stream(
+    config: ClientConfig,
+    code: str,
+    *,
+    grandchild: Grandchild | None = None,
+    timeout: float | None = None,
+    workload_status: bool = False,
+) -> ProcessStream:
+    """Launch a stand-in CLI with a piped stdin, so its launch is isolated."""
+    return stream_stdout_and_stderr(
+        [*config.docker_cmd, "-c", code, *(grandchild.argv if grandchild else ())],
+        pass_fds=grandchild.fds if grandchild else (),
+        pipe_stdin=True,
+        timeout=timeout,
+        workload_status=workload_status,
+    )
+
+
+def _consume(
+    stream: ProcessStream, seconds: float = 5
+) -> tuple[list[tuple[str, bytes]], Exception | None]:
+    """Iterate to the end on a worker, so a drain that never ends fails instead of hanging."""
+    records: list[tuple[str, bytes]] = []
+    failures: list[Exception] = []
+
+    def run() -> None:
+        try:
+            for record in stream:
+                records.append(record)
+        except Exception as error:
+            failures.append(error)
+
+    worker = Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), "the stream never ended"
+    return records, failures[0] if failures else None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+@pytest.mark.parametrize("status", [0, 3])
+def test_process_stream_idle_bound_ends_a_drain_held_by_a_descendant(
+    status: int,
+) -> None:
+    # Given a CLI that exits while its grandchild keeps both pipes open.
+    records: list[TelemetryRecord] = []
+    config = ClientConfig(
+        client_call=[sys.executable],
+        post_exit_drain_idle_timeout=0.3,
+        telemetry_observer=records.append,
+    )
+    tail = (
+        "os.write(1, b'out\\n')\nos.write(2, b'No such container: c\\n')\n"
+        f"os._exit({status})\n"
+    )
+    with Grandchild() as grandchild:
+        stream = _stream(config, holder(tail), grandchild=grandchild)
+        try:
+            grandchild.started()
+
+            # When the consumer waits and nothing arrives for the idle bound.
+            received, error = _consume(stream)
+
+            # Then the output and the leader's own status arrive, the group is
+            # gone, and every worker and descriptor was released.
+            assert sorted(received) == [
+                ("stderr", b"No such container: c\n"),
+                ("stdout", b"out\n"),
+            ]
+            if status:
+                assert type(error) is NoSuchContainer
+                assert error.return_code == status
+            else:
+                assert error is None
+            grandchild.assert_gone()
+            _assert_process_released(stream)
+            assert stream._abandon is not None and stream._abandon.fileno() is None
+            assert stream._process.returncode == status
+        finally:
+            stream.close()
+
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (completed.outcome, completed.stop_reason) == (
+        "failure" if status else "success",
+        None,
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+@pytest.mark.parametrize("queued", [True, False])
+def test_process_stream_idle_bound_does_not_count_a_stalled_consumer(
+    queued: bool,
+) -> None:
+    # Given a drain held open after exit, with a full queue or nothing queued.
+    idle = 0.3
+    config = ClientConfig(
+        client_call=[sys.executable],
+        post_exit_drain_idle_timeout=idle,
+        stream_buffer_bytes=16 if queued else None,
+    )
+    lines = [bytes([65 + number]) * 15 + b"\n" for number in range(4)] if queued else []
+    tail = "".join(f"os.write(1, {line!r})\n" for line in lines) + "os._exit(0)\n"
+    with Grandchild() as grandchild:
+        stream = _stream(config, holder(tail), grandchild=grandchild)
+        try:
+            grandchild.started()
+
+            # When the consumer asks for nothing for three times the bound.
+            assert not stream._released.wait(timeout=3 * idle)
+
+            # Then the drain was not abandoned, and every record still arrives.
+            assert stream._abandon is not None and not stream._abandon.is_set()
+            received, error = _consume(stream)
+            assert received == [("stdout", line) for line in lines]
+            assert error is None
+            grandchild.assert_gone()
+        finally:
+            stream.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+def test_process_stream_idle_bound_leaves_an_untracked_descendant_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pywhales.utils, "isolates", lambda *fds, tty=False: False)
+    config = ClientConfig(
+        client_call=[sys.executable], post_exit_drain_idle_timeout=0.3
+    )
+    with Grandchild() as grandchild:
+        stream = _stream(
+            config,
+            holder("os.write(1, b'out\\n')\nos._exit(0)\n"),
+            grandchild=grandchild,
+        )
+        try:
+            grandchild.started()
+
+            received, error = _consume(stream)
+
+            # The pipes are closed and the leader reaped; only the group kill is
+            # missing, so the grandchild is still alive.
+            assert (received, error) == ([("stdout", b"out\n")], None)
+            _assert_process_released(stream)
+            grandchild.assert_alive()
+        finally:
+            stream.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+@pytest.mark.parametrize("callback", [False, True])
+def test_process_stream_idle_bound_classifies_the_unterminated_record(
+    callback: bool,
+) -> None:
+    history = b"filler\nNo such volume: v"
+    config = ClientConfig(
+        client_call=[sys.executable],
+        post_exit_drain_idle_timeout=0.3,
+        stream_stderr_retention_bytes=8,
+    )
+    tail = f"os.write(2, {history!r})\nos._exit(3)\n"
+    with Grandchild() as grandchild:
+        stream = _stream(config, holder(tail), grandchild=grandchild)
+        errors: list[OSError | BufferError | DockerException] = []
+        if callback:
+            stream._on_failure(errors.append)
+        try:
+            grandchild.started()
+
+            received, error = _consume(stream)
+
+            assert type(error) is NoSuchVolume
+            assert error.stderr == history[-8:].decode()
+            if callback:
+                assert errors == [error]
+            else:
+                assert received == [
+                    ("stderr", b"filler\n"),
+                    ("stderr", b"No such volume: v"),
+                ]
+            grandchild.assert_gone()
+        finally:
+            stream.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+def test_process_stream_idle_bound_does_not_end_a_drain_with_unread_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given readers held in their data wait, and a grandchild that then writes
+    # to the pipes and exits, so both have data or EOF no reader has taken.
+    idle = 0.3
+    config = ClientConfig(
+        client_call=[sys.executable], post_exit_drain_idle_timeout=idle
+    )
+    wait_for_data = pywhales._process_stream.wait_ready
+    waiting = threading.Semaphore(0)
+    gate = Event()
+
+    def held(
+        fd: int,
+        *,
+        writable: bool = False,
+        latch: WakeLatch | None = None,
+        timeout: float | None = None,
+        wake: WakeLatch | None = None,
+    ) -> None:
+        waiting.release()
+        assert gate.wait(timeout=10)
+        wait_for_data(fd, writable=writable, latch=latch, timeout=timeout, wake=wake)
+
+    monkeypatch.setattr(pywhales._process_stream, "wait_ready", held)
+    with Grandchild() as grandchild:
+        stream = _stream(config, _LATE_WRITER, grandchild=grandchild)
+        outcome: list[tuple[list[tuple[str, bytes]], Exception | None]] = []
+        consumer = Thread(target=lambda: outcome.append(_consume(stream)), daemon=True)
+        consumer.start()
+        try:
+            assert waiting.acquire(timeout=3)
+            assert waiting.acquire(timeout=3)
+            with stream._queue.condition:
+                assert stream._queue.condition.wait_for(
+                    lambda: stream._exited and stream._pulls == 1, timeout=3
+                )
+            grandchild.assert_alive()
+
+            # When the idle bound passes several times over the unread data.
+            assert not stream._released.wait(timeout=3 * idle)
+
+            # Then the drain is not abandoned, and the data is still delivered.
+            assert stream._abandon is not None and not stream._abandon.is_set()
+            gate.set()
+            consumer.join(timeout=5)
+            ((received, error),) = outcome
+            assert ("stderr", b"No such image: late\n") in received
+            assert type(error) is NoSuchImage
+        finally:
+            gate.set()
+            stream.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+def test_process_stream_idle_abandonment_kills_the_group_before_readers_publish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flush = pywhales._process_stream._ProcessCore._flush_partial
+    flushing = Event()
+    release = Event()
+
+    def held(
+        core: pywhales._process_stream._ProcessCore, name: str, pending: bytearray
+    ) -> None:
+        flushing.set()
+        assert release.wait(timeout=10)
+        flush(core, name, pending)
+
+    monkeypatch.setattr(pywhales._process_stream._ProcessCore, "_flush_partial", held)
+    config = ClientConfig(
+        client_call=[sys.executable], post_exit_drain_idle_timeout=0.3
+    )
+    with Grandchild() as grandchild:
+        stream = _stream(
+            config,
+            holder("os.write(1, b'partial')\nos._exit(0)\n"),
+            grandchild=grandchild,
+        )
+        outcome: list[tuple[list[tuple[str, bytes]], Exception | None]] = []
+        consumer = Thread(target=lambda: outcome.append(_consume(stream)), daemon=True)
+        consumer.start()
+        try:
+            grandchild.started()
+
+            # When the readers are held before they can publish their records.
+            assert flushing.wait(timeout=3)
+
+            # Then the group is already dead, and releasing them loses nothing.
+            grandchild.assert_gone()
+            release.set()
+            consumer.join(timeout=5)
+            assert outcome == [([("stdout", b"partial")], None)]
+        finally:
+            release.set()
+            stream.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+def test_process_stream_idle_bound_does_not_count_a_queued_record_not_yet_taken(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a record in the queue and a consumer whose pull is not running yet.
+    idle = 0.3
+    config = ClientConfig(
+        client_call=[sys.executable], post_exit_drain_idle_timeout=idle
+    )
+    take = StreamBuffer.get
+    pulling = Event()
+    gate = Event()
+
+    def held(
+        queue: StreamBuffer, timeout: float | None = None
+    ) -> tuple[str, bytes] | None:
+        pulling.set()
+        assert gate.wait(timeout=10)
+        return take(queue, timeout)
+
+    monkeypatch.setattr(StreamBuffer, "get", held)
+    with Grandchild() as grandchild:
+        stream = _stream(
+            config,
+            holder("os.write(1, b'queued\\n')\nos._exit(0)\n"),
+            grandchild=grandchild,
+        )
+        outcome: list[tuple[list[tuple[str, bytes]], Exception | None]] = []
+        consumer = Thread(target=lambda: outcome.append(_consume(stream)), daemon=True)
+        consumer.start()
+        try:
+            grandchild.started()
+            assert pulling.wait(timeout=3)
+            with stream._queue.condition:
+                assert stream._queue.condition.wait_for(
+                    lambda: stream._exited and stream._queue.has_items(), timeout=3
+                )
+
+            # When the bound passes several times while the pipes stay silent.
+            assert not stream._released.wait(timeout=3 * idle)
+
+            # Then it never counted: the record is waiting for the consumer.
+            assert stream._abandon is not None and not stream._abandon.is_set()
+            gate.set()
+            consumer.join(timeout=5)
+            assert outcome == [([("stdout", b"queued\n")], None)]
+        finally:
+            gate.set()
+            stream.close()
+
+
+_STDERR_HOLDER = (
+    "import os, sys\n"
+    "release, status = map(int, sys.argv[1:3])\n"
+    "ready, started = os.pipe()\n"
+    "if os.fork() == 0:\n"
+    "    os.close(1)\n"
+    "    os.write(started, b'R')\n"
+    "    os.read(release, 1)\n"
+    "    os._exit(0)\n"
+    "os.read(ready, 1)\n"
+    "os.close(release)\n"
+    "os.close(status)\n"
+    "os.write(1, b'partial')\n"
+    "os._exit(0)\n"
+)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+def test_process_stream_idle_bound_does_not_count_a_reader_finishing_its_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a stdout reader that reached EOF and has not published its last
+    # record, beside a stderr reader waiting on a grandchild.
+    idle = 0.3
+    config = ClientConfig(
+        client_call=[sys.executable], post_exit_drain_idle_timeout=idle
+    )
+    flush = pywhales._process_stream._ProcessCore._flush_partial
+    flushing = Event()
+    gate = Event()
+
+    def held(
+        core: pywhales._process_stream._ProcessCore, name: str, pending: bytearray
+    ) -> None:
+        flushing.set()
+        assert gate.wait(timeout=10)
+        flush(core, name, pending)
+
+    monkeypatch.setattr(pywhales._process_stream._ProcessCore, "_flush_partial", held)
+    with Grandchild() as grandchild:
+        stream = _stream(config, _STDERR_HOLDER, grandchild=grandchild)
+        outcome: list[tuple[list[tuple[str, bytes]], Exception | None]] = []
+        consumer = Thread(target=lambda: outcome.append(_consume(stream)), daemon=True)
+        consumer.start()
+        try:
+            assert flushing.wait(timeout=3)
+            with stream._queue.condition:
+                assert stream._queue.condition.wait_for(
+                    lambda: stream._exited and stream._pulls == 1, timeout=3
+                )
+
+            # When the bound passes several times, with nothing in the queue.
+            assert not stream._released.wait(timeout=3 * idle)
+
+            # Then it never counted: one reader was not waiting for pipe data.
+            assert stream._abandon is not None and not stream._abandon.is_set()
+            gate.set()
+            consumer.join(timeout=5)
+            assert outcome == [([("stdout", b"partial")], None)]
+            grandchild.assert_gone()
+        finally:
+            gate.set()
+            stream.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+def test_process_stream_idle_interval_starts_at_the_actual_pipe_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core_type = pywhales._process_stream._ProcessCore
+    wait = core_type._wait_for_data
+    clock = [100.0]
+    processing, allow_wait = Event(), Event()
+
+    def delay_wait(
+        core: pywhales._process_stream._ProcessCore,
+        pipe: IO[bytes],
+        name: str,
+        started: float | None,
+    ) -> float | None:
+        if name == "stdout" and core._pending_bytes[name]:
+            processing.set()
+            assert allow_wait.wait(5)
+        return wait(core, pipe, name, started)
+
+    monkeypatch.setattr(pywhales._process_stream, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(core_type, "_wait_for_data", delay_wait)
+    config = ClientConfig(
+        client_call=[sys.executable], post_exit_drain_idle_timeout=0.3
+    )
+    with Grandchild() as grandchild:
+        stream = _stream(
+            config,
+            holder("os.write(1, b'partial')\nos._exit(0)\n"),
+            grandchild=grandchild,
+        )
+        outcome: list[tuple[list[tuple[str, bytes]], Exception | None]] = []
+        consumer = Thread(target=lambda: outcome.append(_consume(stream)), daemon=True)
+        consumer.start()
+        try:
+            grandchild.started()
+            assert processing.wait(3)
+            with stream._queue.condition:
+                assert stream._queue.condition.wait_for(
+                    lambda: stream._exited and stream._pulls == 1, timeout=3
+                )
+                clock[0] += 1
+            allow_wait.set()
+            with stream._queue.condition:
+                assert stream._queue.condition.wait_for(
+                    lambda: len(stream._waiting) == 2, timeout=3
+                )
+            assert not stream._released.wait(timeout=0.1)
+            with stream._queue.condition:
+                clock[0] += 1
+                stream._queue.condition.notify_all()
+            consumer.join(5)
+            assert outcome == [([("stdout", b"partial")], None)]
+            grandchild.assert_gone()
+        finally:
+            allow_wait.set()
+            stream.close()
+
+
+_NOISE = b"filler line of noise\n" * 40
+RETENTION_HISTORIES = {
+    "evicted-higher-precedence": b"No such image: a\n"
+    + _NOISE
+    + b"No such container: c\n",
+    "later-lower-precedence": b"No such container: c\n" + _NOISE,
+    "later-higher-precedence": b"No such container: c\n"
+    + _NOISE
+    + b"No such image: a\n",
+    "unterminated-final-record": _NOISE + b"No such volume: v",
+    "unrecognized": _NOISE,
+}
+
+
+@pytest.mark.parametrize(
+    "history", RETENTION_HISTORIES.values(), ids=RETENTION_HISTORIES.keys()
+)
+@pytest.mark.parametrize(("retention", "buffer"), [(16, None), (1000, 32)])
+def test_process_stream_retained_stderr_raises_the_full_history_type(
+    history: bytes, retention: int, buffer: int | None
+) -> None:
+    config = ClientConfig(
+        client_call=[sys.executable],
+        stream_stderr_retention_bytes=retention,
+        stream_buffer_bytes=buffer,
+    )
+    stream = _stream(config, f"import os; os.write(2, {history!r}); os._exit(3)")
+    cap = min(retention, buffer or retention)
+    try:
+        received, error = _consume(stream)
+
+        assert (
+            b"".join(data for source, data in received if source == "stderr") == history
+        )
+        assert type(error) is get_docker_exception_type(history)
+        assert isinstance(error, DockerException)
+        assert error.return_code == 3
+        assert error.stderr == history[-cap:].decode(errors="replace")
+        assert len(stream._stderr) <= cap
+        _assert_process_released(stream)
+    finally:
+        stream.close()
+
+
+def test_process_stream_retained_stderr_classifies_a_record_split_across_reads() -> (
+    None
+):
+    config = ClientConfig(client_call=[sys.executable], stream_stderr_retention_bytes=8)
+    stream = _stream(
+        config,
+        "import os; os.write(2, b'No such ima'); input();"
+        " os.write(2, b'ge: a\\nNo such container: c\\n'); os._exit(3)",
+    )
+    try:
+        with stream._queue.condition:
+            assert stream._queue.condition.wait_for(
+                lambda: stream._pending_bytes["stderr"] == 11, timeout=3
+            )
+        assert stream.stdin is not None
+        stream.stdin.write(b"\n")
+        stream.stdin.flush()
+
+        received, error = _consume(stream)
+
+        assert type(error) is NoSuchImage
+        assert received == [
+            ("stderr", b"No such image: a\n"),
+            ("stderr", b"No such container: c\n"),
+        ]
+    finally:
+        stream.close()
+
+
+_LATE_WRITER = (
+    "import os, sys\n"
+    "release, status = map(int, sys.argv[1:3])\n"
+    "ready, started = os.pipe()\n"
+    "if os.fork() == 0:\n"
+    "    os.write(started, b'R')\n"
+    "    os.read(release, 1)\n"
+    "    os.write(2, b'No such image: late\\n')\n"
+    "    os.write(status, b'D')\n"
+    "    os._exit(0)\n"
+    "os.read(ready, 1)\n"
+    "os.write(2, b'No such container: early\\n')\n"
+    "os._exit(7)\n"
+)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork and process groups")
+@pytest.mark.parametrize("strict", [False, True])
+def test_process_stream_retained_stderr_defers_the_owner_notice_until_stderr_ends(
+    strict: bool,
+) -> None:
+    # Given an owner callback, and a CLI that exits nonzero after one stderr line
+    # while its grandchild keeps stderr open to write a higher-precedence line.
+    config = ClientConfig(
+        client_call=[sys.executable],
+        stream_stderr_retention_bytes=8,
+        strict_workload_errors=strict,
+    )
+    errors: list[OSError | BufferError | DockerException] = []
+    noticed = Event()
+
+    def notice(error: OSError | BufferError | DockerException) -> None:
+        errors.append(error)
+        noticed.set()
+
+    with Grandchild() as grandchild:
+        stream = _stream(
+            config, _LATE_WRITER, grandchild=grandchild, workload_status=True
+        )
+        stream._on_failure(notice)
+        try:
+            with stream._queue.condition:
+                assert stream._queue.condition.wait_for(
+                    lambda: (
+                        stream._exited
+                        and stream._stderr_kinds is not None
+                        and stream._stderr_kinds.kind is NoSuchContainer
+                    ),
+                    timeout=3,
+                )
+            stream._core._notify_exit_failure()
+
+            # Then nothing is reported while stderr is still open, even though
+            # the top-precedence kind could already be known, and the notice
+            # carries the type and tail of the full history once it ends.
+            assert errors == []
+            grandchild.assert_alive()
+            assert noticed.wait(timeout=3)
+            (notice_error,) = errors
+            assert isinstance(notice_error, DockerException)
+            assert type(notice_error) is (DockerException if strict else NoSuchImage)
+            assert notice_error.return_code == 7
+            history = b"No such container: early\nNo such image: late\n"
+            assert notice_error.stderr == history[-8:].decode()
+            _, error = _consume(stream)
+            assert error is errors[0]
+        finally:
+            stream.close()
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_process_stream_timeout_carries_the_retained_stderr_tail(raw: bool) -> None:
+    config = ClientConfig(
+        client_call=[sys.executable],
+        stream_stderr_retention_bytes=16,
+        raw_diagnostics=raw,
+    )
+    stream = _stream(config, f"import os; os.write(2, {_NOISE!r}); input()", timeout=1)
+    received: list[tuple[str, bytes]] = []
+    try:
+        with pytest.raises(DockerTimeout) as raised:
+            received.extend(stream)
+        assert b"".join(data for _, data in received) == _NOISE
+        tail = _NOISE[-16:].decode()
+        assert raised.value.stderr == tail
+        assert (tail in str(raised.value)) is raw
+    finally:
+        stream.close()
+
+
+def test_process_stream_without_retention_keeps_the_whole_history() -> None:
+    config = ClientConfig(client_call=[sys.executable])
+    stream = _stream(config, f"import os; os.write(2, {_NOISE!r}); os._exit(3)")
+    try:
+        _, error = _consume(stream)
+
+        assert isinstance(error, DockerException)
+        assert error.stderr == _NOISE.decode()
+        assert bytes(stream._stderr) == _NOISE
+    finally:
+        stream.close()
+
+
+def test_process_stream_stderr_history_overflows_without_retention() -> None:
+    config = ClientConfig(client_call=[sys.executable], stream_buffer_bytes=64)
+    stream = _stream(config, f"import os; os.write(2, {_NOISE!r}); os._exit(3)")
+    try:
+        _, error = _consume(stream)
+
+        assert isinstance(error, StreamBufferLimitError)
+        assert error.category == "stderr_history"
+    finally:
+        stream.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX readiness waits")
+@pytest.mark.parametrize("ending", ["cancel", "close"])
+def test_wake_capable_token_stops_a_scoped_stream_without_timers(
+    waits: WaitLog, ending: Literal["cancel", "close"]
+) -> None:
+    cancel = CancelToken()
+    before = set(threading.enumerate())
+    stream = _scoped_stream(cancel=cancel)
+    owned = {thread.ident for thread in set(threading.enumerate()) - before}
+    try:
+        # Given a stream blocked with nothing to do, holding one registration.
+        assert _next_within(stream) == ("stdout", b"ready\n")
+        assert len(cancel._wakers) == 1
+        assert waits.timeouts(owned) == []
+
+        # When the token is set, or the stream is closed instead.
+        match ending:
+            case "cancel":
+                cancel.set()
+            case "close":
+                stream.close()
+            case unreachable:
+                assert_never(unreachable)
+
+        # Then the stop needed no timer, and the registration is gone.
+        assert stream._released.wait(timeout=3)
+        assert waits.timeouts(owned) == []
+        assert cancel._wakers == {}
+        if ending == "cancel":
+            with pytest.raises(ObservationCancelled):
+                next(stream)
+    finally:
+        stream.close()
+    _assert_process_released(stream)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX readiness waits")
+def test_closing_a_wake_capable_stream_after_its_readers_ended_wakes_the_watchdog() -> (
+    None
+):
+    # Given a running child whose pipes are both closed, so no reader is left to
+    # report a stop to a watchdog that waits on nothing but its own signal.
+    with observation(_scope_policy(), cancel=CancelToken()):
+        stream = stream_stdout_and_stderr(
+            [sys.executable, "-c", "import os; os.close(1); os.close(2); input()"],
+            pipe_stdin=True,
+        )
+    closer = Thread(target=stream.close, daemon=True)
+    try:
+        with stream._queue.condition:
+            assert stream._queue.condition.wait_for(
+                lambda: not stream._live_readers, timeout=3
+            )
+
+        # When the stream is closed, the watchdog still stops and reaps the child.
+        closer.start()
+        closer.join(timeout=3)
+        assert not closer.is_alive()
+        _assert_process_released(stream)
+    finally:
+        stream._process.kill()
+        closer.join(timeout=3)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX readiness waits")
+def test_a_plain_event_in_scope_keeps_the_stream_poll_beside_a_wake_capable_token(
+    stream_waits: StreamWaits,
+) -> None:
+    wake_capable = CancelToken()
+    plain = Event()
+    with (
+        observation(_scope_policy(), cancel=wake_capable),
+        observation(_scope_policy(), cancel=plain),
+    ):
+        stream = stream_stdout_and_stderr([sys.executable, "-c", _SCOPE_BLOCKER])
+    try:
+        assert stream_waits.first.wait(timeout=3)
+        plain.set()
+        assert stream._released.wait(timeout=3)
+        assert wake_capable._wakers == {}
+    finally:
+        stream.close()
+    assert all(0 <= timeout <= CANCEL_CHECK for timeout in stream_waits.timeouts)
+    with pytest.raises(ObservationCancelled):
+        next(stream)
+    _assert_process_released(stream)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX readiness waits")
+def test_setting_a_wake_capable_token_never_waits_for_a_reader_holding_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancel = CancelToken()
+    registered = Event()
+    reading = Event()
+    waking = cancel._waking
+
+    @contextmanager
+    def signal_registration(wake: Callable[[], None]) -> Generator[None]:
+        with waking(wake):
+            registered.set()
+            yield
+
+    read_io = ObservationState.read_io
+
+    def signal_read(
+        state: ObservationState, request: int, read: Callable[[int], bytes]
+    ) -> tuple[bytes, ObservationLimitError | None]:
+        reading.set()
+        return read_io(state, request, read)
+
+    monkeypatch.setattr(cancel, "_waking", signal_registration)
+    monkeypatch.setattr(ObservationState, "read_io", signal_read)
+    policy = InspectionPolicy(
+        max_references=1,
+        max_argv_bytes=65536,
+        max_response_bytes=1024,
+        max_total_io_bytes=1024,
+    )
+    with observation(policy, cancel=cancel) as state:
+        (account,) = state.io_accounts
+
+        # Given a reader that holds the queue lock while it waits for an account.
+        account.lock.acquire()
+        stream = stream_stdout_and_stderr(
+            [sys.executable, "-c", _SCOPE_BLOCKER], pipe_stdin=True
+        )
+    setter = Thread(target=cancel.set, daemon=True)
+    try:
+        assert registered.wait(timeout=3)
+        assert reading.wait(timeout=3)
+        held = stream._queue.condition.acquire(blocking=False)
+        if held:
+            stream._queue.condition.release()
+        assert not held
+
+        # When the token is set, the setter returns without that lock or
+        # account: the callback only signals the watchdog's own event.
+        setter.start()
+        setter.join(timeout=3)
+        assert not setter.is_alive()
+        assert account.lock.locked()
+    finally:
+        account.lock.release()
+
+    # Then, once the account is free, the stream stops as cancelled.
+    try:
+        assert stream._released.wait(timeout=3)
+        with pytest.raises(ObservationCancelled):
+            next(stream)
+    finally:
+        stream.close()
+    assert cancel._wakers == {}
+    _assert_process_released(stream)

@@ -1044,6 +1044,8 @@ def _start_process(
             telemetry=telemetry if policy.telemetry_observer is not None else None,
             observation=observation,
             reservation=reservation,
+            post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
+            stream_stderr_retention_bytes=policy.stream_stderr_retention_bytes,
         )
     except BaseException as error:
         if process is not None:
