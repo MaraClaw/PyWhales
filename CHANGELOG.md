@@ -100,6 +100,9 @@
 
 - The publish workflow authenticates the PyPI upload with the
   `PYPI_PUBLISH_PACKAGE_TOKEN` repository secret.
+- The publication receipt no longer requires PyPI provenance, which token
+  uploads can't attach. Provenance that PyPI does report must still match the
+  repository, publisher workflow and sealed SHA-256.
 
 ## 1.4.0
 

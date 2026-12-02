@@ -46,12 +46,13 @@ release or deployment operations locally against the production repository.
    Existing wheel/sdist files must have the exact filenames, package types and
    SHA256 hashes. Only missing files are offered to the uploader. A failed,
    skipped or concurrent upload can yield a receipt only if a fresh destination
-   inventory confirms both exact distributions and the Integrity API reports
-   PEP 740 provenance for each, with a GitHub publisher matching the repository
-   and `python-publish.yml` and an in-toto subject matching its filename and sealed
-   SHA-256. The uploader uses PyPI Trusted Publishing and emits attestations.
-   Unexpected/conflicting files
-   fail closed. A matching import or version string is not publication evidence.
+   inventory confirms both exact distributions. The uploader authenticates with
+   the `PYPI_PUBLISH_PACKAGE_TOKEN` secret, which can't attach PEP 740
+   attestations, so a file for which the Integrity API has no provenance is
+   accepted. Provenance it does report must come from a GitHub publisher matching
+   the repository and `python-publish.yml` and carry an in-toto subject matching
+   its filename and sealed SHA-256. Unexpected/conflicting files fail closed. A
+   matching import or version string is not publication evidence.
    If files are missing, `confirm` rechecks the full inventory up to 12 times,
    five seconds apart, to allow for PyPI visibility delays. Conflicting,
    invalid or malformed responses still fail immediately. Exhaustion reports

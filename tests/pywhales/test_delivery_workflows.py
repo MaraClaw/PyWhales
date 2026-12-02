@@ -1816,6 +1816,21 @@ def test_cli_confirm_succeeds_after_missing_inventory_becomes_complete(
     ]
 
 
+def test_cli_confirm_accepts_files_without_provenance(
+    service: Service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service.published()
+    for filename in (WHEEL, SDIST):
+        service.routes[("GET", f"{INTEGRITY}/{filename}/provenance")] = Response(
+            404, b""
+        )
+    output = tmp_path / "confirmed"
+    assert (
+        invoke(monkeypatch, "confirm", "--run-id", "100", "--output", str(output)) == 0
+    )
+    assert json.loads((output / "receipt.json").read_text())["confirmed"] is True
+
+
 @pytest.mark.parametrize(
     ("fault", "reason"),
     [
@@ -1824,7 +1839,7 @@ def test_cli_confirm_succeeds_after_missing_inventory_becomes_complete(
         ("kind", "pypi provenance publisher kind mismatch"),
         ("digest", "pypi provenance subject mismatch"),
         ("filename", "pypi provenance subject mismatch"),
-        ("missing", "pypi provenance not found"),
+        ("status", "pypi provenance response"),
         ("base64", "pypi provenance malformed"),
         ("empty", "pypi provenance malformed"),
         ("boolean-version", "pypi provenance malformed"),
@@ -1861,7 +1876,7 @@ def test_cli_confirm_refuses_invalid_provenance_without_receipt(
         cap = max(len(response.body) for response in service.routes.values())
         monkeypatch.setattr(limits, "RESPONSE_BYTES", cap)
         body = body.ljust(cap + 1)
-    service.routes[("GET", url)] = Response(404 if fault == "missing" else 200, body)
+    service.routes[("GET", url)] = Response(403 if fault == "status" else 200, body)
 
     output = tmp_path / "confirmed"
     assert (

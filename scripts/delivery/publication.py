@@ -62,13 +62,20 @@ def prepare(api: GitHub, run_id: int, output: Path) -> Seal:
 
 
 def verify_provenance(api: GitHub, seal: Seal) -> None:
-    """Require matching PyPI-reported publisher and subject evidence per file."""
+    """Verify each file's PyPI provenance when PyPI reports any.
+
+    A file without provenance is accepted. PyPI answers 404 for files uploaded
+    with an API token, because attestations need Trusted Publishing. Any
+    provenance PyPI does report must match the repository, publisher workflow
+    and sealed SHA-256.
+    """
     for filename, digest in sorted(seal.distributions.files.items()):
         response = api.transport.request(
             "GET",
             f"https://pypi.org/integrity/pywhales/{seal.version}/{filename}/provenance",
         )
-        require(response.status != 404, "pypi provenance not found")
+        if response.status == 404:
+            continue
         require(response.status == 200, "pypi provenance response")
         require(
             len(response.body) <= limits.RESPONSE_BYTES,
@@ -104,7 +111,7 @@ def verify_provenance(api: GitHub, seal: Seal) -> None:
 
 
 def confirm(api: GitHub, run_id: int) -> Receipt:
-    """Require both exact destination files and their PyPI provenance.
+    """Require both exact destination files and check any PyPI provenance.
 
     A skipped or failed uploader is not evidence. A partial or concurrent retry
     is accepted only when the independent destination check is complete.
