@@ -12,6 +12,7 @@ calls automatically.
 - [Manifest lists](#manifest-lists)
 - [Bounding streams and uploads](#bounding-streams-and-uploads)
 - [Bounding archive diagnostics](#bounding-archive-diagnostics)
+- [Wake blocked waits with CancelToken](#wake-blocked-waits-with-canceltoken)
 - [Waiting for convergence](#waiting-for-convergence): [Swarm](#swarm-service-or-stack), [Swarm nodes](#swarm-node-readiness), [Swarm jobs](#swarm-jobs), [Compose](#compose-project), [standalone containers](#standalone-containers), [outcomes](#outcomes-and-budgets)
 - [Optional application reconciliation](#optional-application-reconciliation)
 
@@ -187,7 +188,9 @@ with reason `response` (the cap or the scope limit as its limit). The existing
 `total_response`, `total_stream` and `total_io` precedence is unchanged. See
 [Cap captured output](client-and-errors.md#cap-captured-output). Exceeding a limit raises `ObservationLimitError`; an expired
 deadline raises `ObservationTimeout`; a set `cancel` event raises
-`ObservationCancelled`. Failures stop/reap an active owned local CLI when one
+`ObservationCancelled` (see
+[Wake blocked waits with CancelToken](#wake-blocked-waits-with-canceltoken)).
+Failures stop/reap an active owned local CLI when one
 exists; some limits reject before launch. Nothing rolls back daemon-side work,
 and the regular, selected-launch
 `DockerTimeout` from `default_timeout`/`timeout=` is unaffected and can still
@@ -293,6 +296,60 @@ doesn't bound archive payload or total memory, and telemetry projects the limit
 to existing `other_limit`. See the example and lifecycle details in
 [Bound archive diagnostics](registry-and-archives.md#bound-archive-diagnostics).
 
+### Wake Blocked Waits With CancelToken
+
+`CancelToken` is a `threading.Event` subclass exported from the `pywhales`
+package root. Pass it wherever a `cancel` event is accepted:
+`observation(cancel=...)`, `pywhales.convergence.wait()` and the `capture_*`
+helpers. Their signatures don't change, so existing `Event` code keeps working.
+
+A plain `Event` can't tell a blocked wait that it was set, so PyWhales polls it
+every 50 ms while one is in scope. A `CancelToken` signals the wait directly:
+captured calls, owned streams, image archive transfers and convergence pauses
+stop as soon as `set()` runs, with no polling timer.
+
+```python
+from pywhales import (
+    CancelToken,
+    InspectionPolicy,
+    ObservationCancelled,
+    observation,
+)
+
+policy = InspectionPolicy(
+    max_references=32, max_argv_bytes=65536, max_response_bytes=1_048_576
+)
+cancel = CancelToken()
+
+try:
+    with observation(policy, cancel=cancel):
+        # Normally another thread calls set() while a CLI call here is blocked.
+        cancel.set()
+except ObservationCancelled:
+    print("cancelled")
+
+cancel.clear()  # a cleared token can be reused
+```
+
+- The timer goes away only when every cancel token in the effective scope is a
+  `CancelToken`. That includes the tokens of enclosing `observation()` scopes,
+  so one plain `Event` anywhere in the chain keeps the 50 ms polling for that
+  scope.
+- `set()` only signals. The waiting call kills, reaps and closes its own local
+  launch, then raises `ObservationCancelled`; a convergence wait returns
+  `Cancelled()` instead. The thread that calls `set()` never kills or closes
+  anything, and daemon-side work isn't rolled back.
+- Precedence is unchanged: cancellation wins, then a per-command timeout that
+  ends before the scope deadline, then scope expiry.
+- An idle token costs nothing. PyWhales registers it only while a wait runs and
+  removes the registration when the wait, launch or stream ends, including on
+  errors, an early `close()` and cleanup after garbage collection, so one token
+  can serve any number of launches.
+- A token that's still set cancels the next launch or checkpoint, scope entry
+  included. Call `clear()` before you reuse it.
+- Windows keeps its short pipe-polling slices, so a token there doesn't remove
+  that polling.
+
 ## Waiting For Convergence
 
 `pywhales.convergence` is an opt-in, read-only observer of one fixed target:
@@ -360,6 +417,13 @@ failures. Jobs follow their own rules, described next. Snapshot collection isn't
 an atomic Swarm transaction, so a final generation recheck reduces, but can't
 remove, races from concurrent changes. A successful result proves the captured
 task-generation conditions, not application health or readiness.
+
+Every target type honors `cancel`. When it and the tokens of any enclosing
+`observation()` are all `CancelToken`s, the pause between polls (Compose,
+container and node waits, and the Swarm service loop) ends the moment a token
+is set. With a plain `Event`, or no token, those pauses run in 50 ms slices.
+Either way a set token returns `Cancelled()`. See
+[Wake blocked waits with CancelToken](#wake-blocked-waits-with-canceltoken).
 
 ### Swarm Node Readiness
 
@@ -742,7 +806,8 @@ stay out of `repr()`, but don't log them without a confidentiality policy.
 Standalone failures have `service_id=None`.
 Cancellation or deadline expiry reaps only the local CLI child; it never cancels
 or rolls back daemon-side work, including Swarm, Compose, or standalone
-containers.
+containers. A set `CancelToken` ends a blocked wait at once; see
+[Wake blocked waits with CancelToken](#wake-blocked-waits-with-canceltoken).
 
 ## Optional Application Reconciliation
 

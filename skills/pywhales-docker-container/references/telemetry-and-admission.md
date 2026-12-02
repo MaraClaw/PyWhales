@@ -104,6 +104,16 @@ actual direct-archive stderr reads, including after reap; see
 [Bound archive diagnostics](registry-and-archives.md#bound-archive-diagnostics)
 for concurrent output draining, error precedence and cleanup.
 
+A post-exit drain that `post_exit_drain_idle_timeout` ends isn't a stop. The
+launch completes with the CLI's own result, `"success"` or `"failure"`, and
+`stop_reason` `None`; it never reports `"timeout"` or `"limit"`. See
+[Bound post-exit draining](client-and-errors.md#bound-post-exit-draining). With
+`stream_stderr_retention_bytes` set, an owned stream keeps only the newest
+stderr bytes, so its stderr history can't hit the buffer limit: no
+`stderr_history` limit stop occurs and `buffer_stderr_history` isn't reported
+for it. `output_record` limits behave as before, and records still never carry
+stderr text.
+
 This covers captured execution, process streams, byte/iterator image load, and
 lazy archive save. A lazy save emits its archive refusal only at first iteration
 with that launch's snapshotted observer; eager image inspection can independently
@@ -246,6 +256,35 @@ work queues under the separate pending-count and class/owner pending-demand
 bounds and can proceed when owner capacity frees. There is no cross-class FIFO
 or scheduler; head-only FIFO remains within each class.
 
+`AdmissionOwner(..., fair_owner_demand=True)` is a keyword-only option, off by
+default, and it does nothing unless `owner_demand_capacity` is set. Without it,
+a class that keeps arriving can take owner capacity ahead of another class's
+queue head that's waiting only for that capacity. With it, a request is refused
+owner demand when its demand, the active owner demand and the demand of every
+head of another class that arrived earlier and waits only for owner capacity (its
+own class limits would admit it) don't fit together. For example, if a `bulk`
+head needing 3 units waits while `control` holds 3 of 4, a new `control`
+request for 1 unit is refused instead of overtaking it. This covers immediate
+grants and queued heads. A head blocked on its own class limits reserves
+nothing. A refused request follows its class policy: `REJECT` raises
+`AdmissionRejected` with `RejectionReason.OWNER_DEMAND_FULL`
+(`"owner_demand_full"`, counted by `rejected_owner_demand_full`), and `WAIT`
+queues it. The option adds no outcome, counter or telemetry value, and no
+cross-class queue; grants within a class stay head-only FIFO.
+
+```python
+bulk = PressureClass("bulk")
+fair_owner = AdmissionOwner(
+    EndpointIdentity("primary"),
+    {
+        control: ClassLimit(active=2, pending=0, policy=SaturationPolicy.REJECT),
+        bulk: ClassLimit(active=2, pending=4, policy=SaturationPolicy.WAIT),
+    },
+    owner_demand_capacity=4,
+    fair_owner_demand=True,
+)
+```
+
 `ClassLimit(..., pending_demand_capacity=20)` separately caps the sum of declared
 demand waiting in that queue, not active demand or pending request count. It
 accepts nonnegative integers excluding booleans; `None` is unbounded. An exact
@@ -292,6 +331,13 @@ explicit close completes source cleanup and any in-flight read unwinds. A bare
 `break`, local child exit, or unobserved source failure doesn't release it.
 Dropping the stream releases it only after garbage collection, when a
 background thread closes the stream the same way.
+If building the admitted stream fails after the factory's source was entered (for
+example, the background thread that closes dropped streams can't start),
+PyWhales exits that source with the failure, releases the permit once as failed,
+and raises the original error; a source cleanup failure joins it in a
+`BaseExceptionGroup`. A factory that raises, or a source whose entry fails,
+still releases the permit, and a source that never finished entering isn't
+exited.
 A plain generator needs wrapping in `contextlib.closing` inside the factory.
 Use `stream()`, not `call()`, when returning an owned stream: `call()` releases
 its permit as soon as the callable returns. One stream permit covers all direct
@@ -333,9 +379,18 @@ preserved together in a `BaseExceptionGroup`.
 Active owner demand remains reserved through source exit and any in-flight read,
 including failing cleanup, and releases with the permit only after cleanup
 finishes. Local child exit, pending cancellation/timeout and owner closure don't
-free active demand; shrink or release wakes waiters across classes. Queue-only
-demand allowances and the local observation child-slot budget have separate
-lifetimes.
+free active demand. Queue-only demand allowances and the local observation
+child-slot budget have separate lifetimes.
+
+Each queued request waits on its own wakeup, and nothing broadcasts to the whole
+queue. A release, shrink, grant, cancel, timeout or `close()` wakes only what
+can act on it: class heads that can now be granted, the request a cancel,
+timeout or `close()` ended, and, on release, `wait_drained()` callers. A request
+behind its class head isn't woken just to wait again. With
+`owner_demand_capacity` set, the classes share one pool, so only the oldest
+grantable head across classes wakes, and its grant or departure wakes the next.
+Without it, every grantable head wakes. Grants stay head-only FIFO within a
+class: a head that doesn't fit still blocks smaller followers behind it.
 
 For sequential work, `owner.iter_calls(control, operations)` consumes an iterable
 of callables lazily, admitting one at a time; it isn't a parallel scheduler.

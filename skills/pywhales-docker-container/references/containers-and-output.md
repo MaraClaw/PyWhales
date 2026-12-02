@@ -361,7 +361,7 @@ root exports none of them.
 | Call mode | Result |
 | --- | --- |
 | `docker.run(...)` | `str` containing captured stdout |
-| `docker.run(..., detach=True)` | `Container` |
+| `docker.run(..., detach=True)` | Lazy `Container` built from the printed ID, with no inspect |
 | `docker.run(..., stream=True)` | Owned `ProcessStream` yielding `(source, bytes)` |
 | `docker.execute(container, [...])` | `str` containing stdout |
 | `docker.execute(container, [...], detach=True)` | `None` |
@@ -410,12 +410,16 @@ of streamed stdout already delivered to the consumer.
 It is not a daemon-side container timeout: it does not stop a started or
 detached container or guarantee cancellation of the command inside it. See
 [Client, setup, and errors](client-and-errors.md) for the default-deadline
-contract. Image pull/inspect preflights and detached-result inspection are
-outside the selected run/execute/logs launch budget; a configured client
-default still applies separately to those launches. `logs` inspects the
-container before its logs CLI starts, outside the deadline. Invalid `timeout`
-values are rejected before that inspection; with a valid timeout, a missing
-container raises `NoSuchContainer` before log collection.
+contract. Image pull/inspect preflights are outside the selected
+run/execute/logs launch budget; a configured client default still applies
+separately to those launches. A detached `run()` returns its `Container`
+from the printed ID without inspecting it, so a missing container surfaces on
+the first property read or `reload()` (see
+[Create commands return lazy handles](client-and-errors.md#create-commands-return-lazy-handles)).
+`logs` inspects the container before its logs CLI starts, outside the
+deadline. Invalid `timeout` values are rejected before that inspection; with a
+valid timeout, a missing container raises `NoSuchContainer` before log
+collection.
 
 `wait` (`docker.wait(x, *, timeout=None)`, also `docker.container.wait`) blocks
 until the selected containers stop, so give anything that may keep running a
@@ -488,6 +492,47 @@ cap. Queue pressure blocks producers rather than dropping output; a record
 `image_stream_buffer_bytes` override falls back to this general budget when
 `None`; see [Registry transfers and archives](registry-and-archives.md).
 
+By default an owned stream keeps every stderr byte it reads, so it can classify
+a nonzero exit at the end. A `stream_buffer_bytes` bound turns that growth into
+`StreamBufferLimitError`, a `BufferError` subclass whose `category` is
+`"stderr_history"`. For a long-lived followed stream whose stderr never stops,
+such as `logs(follow=True, stream=True)` on a container without a TTY, cap the
+history with `DockerClient(stream_stderr_retention_bytes=...)`. It's `None` by
+default, and a value must be a positive integer, never a boolean.
+
+```python
+from pywhales import DockerClient
+
+client = DockerClient(
+    stream_buffer_bytes=1_048_576,
+    stream_stderr_retention_bytes=65_536,
+)
+```
+
+The stream then keeps only the newest bytes of stderr history, up to that value
+or `stream_buffer_bytes` when it is smaller, and a `stderr_history` limit error
+isn't raised. Every stderr record still reaches your code unchanged, and the
+record and queue budgets behave as before. Captured `run()` output and archive
+stderr aren't affected.
+
+The exception type doesn't depend on what was dropped. PyWhales classifies each
+complete stderr record as it arrives and keeps the highest-precedence kind, so
+the exception raised on a nonzero exit is the one
+`pywhales.exceptions.get_docker_exception_type` would pick for the full stderr,
+even when the deciding line has left the retained window, was split across
+reads, or is an unterminated final record. Under `strict_workload_errors` a
+marked workload failure still raises plain `DockerException`. What changes is
+the exception's `stderr` attribute: it holds the retained tail, `DockerTimeout`
+included. This is the only case where exception `stderr` is truncated.
+
+With the option set, anything that reacts to a stream's failure, such as the
+sibling shutdown in a multi-image `pull()` or `push()`, hears about a nonzero
+exit only after stderr reaches end of file, so it sees the final class and
+tail. A descendant that keeps stderr open after the CLI exits delays that
+notice and the end of the stream;
+[Bound post-exit draining](client-and-errors.md#bound-post-exit-draining) ends
+that wait.
+
 For a total across captured output, stream/archive reads and managed stdin
 writes, use `InspectionPolicy.max_total_io_bytes` inside `observation()`. It
 doesn't replace this buffer setting or the separate response, stream and stdin
@@ -526,6 +571,11 @@ Recorded deadline, observation, or reader errors remain deliverable once after
 bounded `tail` unless following is requested; if following, provide a deliberate
 cancellation boundary and keep the stream in a context manager.
 
+A detached handle is lazy: the first property read or `reload()` is its first
+inspect, so a container that already exited and was removed (`remove=True`)
+raises `NoSuchContainer` there. Ownership and cleanup rules are unchanged; see
+[Create commands return lazy handles](client-and-errors.md#create-commands-return-lazy-handles).
+
 Container properties such as `name` and `state` can issue inspect calls and use
 a short-lived cache. Read a property once into a local variable for a coherent
 decision; use `container.reload()` when an explicit refresh is required.
@@ -558,6 +608,12 @@ never become a host bind. An empty name, a name starting with `/`, or a subpath
 that escapes the volume raises `ValueError` before the helper image is built or the
 clone's destination is created. Names starting with `-` follow the operand rule
 above. Local paths refer to the Python host, as with `docker.copy`.
+
+`clone()` creates the destination, runs the two helper copies and returns the
+new `Volume` without a final inspect. The handle is keyed by the name Docker
+printed and loads lazily on its first property read. `timeout` applies to each
+launch separately, not as a total; see
+[Create commands return lazy handles](client-and-errors.md#create-commands-return-lazy-handles).
 
 ## Docker CLI 29 Container Changes
 

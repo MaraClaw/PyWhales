@@ -202,9 +202,15 @@ Space-based pruning uses the keyword-only `max_used_space`, `min_free_space`, an
 Bake subprocess environment overlay.
 
 `create(config=...)` now emits `--buildkitd-config`, and `create` also takes
-`leave`, `node`, and `status_timeout`. `remove` makes its builder optional and
-adds `all_inactive`, `force`, `keep_daemon`, and `keep_state`. Removing builders
-deletes them, so require explicit authorization as for prune.
+`leave`, `node`, and `status_timeout`. It returns a `Builder` keyed by the name
+Buildx printed, without running a builder listing, and `None` with
+`leave=True`, because Buildx then prints no name. Reading any other property or
+calling `reload()` lists the builders; `repr()` never does. See
+[Create commands return lazy handles](client-and-errors.md#create-commands-return-lazy-handles).
+
+`remove` makes its builder optional and adds `all_inactive`, `force`,
+`keep_daemon`, and `keep_state`. Removing builders deletes them, so require
+explicit authorization as for prune.
 
 Docker's own builder `--timeout` is `status_timeout` (an `int` or `timedelta`) on
 `list`, `inspect`, `create`, `prune`, `remove`, and `disk_usage`. `timeout`

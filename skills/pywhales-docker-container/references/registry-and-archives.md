@@ -54,6 +54,15 @@ transfer, including streamed ones, so a missing local image raises
 | `docker.push("x")` | `None` | Owned `(image_reference, bytes)` stream |
 | `docker.push(["x", "y"])` | `None` | Owned stream, or `None` for `[]` |
 
+A blocking `pull` of several unique references resolves its returned handles
+after the transfers finish, with one batch `image.inspect` for all of them.
+Every snapshot is checked against its requested reference (image ID, normalized
+tag, or digest alias), and the handles come back in request order. If a
+snapshot can't be matched, the call raises `ParsingError`; the transfers have
+already completed by then. A single string or one unique reference keeps its own
+inspect, so that handle is keyed by the image ID, never the tag. The batch
+inspection sits outside the `timeout` budget, as described below.
+
 Streaming starts eagerly for one unique reference; for several, workers start
 on first consumption of the stream, not at construction or context entry, and
 at most four concurrent transfers run at once. A bare loop `break` doesn't
@@ -156,6 +165,18 @@ separate deadlines; for the lazy generator the save clock starts at first
 iteration, using the default as configured at that moment when `timeout` is
 omitted. Expiry kills and reaps the local CLI only.
 
+If the CLI exits but a helper it started keeps the archive pipes open, a byte
+or iterator `load()` and a lazy `save()` keep waiting for those pipes by
+default. Set `DockerClient(post_exit_drain_idle_timeout=30)` to bound the wait.
+Once the CLI has exited on its own and no output arrives for that many seconds,
+PyWhales stops draining, kills the launch, and finishes with the CLI's own exit
+status: the tags or bytes read so far on success, or the usual exception. The
+bound never raises a timeout exception, and it doesn't shorten the wait for the
+CLI itself to exit. Only time spent waiting for output counts, so a consumer
+that pauses a lazy `save()` isn't idle, and the generator still yields 64 KiB
+blocks. See
+[Bound post-exit draining](client-and-errors.md#bound-post-exit-draining).
+
 ## Bound Archive Uploads
 
 To cap bytes sent by byte/iterator `load()`, set
@@ -247,6 +268,12 @@ and retained load stdout need their own limits; this isn't a total-memory cap.
 Telemetry reports outcome `limit` and existing reason `other_limit`, without
 adding a schema field or a `total_archive_stderr` counter key.
 
+The [idle bound](#save-and-load) is separate from this allowance: it limits how
+long a post-exit read waits, not how many stderr bytes it may read. With it set,
+a failed lazy `save()` reads its stderr without blocking past the bound, so a
+silent helper holding stderr open delays the `NoSuchImage` or `DockerException`
+the save raises by at most the bound.
+
 ## Telemetry Families
 
 With `telemetry_observer` set, the byte-based `save()` generator reports under
@@ -284,7 +311,10 @@ temporary container, removed on exit, to move files between the local
 filesystem and an image; both forward `pull`, defaulting to `"missing"`, to
 container creation. `docker.import_(source, tag=...)` imports a tarball's
 contents as a new filesystem image; it is unrelated to `load`, which restores
-images previously produced by `save`/`docker save`.
+images previously produced by `save`/`docker save`. It returns an `Image` keyed
+by the image ID Docker printed, without looking it up, so a lookup failure
+surfaces at the first property read or `reload()` instead of at the call. See
+[Create commands return lazy handles](client-and-errors.md#create-commands-return-lazy-handles).
 
 `image.prune(..., timeout=10)` returns CLI text and accepts a keyword-only local
 deadline, validated before filters or lookup. `None` inherits the client default;
