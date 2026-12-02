@@ -10,7 +10,7 @@ import pytest
 from pywhales import Container, DockerClient
 from pywhales.client_config import ParsingError
 from pywhales.components.container.cli_wrapper import PublishedPort
-from pywhales.exceptions import DockerException
+from pywhales.exceptions import DockerException, NoSuchContainer
 from tests.pywhales.components.argv_fakes import Rule, calls, make_fake_cli
 
 CONTAINER_ID = "a" * 64
@@ -522,6 +522,44 @@ def test_port_for_an_unpublished_port_raises_the_cli_error(tmp_path: Path) -> No
     )
     with pytest.raises(DockerException):
         client.container.port("web", 9999)
+
+
+def test_detached_run_returns_the_printed_id_without_a_lookup(tmp_path: Path) -> None:
+    client, log = make_fake_cli(
+        tmp_path,
+        [
+            Rule(match=("run",), stdout=f"{CONTAINER_ID}\n"),
+            Rule(
+                match=("inspect",),
+                stderr=f"Error: No such container: {CONTAINER_ID}\n",
+                exit_code=1,
+            ),
+        ],
+    )
+    container = client.container.run(
+        "busybox", ["true"], detach=True, remove=True, pull="never"
+    )
+    assert str(container) == CONTAINER_ID
+    assert calls(log) == [
+        ["container", "run", "--detach", "--pull", "never", "--rm", "busybox", "true"]
+    ]
+    with pytest.raises(NoSuchContainer):
+        container.reload()
+    assert calls(log)[1:] == [["container", "inspect", CONTAINER_ID]]
+
+
+def test_detached_run_handle_reloads_by_the_printed_id(tmp_path: Path) -> None:
+    client, log = make_fake_cli(
+        tmp_path,
+        [
+            Rule(match=("run",), stdout=f"{CONTAINER_ID}\n"),
+            Rule(match=("inspect",), stdout=PLAIN_INSPECT),
+        ],
+    )
+    container = client.run("busybox", detach=True, pull="never")
+    container.reload()
+    assert container.id == CONTAINER_ID
+    assert calls(log)[1:] == [["container", "inspect", CONTAINER_ID]]
 
 
 @pytest.mark.parametrize("command", [["ls", "-la"], ["--version"]])

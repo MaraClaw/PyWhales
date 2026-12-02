@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pywhales"
-version = "1.4.0"
+version = "1.4.1"
 description = "PyWhales is a typed Python wrapper around the external Docker CLI, providing a convenient and type-safe interface for interacting with Docker containers and images."
 readme = "README.md"
 license = "MIT"
@@ -17,14 +17,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ecr = ["botocore>=1.44.12"]
+ecr = ["botocore>=1.44.17"]
 
 [dependency-groups]
 dev = [
-    "botocore>=1.44.12",
+    "botocore>=1.44.17",
     "packaging>=26.4",
     "ruff>=0.17.6",
-    "ty>=0.0.111",
+    "ty>=1.0.0",
     "pytest>=9.2.0",
     "pytest-mock>=3.17.0",
     "pytz>=2026.6",
@@ -39,7 +39,7 @@ dev = [
     "mkdocstrings==1.0.8",
     "mkdocstrings-python==2.0.11",
     "pymdown-extensions==13.1.2",
-    "coverage>=7.17.5",
+    "coverage>=7.18.0",
     "pytest-asyncio>=1.5.0",
 ]
 

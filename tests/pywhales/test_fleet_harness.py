@@ -1,20 +1,24 @@
 """Offline execution, declaration gates, exact ownership and stop behavior."""
 
 import json
+import random
 import socket
 import subprocess
+from itertools import product
 from pathlib import Path
-from typing import Final, Literal, assert_never, override
+from typing import ClassVar, Final, Literal, assert_never, override
 from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
 
-from scripts.fleet_harness.fake import FakeDriver, Launch, Operation
+from scripts.fleet_harness import scheduler, slots
+from scripts.fleet_harness.fake import FakeDriver, Inventory, Launch, Operation
 from scripts.fleet_harness.models import Plan, RunnableManifest, Step
 from scripts.fleet_harness.records import (
     Cleanup,
     Observation,
+    OwnedResource,
     Peaks,
     RunReport,
     Schedule,
@@ -1339,3 +1343,183 @@ def test_lease_declaration_changes_operation_digest() -> None:
         overlap_plan(at(0.0, queue_lease_seconds=1.0, max_queue_attempts=2)),
     )
     assert baseline.operation_digest != leased.operation_digest
+
+
+def test_expiry_from_a_deep_queue_never_rescans_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a blocker and many waiters whose leases expire newest first, with
+    # every comparison, hash and submission-number read counted.
+    waiters = 400
+
+    class Counting(scheduler.Submission):
+        __slots__ = ()
+        touched = 0
+
+        @override
+        def __eq__(self, other: object) -> bool:
+            Counting.touched += 1
+            return self is other
+
+        @override
+        def __hash__(self) -> int:
+            Counting.touched += 1
+            return id(self)
+
+        @override
+        def __getattribute__(self, name: str) -> object:
+            if name == "number":
+                Counting.touched += 1
+            return super().__getattribute__(name)
+
+    monkeypatch.setattr(scheduler, "Submission", Counting)
+    recipe = overlap_plan(
+        at(0.0, 0.1),
+        at(0.0, 9.0),
+        *(
+            at(0.0, 0.25, queue_lease_seconds=4.0 - 3.0 * n / waiters)
+            for n in range(waiters)
+        ),
+    )
+
+    # When one submission runs at a time.
+    report = run(overlap_manifest(1, error_fraction=1.0), recipe)
+
+    # Then every waiter times out unlaunched, newest first, and no departure
+    # compared the departing waiter with the ones queued around it.
+    ends = [receipt.terminal_seconds for receipt in schedule(report).receipts[2:]]
+    assert report.outcomes.succeeded == 2 and report.outcomes.timed_out == waiters
+    assert ends == sorted(ends, reverse=True)
+    assert schedule(report).peaks.queued == waiters + 1
+    assert Counting.touched <= 10 * waiters
+
+
+def test_inventory_operations_stay_constant_time_as_the_inventory_grows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given identities that count each comparison, hash and slot or endpoint read.
+    count = 400
+
+    class Counting(OwnedResource):
+        touched: ClassVar[int] = 0
+
+        @override
+        def __eq__(self, other: object) -> bool:
+            Counting.touched += 1
+            return super().__eq__(other)
+
+        @override
+        def __hash__(self) -> int:
+            Counting.touched += 1
+            return super().__hash__()
+
+        @override
+        def __getattribute__(self, name: str) -> object:
+            if name in {"slot", "endpoint"}:
+                Counting.touched += 1
+            return super().__getattribute__(name)
+
+    monkeypatch.setattr(slots, "OwnedResource", Counting)
+    driver, lookup = FakeDriver(), slots.Slots(overlap_manifest(assets=count))
+    aliases = ("example-local", "example-context")
+
+    def launch(action: Literal["create", "start", "remove"], number: int) -> Operation:
+        step = Step(
+            scenario="load",
+            endpoint=aliases[number % 2],
+            action=action,
+            asset="example-container",
+        )
+        resource = lookup.resolve(step, number, driver)
+        return driver.begin(step, Launch(number, 1e9, resource, 0.0, 0.0))
+
+    # When many creations through two aliases of one endpoint are looked up by
+    # starts, the newest are removed one by one, and cleanup removes the rest.
+    for number in range(1, count + 1):
+        launch("create", number)
+    for number in range(count + 1, 2 * count + 1):
+        launch("start", number)
+    removed: list[OwnedResource | None] = []
+    for number in range(2 * count + 1, 2 * count + count // 2 + 1):
+        operation = launch("remove", number)
+        driver.finish(operation)
+        removed.append(operation.launch.resource)
+    cleanup = driver.cleanup(plan(), 1000.0)
+    touched = Counting.touched
+
+    # Then work stayed bounded per operation, each removal fell back to the
+    # next newest identity of the shared endpoint, and cleanup went newest first.
+    assert touched <= 30 * count
+    assert removed == list(reversed(driver.ledger))[: count // 2]
+    survivors = tuple(driver.ledger[: count - count // 2])
+    assert cleanup.attempted == cleanup.removed == tuple(reversed(survivors))
+    assert not cleanup.residual and not driver.live
+
+
+def test_inventory_matches_a_list_scan_under_random_acquire_and_release() -> None:
+    # Given a naive list of acquisitions over two slots and two endpoints.
+    rng = random.Random(7)
+    kinds = (
+        ("example-container", "example-rollback"),
+        ("example-daemon", "other-daemon"),
+    )
+    inventory, oracle = Inventory(), list[OwnedResource]()
+
+    for number in range(600):
+        # When identities are acquired and released in random order.
+        if oracle and rng.random() < 0.4:
+            gone = rng.choice(oracle)
+            oracle.remove(gone)
+            inventory.remove(gone)
+        else:
+            item = OwnedResource(
+                endpoint=rng.choice(kinds[1]),
+                kind="container",
+                identity=f"fake-{number}",
+                slot=rng.choice(kinds[0]),
+                namespace="synthetic-offline-run",
+                marker="synthetic-owner-marker",
+            )
+            oracle.append(item)
+            inventory.add(item)
+
+        # Then order, snapshots, membership and the latest per key all agree.
+        assert list(inventory) == oracle and len(inventory) == len(oracle)
+        assert inventory.newest_first() == tuple(reversed(oracle))
+        assert all(item in inventory for item in oracle)
+        for slot, endpoint in product(*kinds):
+            expected = next(
+                (
+                    i
+                    for i in reversed(oracle)
+                    if (i.slot, i.endpoint) == (slot, endpoint)
+                ),
+                None,
+            )
+            assert inventory.latest(slot, endpoint) == expected
+
+
+def test_aliases_of_one_endpoint_share_the_latest_identity_through_removals() -> None:
+    # Given two creations through different aliases of one effective endpoint.
+    recipe = overlap_plan(
+        at(0.0, 0.1, "create", endpoint="example-local"),
+        at(0.2, 0.1, "create", endpoint="example-context"),
+        at(0.4, 0.1, "remove", endpoint="example-local"),
+        at(0.6, 0.1, "remove", endpoint="example-context"),
+        at(0.8, 0.1, "start", endpoint="example-local"),
+    )
+
+    # When each removal and a later start look the slot up through the other alias.
+    report = run(overlap_manifest(1, "operation_count", 5), recipe)
+
+    # Then both identities are removed newest first, the start finds none, and
+    # nothing remains for cleanup.
+    assert [item.identity for item in report.ledger] == ["fake-1", "fake-2"]
+    assert [outcome for *_, outcome in receipts(report)] == [
+        "succeeded",
+        "succeeded",
+        "succeeded",
+        "succeeded",
+        "failed",
+    ]
+    assert report.cleanup.attempted == () and not report.cleanup.residual

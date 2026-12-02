@@ -42,6 +42,22 @@ def test_execution_policy_uses_supplied_config_without_constructor_overrides() -
     assert client.client_config.raw_diagnostics is True
 
 
+def test_client_forwards_drain_and_stderr_retention_options() -> None:
+    client = DockerClient(
+        post_exit_drain_idle_timeout=1.25, stream_stderr_retention_bytes=128
+    )
+    config = client.client_config
+    assert config.post_exit_drain_idle_timeout == 1.25
+    assert config.stream_stderr_retention_bytes == 128
+
+    supplied = DockerClient(
+        client_config=config,
+        post_exit_drain_idle_timeout=0,
+        stream_stderr_retention_bytes=0,
+    )
+    assert supplied.client_config is config
+
+
 def test_execution_policy_is_isolated_when_clients_are_constructed() -> None:
     safe = DockerClient(stream_buffer_bytes=31)
     raw = DockerClient(stream_buffer_bytes=17, raw_diagnostics=True)

@@ -239,6 +239,34 @@ class AdmittedStream[T](AbstractContextManager["AdmittedStream[T]"], Iterator[T]
         return False
 
 
+def abandon_entered(
+    request: AdmissionRequest,
+    source: AbstractContextManager[Iterator[object]],
+    original: BaseException,
+) -> None:
+    """Exit an entered source and release its permit when no stream took them.
+
+    This needs no stream core or condition, so it still works when allocating
+    those is what failed. The source exits under the request's operation scope with
+    ``original`` as its failure, and the permit is released once as failed. An
+    independent exit failure raises in a ``BaseExceptionGroup`` after ``original``.
+    """
+    request._owner._begin_close(request)
+    cleanup_error: BaseException | None = None
+    try:
+        with operation_scope(id(request._owner), request._ticket.admission_id):
+            source.__exit__(type(original), original, original.__traceback__)
+    except BaseException as error:
+        if error is not original:
+            cleanup_error = error
+    finally:
+        request._owner._release(request, Outcome.FAILED)
+    if cleanup_error is not None:
+        raise BaseExceptionGroup(
+            "stream operation and cleanup failed", [original, cleanup_error]
+        )
+
+
 def _combine_failures(
     previous: BaseException | None, error: BaseException
 ) -> BaseException:

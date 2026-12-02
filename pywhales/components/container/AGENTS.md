@@ -63,7 +63,9 @@
   root aliases (`docker.run`, `docker.start`, and so on), and the `Container` handle (`execute`, `start`, `copy_from`,
   `copy_to`, `export`, `logs`; there's no handle `run()`). `None` inherits `ClientConfig.default_timeout`.
   Expiry kills and reaps only the local CLI and raises `DockerTimeout`; it doesn't stop or cancel container-side
-  work. Post-exit draining is unchanged. Parent and runtime guides cover the shared semantics.
+  work. Post-exit draining is unchanged unless the client sets `post_exit_drain_idle_timeout`, which can end an
+  idle drain without replacing the CLI's exit status. The [runtime guide](../../AGENTS.md#observation-and-subprocesses)
+  covers the shared semantics.
 - `start()` validates `timeout` first in every mode (unattached, captured, streamed) and entry point, before the
   container iterable is consumed or the empty-request return. An invalid value raises `ValueError` even for `[]`;
   a valid one with `[]` returns `None` without a launch. The multi-container attach and unattached-stream errors
@@ -71,7 +73,7 @@
   `checkpoint` and `checkpoint_dir` (restoring needs an experimental daemon).
 - Preflights stay outside the selected per-launch deadline. `run()` completes `ImageCLI` lookup or pulling and
   `logs()` completes inspection first; `execute()`, `copy()`, and `export()` finish validation, argv assembly, and
-  executable lookup first. A detached `run()` doesn't budget the returned handle's lookup.
+  executable lookup first.
 - Attach and stream ownership is unchanged. Streamed `start()`, `execute()`, `run()`, and `logs()` return owned
   streams whose deadline advances even when nobody iterates; close them or use the context manager on early exit.
   TTY output is forwarded and the returned text is empty. `copy()` local paths are on the Python host.

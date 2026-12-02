@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
+from threading import Condition
 from typing import TYPE_CHECKING
 
 from ._contracts import validate_demand
 from ._guard import operation_scope
 from ._state import Bucket, Outcome, Ticket
-from ._stream import AdmittedStream
+from ._stream import AdmittedStream, abandon_entered
 
 if TYPE_CHECKING:
     from ._owner import AdmissionOwner
@@ -31,7 +32,7 @@ class AdmissionRequest:
         self._owner = owner
         self._bucket = bucket
         self._timeout = timeout
-        self._ticket = Ticket(demand=demand)
+        self._ticket = Ticket(Condition(owner._lock), demand=demand)
 
     def try_resize(self, demand: int) -> bool:
         """Atomically try to replace this active reservation without waiting.
@@ -79,9 +80,12 @@ class AdmissionRequest:
     ) -> AdmittedStream[T]:
         """Admit before factory invocation and source entry, then own its context.
 
-        Factory and failed entry own partial-resource cleanup. One outer permit
-        covers all direct SDK children, including composite image streams. Source
-        lifecycle behavior is delegated, not replaced or retrofitted into the SDK.
+        Factory and failed entry own partial-resource cleanup. If building the
+        stream fails after entry, the entered source is exited with that failure and
+        the permit is released once as failed before it propagates; a cleanup failure
+        joins it in a ``BaseExceptionGroup``. One outer permit covers all direct SDK
+        children, including composite image streams. Source lifecycle behavior is
+        delegated, not replaced or retrofitted into the SDK.
         """
         self._owner._acquire(self)
         try:
@@ -91,4 +95,8 @@ class AdmissionRequest:
         except BaseException:
             self._owner._release(self, Outcome.FAILED)
             raise
-        return AdmittedStream(self, source, iterator)
+        try:
+            return AdmittedStream(self, source, iterator)
+        except BaseException as error:
+            abandon_entered(self, source, error)
+            raise

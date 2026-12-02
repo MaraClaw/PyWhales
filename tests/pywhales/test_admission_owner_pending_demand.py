@@ -1,6 +1,6 @@
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from threading import Barrier, Event
 from unittest.mock import patch
 
@@ -11,6 +11,7 @@ from pywhales.admission import (
     AdmissionOwner,
     AdmissionQueueTimeout,
     AdmissionRejected,
+    AdmissionRequest,
     ClassLimit,
     EndpointIdentity,
     PressureClass,
@@ -19,6 +20,25 @@ from pywhales.admission import (
 )
 from pywhales.admission._state import UINT64_MAX, Outcome
 from pywhales.telemetry import AdmissionDecisionRecord, TelemetryRecord
+
+
+@contextmanager
+def queued_signal(*requests: AdmissionRequest) -> Generator[Event]:
+    queued = Event()
+    with ExitStack() as patches:
+        for request in requests:
+
+            def signal_wait(
+                timeout: float | None = None,
+                wait_for: Callable[[float | None], bool] = request._ticket.wake.wait,
+            ) -> bool:
+                queued.set()
+                return wait_for(timeout)
+
+            patches.enter_context(
+                patch.object(request._ticket.wake, "wait", side_effect=signal_wait)
+            )
+        yield queued
 
 
 @pytest.mark.parametrize("capacity", [None, 0, 1])
@@ -72,12 +92,8 @@ def test_competing_classes_share_exact_budget_and_cancellation_reuses_it() -> No
         owner.request(p).stream(lambda: nullcontext(iter(()))) for p in (first, second)
     ]
     requests = [owner.request(p, demand=3) for p in (first, second)]
-    start, queued, rejected = Barrier(3), Event(), Event()
-    wait = owner._condition.wait
-
-    def signal_wait(timeout: float | None = None) -> bool:
-        queued.set()
-        return wait(timeout)
+    replacement = owner.request(first, demand=3)
+    start, rejected = Barrier(3), Event()
 
     def compete(index: int) -> str:
         start.wait(3)
@@ -93,7 +109,7 @@ def test_competing_classes_share_exact_budget_and_cancellation_reuses_it() -> No
 
     with (
         ThreadPoolExecutor(2) as executor,
-        patch.object(owner._condition, "wait", side_effect=signal_wait),
+        queued_signal(*requests, replacement) as queued,
     ):
         futures = [executor.submit(compete, i) for i in range(2)]
         try:
@@ -103,7 +119,6 @@ def test_competing_classes_share_exact_budget_and_cancellation_reuses_it() -> No
             assert sum(request.cancel() for request in requests) == 1
             assert {future.result(3) for future in futures} == {"rejected", "cancelled"}
             queued.clear()
-            replacement = owner.request(first, demand=3)
             result = executor.submit(replacement.call, lambda: 11)
             assert queued.wait(3)
             streams[0].close()
@@ -140,21 +155,9 @@ def test_equal_endpoint_owners_have_independent_queue_budgets() -> None:
         results = []
         try:
             for owner in owners:
-                queued = Event()
-                wait = owner._condition.wait
-
-                def signal_wait(
-                    timeout: float | None = None,
-                    signal: Event = queued,
-                    wait_for: Callable[[float | None], bool] = wait,
-                ) -> bool:
-                    signal.set()
-                    return wait_for(timeout)
-
-                with patch.object(owner._condition, "wait", side_effect=signal_wait):
-                    results.append(
-                        executor.submit(owner.request(pressure).call, lambda: 7)
-                    )
+                request = owner.request(pressure)
+                with queued_signal(request) as queued:
+                    results.append(executor.submit(request.call, lambda: 7))
                     assert queued.wait(3)
             assert [owner.snapshot().classes[0].demand.pending for owner in owners] == [
                 1,
@@ -183,32 +186,27 @@ def test_waiter_terminal_cleanup_releases_owner_budget(terminal: str) -> None:
     ]
     try:
         if terminal == "timeout":
+            request = owner.request(first, queue_timeout=1)
             with (
                 patch("pywhales.admission._owner.monotonic", side_effect=[0, 0, 1]),
-                patch.object(owner._condition, "wait", return_value=True),
+                patch.object(request._ticket.wake, "wait", return_value=True),
                 pytest.raises(AdmissionQueueTimeout),
             ):
-                owner.request(first, queue_timeout=1).call(lambda: None)
+                request.call(lambda: None)
         else:
+            request = owner.request(first)
             with (
                 patch.object(
-                    owner._condition, "wait", side_effect=RuntimeError("wait failed")
+                    request._ticket.wake,
+                    "wait",
+                    side_effect=RuntimeError("wait failed"),
                 ),
                 pytest.raises(RuntimeError, match="wait failed"),
             ):
-                owner.request(first).call(lambda: None)
-        queued = Event()
-        wait = owner._condition.wait
-
-        def signal_wait(timeout: float | None = None) -> bool:
-            queued.set()
-            return wait(timeout)
-
-        with (
-            ThreadPoolExecutor(1) as executor,
-            patch.object(owner._condition, "wait", side_effect=signal_wait),
-        ):
-            result = executor.submit(owner.request(second).call, lambda: 42)
+                request.call(lambda: None)
+        waiting = owner.request(second)
+        with ThreadPoolExecutor(1) as executor, queued_signal(waiting) as queued:
+            result = executor.submit(waiting.call, lambda: 42)
             assert queued.wait(3)
             streams[1].close()
             assert result.result(3) == 42

@@ -177,7 +177,8 @@ def test_queued_reconciliation_checks_lease_after_admission() -> None:
         assert release.wait(3)
 
     first, first_result = _spawn(lambda: admission.request(pressure).call(hold))
-    wait = admission._condition.wait
+    request = admission.request(pressure)
+    wait = request._ticket.wake.wait
 
     def signal(timeout: float | None = None) -> bool:
         queued.set()
@@ -186,13 +187,19 @@ def test_queued_reconciliation_checks_lease_after_admission() -> None:
     workers: list[Thread] = []
     try:
         assert active.wait(3)
-        with patch.object(admission._condition, "wait", side_effect=signal):
+        with (
+            patch.object(
+                admission, "request", return_value=request
+            ) as admission_request,
+            patch.object(request._ticket.wake, "wait", side_effect=signal),
+        ):
             worker, result = _spawn(lambda: owner.reconcile(claimed))
             workers.append(worker)
             assert queued.wait(3)
             clock.now += 10
             release.set()
             worker.join(3)
+        admission_request.assert_called_once_with(pressure, None)
         assert isinstance(result.get(timeout=3), StoreConflict)
         assert endpoint.trace == []
     finally:

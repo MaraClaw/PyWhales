@@ -28,8 +28,10 @@ lifecycle guidance in the relevant reference rather than copying an example
 from another Docker library. Client construction and introspection don't
 establish daemon or plugin availability.
 
-The guidance describes source APIs for project version 1.4.0.
-An installed version string alone isn't proof of support. Check the client's captured-output cap and strict interpolation environment,
+The guidance describes source APIs for project version 1.4.1.
+An installed version string alone isn't proof of support. Check the client's
+captured-output cap, post-exit drain idle bound, stream stderr retention and
+strict interpolation environment,
 Swarm task hydration, the `pywhales[ecr]` extra, Docker CLI 29
 additions (the checkpoint group, raw-text flags, Buildx history and policy,
 Compose stats and wait), inherited
@@ -37,8 +39,9 @@ environment selection, archive stderr allowances, Swarm hydrated listings,
 reconciliation lease renewal, node and standalone targets,
 completion/restart/failure keywords, strict workload
 errors, schema-11 stop attribution and exporter counts, refusal/admission correlation,
-owner active and class/owner queued demand, shared IO and launch-attempt/child-slot
-limits, startup health intervals and profile approvals, GPU probing and the
+owner active and class/owner queued demand (with fair owner-demand grants),
+shared IO and launch-attempt/child-slot limits, cancel-token wakeups, startup
+health intervals and profile approvals, GPU probing and the
 `require_gpu` preflight, optional manager leadership, prune deadlines, stdin policy fields, inventory kinds, and typed stream returns
 before copying their examples:
 
@@ -47,9 +50,10 @@ from annotationlib import Format, get_annotations
 from dataclasses import fields
 from importlib.util import find_spec
 from inspect import signature
+from threading import Event
 from typing import get_args, get_overloads
 
-from pywhales import DockerClient, InspectionPolicy, docker
+from pywhales import CancelToken, DockerClient, InspectionPolicy, docker
 from pywhales.admission import (
     AdmissionOwner,
     ClassLimit,
@@ -129,6 +133,10 @@ client_parameters = signature(DockerClient).parameters
 print(client_parameters["max_captured_output_bytes"])  # int | None = None
 print(client_parameters["strict_interpolation_environment"])  # bool = False
 print({f.name: f.default for f in fields(ClientConfig)}["max_captured_output_bytes"])
+print(client_parameters["post_exit_drain_idle_timeout"])  # float | None = None
+print(client_parameters["stream_stderr_retention_bytes"])  # int | None = None
+print([f.name for f in fields(ClientConfig)][-2:])  # both new options come last
+print(issubclass(CancelToken, Event))  # True: wherever cancel: Event is accepted
 print("hydrate" in signature(docker.service.ps).parameters)  # True
 print("hydrate" in signature(docker.node.ps).parameters)  # True
 print("hydrate" in signature(docker.stack.ps).parameters)  # True
@@ -138,6 +146,7 @@ print(find_spec("botocore") is not None)  # True only with pywhales[ecr]
 print(signature(DockerClient).parameters["strict_workload_errors"])  # bool = False
 print({f.name: f.default for f in fields(ClientConfig)}["strict_workload_errors"])
 print(signature(AdmissionOwner, annotation_format=Format.STRING))  # both owner caps
+print(signature(AdmissionOwner).parameters["fair_owner_demand"])  # bool = False
 print([f.name for f in fields(AdmissionDecisionRecord)])
 print([f.name for f in fields(LaunchRecord)])  # includes admission_id
 print([f.name for f in fields(RefusalRecord)])  # no execution measurements
@@ -280,6 +289,11 @@ Look for `completion_services: tuple[str, ...] = ()` on `capture_compose`, and
   and the `AdmissionOutcome` value `owner_demand_full`, separately from the
   queue-only bounds and their outcomes. Streams retain active demand through
   cleanup and in-flight reads.
+- Keyword-only `fair_owner_demand: bool = False` on `AdmissionOwner`, which
+  matters only with `owner_demand_capacity`: it refuses owner demand to a
+  request that arrived after another class's head that is waiting only for owner
+  demand capacity. Under `REJECT` the refusal reports `owner_demand_full`, so
+  `OutcomeCounts` and `AdmissionOutcome` gain no member for it.
 - `max_total_stdin_bytes: int | None = None` on `InspectionPolicy`: a positive
   value enables bounded captured input and accounts archive uploads separately
   from response and stream output. `None` does not enable uncapped observed input.
@@ -289,13 +303,26 @@ Look for `completion_services: tuple[str, ...] = ()` on `capture_compose`, and
   blocks convergence without creating a new terminal failure reason.
 - `strict_env_transport: bool = False` on `DockerClient` and on `ClientConfig`
   (import the latter from `pywhales.client_config`, not the package root).
-- `max_captured_output_bytes: int | None = None` on `DockerClient` and as the last
+- `max_captured_output_bytes: int | None = None` on `DockerClient` and as a
   `ClientConfig` field, and `strict_interpolation_environment: bool = False` on both.
   A signature proves the keyword exists, not behavior: the cap applies only to
   captured output outside `observation()`, overflowing with
   `ObservationLimitError` reason `response`, and the strict flag affects only
   `stack.deploy()` and `buildx.bake()` overlays. See
   [Cap captured output](client-and-errors.md#cap-captured-output).
+- `post_exit_drain_idle_timeout: float | None = None` and
+  `stream_stderr_retention_bytes: int | None = None` on `DockerClient`, as the
+  last two `ClientConfig` fields. A signature proves the keywords exist, not
+  behavior. The first bounds how long a drain may sit idle after the CLI exits
+  while a descendant holds a pipe open and finishes with the CLI's own status,
+  never `DockerTimeout`. The second keeps only the newest bytes of owned-stream
+  stderr and never raises the `stderr_history` buffer limit. Both default to
+  off. See [Bound post-exit draining](client-and-errors.md#bound-post-exit-draining)
+  and [Bound stream buffering](containers-and-output.md#bound-stream-buffering).
+- `CancelToken`, exported from `pywhales`, with `issubclass(CancelToken, Event)`
+  true. A signature can't show whether a wait polls: scoped waits stop polling
+  only when every cancel token in scope is a `CancelToken`. See
+  [CancelToken waits](observation-and-convergence.md#wake-blocked-waits-with-canceltoken).
 - Keyword-only `hydrate: bool = False` on `service.ps`, `node.ps`, `stack.ps`,
   `task.list` and `stack.services`, and on the matching `Service`, `Node` and
   `Stack` handle methods. See
@@ -461,8 +488,11 @@ assert before["total_io"] == 0  # detached immutable snapshot
    `docker.run("alpine:3.22", ["echo", "ok"], remove=True)` and expect `"ok"`.
    This can pull an image; don't run it under a no-Docker or no-network constraint.
 4. Check the contract that matters: text content, detached object, exhausted
-   stream, exported files, or a local image. Add a deliberate nonzero command
-   such as `["false"]` only in an authorized disposable run to check error handling.
+   stream, exported files, or a local image. A detached container, a created
+   volume, an imported image and a created builder are lazy handles: read a
+   property or call `reload()` to confirm the resource exists. Add a deliberate
+   nonzero command such as `["false"]` only in an authorized disposable run to
+   check error handling.
 5. Report checks performed separately from checks blocked by unavailable
    engines, credentials, builders, or plugin versions. Don't call static
    signature checks an integration test.

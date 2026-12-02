@@ -185,6 +185,10 @@ class ClientConfig:
         max_captured_output_bytes: Positive cap on combined captured stdout and
             stderr bytes per launch, or ``None`` for no client cap. A tighter
             observation response limit still applies.
+        post_exit_drain_idle_timeout: Positive finite seconds to wait for pipe
+            progress after natural CLI exit, or ``None`` to keep existing waits.
+        stream_stderr_retention_bytes: Positive byte cap on retained stderr
+            history for each owned stream, or ``None`` to keep existing behavior.
     """
 
     config: ValidPath | None = None
@@ -224,6 +228,8 @@ class ClientConfig:
     compose_ansi: Literal["never", "always", "auto"] | None = None
     strict_interpolation_environment: bool = False
     max_captured_output_bytes: int | None = None
+    post_exit_drain_idle_timeout: float | None = None
+    stream_stderr_retention_bytes: int | None = None
 
     def __post_init__(self) -> None:
         """Validate and copy environment settings and budgets without probing the CLI.
@@ -241,10 +247,20 @@ class ClientConfig:
                 self.inherited_environment_names
             )
         utils.validate_timeout(self.default_timeout)
+        idle_timeout = self.post_exit_drain_idle_timeout
+        try:
+            if idle_timeout is not None and not isinstance(idle_timeout, (int, float)):
+                raise TypeError
+            utils.validate_timeout(idle_timeout)
+        except OverflowError, TypeError, ValueError:
+            raise ValueError(
+                "post_exit_drain_idle_timeout must be positive finite seconds or None"
+            ) from None
         for name, budget in (
             ("image_stream_buffer_bytes", self.image_stream_buffer_bytes),
             ("stream_buffer_bytes", self.stream_buffer_bytes),
             ("max_captured_output_bytes", self.max_captured_output_bytes),
+            ("stream_stderr_retention_bytes", self.stream_stderr_retention_bytes),
         ):
             if budget is not None and (type(budget) is not int or budget <= 0):
                 raise ValueError(f"{name} must be a positive integer or None")

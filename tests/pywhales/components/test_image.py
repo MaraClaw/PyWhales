@@ -2015,10 +2015,21 @@ def test_nonstream_image_operations_keep_eager_results_and_deduplication(
         if operation == "pull"
         else image_commands.client.image.push
     )
-    with patch(
-        "pywhales.components.image.cli_wrapper.run",
-        return_value=b'[{"Id": "sha256:test"}]',
-    ) as run:
+    # A pull of several references resolves its handles with one batch inspect
+    # instead of one lookup per reference, so that call is patched here.
+    batch = [
+        Image(image_commands.client.client_config, name, is_immutable_id=True)
+        for name in ("one", "two")
+    ]
+    with (
+        patch(
+            "pywhales.components.image.cli_wrapper.run",
+            return_value=b'[{"Id": "sha256:test"}]',
+        ) as run,
+        patch.object(
+            image_commands.client.image, "inspect", return_value=batch
+        ) as inspect,
+    ):
         result = method(names)
 
     assert image_commands.children == {}
@@ -2028,10 +2039,10 @@ def test_nonstream_image_operations_keep_eager_results_and_deduplication(
     if operation == "push":
         assert result is None
     elif multiple:
-        assert isinstance(result, list)
-        assert all(isinstance(image, Image) for image in result)
-        assert len(result) == 2
+        inspect.assert_called_once_with(["one", "two"])
+        assert result == batch
     else:
+        inspect.assert_not_called()
         assert isinstance(result, Image)
 
 
@@ -2974,9 +2985,8 @@ def test_pool_tasks_each_run_in_a_fresh_copy_of_the_callers_context(
     ready = Barrier(4)
 
     def fake_run(full_cmd: Command, *args: object, **kwargs: object) -> str:
+        # Pulls no longer inspect each image afterwards, so only transfers reach here.
         command = [str(part) for part in full_cmd]
-        if command[1:3] == ["image", "inspect"]:
-            return json.dumps([{"Id": "sha256:" + command[-1]}])
         seen.append((get_observation(), caller.get(), get_ident()))
         caller.set(f"leaked-by-{command[-1]}")
         if len(seen) <= 4:

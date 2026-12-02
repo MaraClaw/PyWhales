@@ -1,8 +1,9 @@
 """Mutable lock-owned admission tickets, occupancy, and fixed counters."""
 
-from collections import deque
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import IntEnum
+from threading import Condition
 from typing import TYPE_CHECKING, Final
 
 from pywhales.telemetry import AdmissionId
@@ -39,9 +40,16 @@ class Outcome(IntEnum):
 
 @dataclass(eq=False, slots=True)
 class Ticket:
-    """Mutable request transitions protected by its owner's condition lock."""
+    """Mutable request transitions protected by its owner's condition lock.
 
+    ``wake`` is this request's own condition on the owner lock: only its queued
+    acquirer waits on it, so a targeted ``notify()`` wakes exactly that ticket.
+    ``arrival`` orders activations within one owner.
+    """
+
+    wake: Condition
     demand: int = 1
+    arrival: int = 0
     started: bool = False
     cancelled: bool = False
     active: bool = False
@@ -61,7 +69,7 @@ class Bucket:
     def __init__(self, limit: ClassLimit) -> None:
         self.limit = limit
         self.active = 0
-        self.pending: deque[Ticket] = deque()
+        self.pending: OrderedDict[Ticket, None] = OrderedDict()
         self.active_high_water = 0
         self.pending_high_water = 0
         self.active_demand = 0
@@ -76,20 +84,37 @@ class Bucket:
         capacity = self.limit.demand_capacity
         return capacity is None or self.active_demand + demand <= capacity
 
+    @property
+    def head(self) -> Ticket | None:
+        """Return the oldest pending ticket, the only one that may be granted."""
+        return next(iter(self.pending), None)
+
+    def admits(self, demand: int) -> bool:
+        """Check class occupancy and demand; the caller owns the admission lock."""
+        return self.active < self.limit.active and self.fits(demand)
+
     def enqueue(self, ticket: Ticket) -> None:
         """Account for one pending ticket under the admission lock."""
-        self.pending.append(ticket)
+        self.pending[ticket] = None
         self.pending_demand += ticket.demand
         self.pending_high_water = max(self.pending_high_water, len(self.pending))
         self.pending_demand_high_water = max(
             self.pending_demand_high_water, self.pending_demand
         )
 
-    def dequeue(self, ticket: Ticket) -> None:
-        """Remove a still-pending ticket exactly once under the admission lock."""
-        if ticket in self.pending:
-            self.pending.remove(ticket)
-            self.pending_demand -= ticket.demand
+    def dequeue(self, ticket: Ticket) -> bool:
+        """Remove a still-pending ticket in constant time under the admission lock.
+
+        Returns:
+            True only if this call removed the ticket while it led the queue, so the
+            caller must wake the next head. Repeated calls return False.
+        """
+        if ticket not in self.pending:
+            return False
+        was_head = self.head is ticket
+        del self.pending[ticket]
+        self.pending_demand -= ticket.demand
+        return was_head
 
     def reserve(self, ticket: Ticket) -> None:
         """Account for one active grant under the admission lock."""

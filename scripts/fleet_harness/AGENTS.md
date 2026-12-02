@@ -6,11 +6,11 @@ Fake-only simulation and non-authorizing transport decisions; no README here. Re
 
 | File | Change here |
 | --- | --- |
-| `models.py` | Resolved manifest, `Step` with arrival/queue-lease/fixed or exponential retry settings, `QueueRetryExponential`, bounded `Plan`, `authorize` preflight, schedule version and deadline helpers |
+| `models.py` | Resolved manifest, `Step` with arrival/queue-lease/fixed or exponential retry settings and its worst-case `queue_records`, `QueueRetryExponential`, `Plan` bounded by samples and the optional `maximum_queue_records`, `authorize` preflight, schedule version and deadline helpers |
 | `runner.py` | Sequential loop, dispatch of scheduled plans, observation summaries, owned ledger, operation digest, and cleanup orchestration |
-| `scheduler.py` | Opt-in overlapping load: event heap, FIFO queue under global and per-action limits, tie ordering, early-stop drain |
-| `slots.py` | Slot-to-identity resolution and the asset cap, shared by the sequential and scheduled paths |
-| `fake.py` | In-memory clock, operation phases (`begin`/`advance_phase`/`finish`/`lapse`), and exact-identity cleanup |
+| `scheduler.py` | Opt-in overlapping load: event heap, insertion-ordered FIFO queue keyed by submission number under global and per-action limits, tie ordering, early-stop drain |
+| `slots.py` | Slot-to-identity resolution (latest live identity from the driver's `Inventory`) and the asset cap, shared by the sequential and scheduled paths |
+| `fake.py` | In-memory clock, operation phases (`begin`/`advance_phase`/`finish`/`lapse`), the `Inventory` of live identities, and exact-identity cleanup |
 | `records.py` | Simulation reports, versioned binding evidence and canonical fingerprints, frozen schedule receipts and peaks, population/call accounting, status reasons, withheld connections |
 | `timeline.py` | Pure receipt arithmetic: settled peaks, FIFO order, and the fixed `schedule_*` reconciliation codes |
 | `export.py` | `export_result` and `ExportRefused`: synthetic, non-authorizing contract evidence from a run report |
@@ -46,12 +46,27 @@ Fake-only simulation and non-authorizing transport decisions; no README here. Re
   and pending-retry work, drops later arrivals, and lets active operations drain through their own deadlines before the `finally` cleanup.
 - Same-slot work resolves the latest live identity at admission. A removal commits at its phase end only if that is
   before its deadline and the identity is still live; later starts then fail instead of using a stale resource.
+- Queue departures and live-inventory operations are constant time, so a run scales linearly in submissions. `Simulation.queue` maps
+  submission number to its waiting attempt in enqueue order with no tombstones: expiry, admission and cancellation delete by identity,
+  its length is the queued count behind `peaks.queued`, its first entry is the admission head, and a retry re-enters at the tail by attempt
+  enqueue time. `FakeDriver.live` is an `Inventory`: live identities in acquisition order (compared by value; each is unique per launch)
+  plus that order per slot and *effective* endpoint, so aliases of one endpoint share identities and removing the newest falls back to the next newest.
+  Cleanup walks a newest-first snapshot and reports `residual` in acquisition order; `AssetLimit` still counts the whole `ledger`.
+  Keep whole-queue and whole-inventory scans out of expiry, lookup, removal and cleanup; tests count comparisons, hashes and reads, never time.
+- Optional plan-level `maximum_queue_records` (strict integer from 1 to `QUEUE_RECORD_CEILING`, 1,000,000: about 550 MiB of retained records at a
+  measured 550 bytes each) caps retained `QueueAttempt` and `QueueBackoff` records as `repetitions` times the sum of each step's `queue_records`.
+  A step without `queue_lease_seconds` retains none (its receipt has no `attempts`); a leased one retains at most `max_queue_attempts` (default 1)
+  attempts plus, if a backoff is declared, one fewer backoffs, because only an expired non-final attempt waits. The count is a static upper
+  bound over every step: it ignores termination slicing and early stops, and cap equal to the bound passes. Above it, `Plan` validation fails
+  after the sample, metric and arrival checks with the fixed payload-free type `queue_record_cap` (the CLI shows `invalid` at `$`).
+  Unset omits the field from serialization. It never reaches reports or operation digests, so legacy plans validate and report unchanged; the
+  shared `PositiveCount` is not tightened.
 - `Schedule` is frozen: receipts bind actions; `peaks.per_action` is canonical, sorted by action, and includes launched actions only.
   Recount active `[admission, terminal)` and every queued attempt's `[enqueued_seconds, ended_seconds)` span, settled per timestamp; legacy receipts without `attempts` retain `[arrival, admission or unlaunched terminal)`.
 - Schedule version follows the whole plan, including rejected plans: implicit v1 without serialized `version` for no backoff, v2 for fixed-only, v3 if any step declares exponential backoff. The separate `Binding.version` stays 1. Delayed receipts include `backoffs` (empty when no lease expired), with half-open `started_seconds`/`ended_seconds` intervals joining consecutive attempts or a pending terminal outcome; other receipts omit them. Legacy v1/v2 serialization and operation digests stay unchanged.
 - Leased receipts retain contiguous, non-overlapping attempt lineage, or explicit intervening backoffs, within the lease/deadline/attempt budget, with at most one admission. `Schedule.coherent` and `timeline.lineage`/`is_ordered`/`peak_counts`/`reconcile` independently validate imported alternating histories, fixed or capped exponential delays, original deadlines, terminal events and FIFO order without scheduler replay; unexplained gaps reject. Backoff spans never contribute to queue peaks. Each logical submission still has one terminal outcome and one queue-wait sample measured from original arrival, including backoff time; exported `all_submissions` counts submissions, not retries.
 - Pending cancellations establish one stop timestamp: imported unlaunched histories cannot terminate after it, even if relabeled as deadline timeouts. Admitted work may drain afterward; terminal events exactly at stop retain event-order semantics.
-- Pydantic validation types are fixed and payload-free: `schedule_order` (numbering/FIFO), `schedule_peaks` (receipt recount,
+- Pydantic validation types are fixed and payload-free; `queue_record_cap` is the plan-level code above, the rest are schedule codes: `schedule_order` (numbering/FIFO), `schedule_peaks` (receipt recount,
   including per-action peaks), `schedule_binding` (actions, offsets, repetitions, status, sequential/scheduled),
   `schedule_concurrency` (global/per-action cap), `schedule_times` (sample order/times, window, deadline).
 - `RunReport` counts outcomes once per submission, retains failure/unavailable timings, and enforces `provider_calls == command_count + len(cleanup.attempted)` plus status/reason consistency.
@@ -79,11 +94,11 @@ The CLI sanitizes `schedule_*` types to `invalid` plus a schema-known path (for 
 ## Focused Checks
 
 Tests under `tests/pywhales/`: `test_fleet_harness.py` covers preflight, stops, retention, cleanup/residuals, accounting, compatibility,
-and overlap (simultaneous arrivals, lease retries/exhaustion, original deadlines, no retries after launch, pending-retry cancellation, legacy digests, same-slot lifecycle, drain, injected-failure cleanup, lineage tampering); its `overlap_manifest`,
+and overlap (simultaneous arrivals, lease retries/exhaustion, original deadlines, no retries after launch, pending-retry cancellation, legacy digests, same-slot lifecycle, drain, injected-failure cleanup, lineage tampering, and probe-counted deep-queue expiry, inventory growth, alias fallback and a list-scan oracle for `Inventory`); its `overlap_manifest`,
 `overlap_plan` and `at` helpers are reused. `test_fleet_harness_cli.py` covers exits/sanitized errors with Docker absent from `PATH`;
 `test_transport_experiment.py` covers comparisons, `test_fleet_report.py` overlapping exports, `test_json_tooling.py` digests/SDK independence.
 `test_fleet_binding.py` covers canonicalization, same-revision declaration changes, environment tampering, malformed and legacy imports, export rebinding and baseline mismatches. Preserve process/socket/DNS denial boundaries and Docker-absent CLI checks.
-`test_fleet_backoff.py` covers fixed/exponential delays, caps, overflow/subnormal values, mixed policies, rejected-plan versions, ties, capacity exclusion, deadline clipping, exhaustion, stop/drain, independent histories, tampered imports and legacy digests. `test_fleet_binding.py` also checks changed exponential-policy digest comparisons with binding v1; backoff export and CLI imports live beside immediate-retry regressions.
+`test_fleet_backoff.py` covers fixed/exponential delays, caps, overflow/subnormal values, mixed policies, rejected-plan versions, ties, capacity exclusion, deadline clipping, exhaustion, stop/drain, independent histories, tampered imports, legacy digests, and the queue-record cap below, at and above its bound, its schema bounds and unchanged reports. `test_fleet_binding.py` also checks changed exponential-policy digest comparisons with binding v1; backoff export and CLI imports live beside immediate-retry regressions.
 To check just the fleet contract and harness packages from the repository root:
 
 ```bash

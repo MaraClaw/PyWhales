@@ -9,10 +9,16 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from threading import TIMEOUT_MAX, Event
 
 from pydantic import ValidationError
 
-from pywhales._observation import ObservationState, check_observation
+from pywhales._observation import (
+    ObservationState,
+    cancel_wakeups,
+    check_observation,
+    needs_cancel_poll,
+)
 from pywhales.client_config import ClientConfig, ClientNotFoundError, ParsingError
 from pywhales.convergence._types import (
     Cancelled,
@@ -305,11 +311,55 @@ def _settled(cycle: DeadlineDetail | Failure) -> bool:
     )
 
 
-def _pause(state: ObservationState, interval: float) -> None:
-    """Sleep in short slices so cancellation and expiry are noticed promptly."""
+def wakes_on_cancel(state: ObservationState) -> bool:
+    """Return whether every active token can signal a pause, so none needs slices.
+
+    A scope with no token or any plain event keeps the timed ``SLEEP_SLICE`` checks.
+    """
+    return bool(state.cancel_tokens) and not needs_cancel_poll(state.cancel_tokens)
+
+
+def _pause_end(state: ObservationState, interval: float) -> float:
+    """Return the monotonic time of the next poll, capped at the effective deadline."""
     end = time.monotonic() + interval
-    if state.deadline is not None:
-        end = min(end, state.deadline)
+    return end if state.deadline is None else min(end, state.deadline)
+
+
+def pause_on_signal(state: ObservationState, interval: float) -> None:
+    """Block until the next poll, the effective deadline or any active token fires.
+
+    Only for a scope where ``wakes_on_cancel`` is true. Every token is registered
+    before the first check, so a set that lands after the check still ends the wait.
+    The caller's next checkpoint reports cancellation before the deadline, as the
+    sliced pause does.
+
+    Args:
+        state: The enclosing observation, whose tokens and deadline bound the pause.
+        interval: Positive finite seconds to the next poll.
+
+    Raises:
+        ObservationCancelled: If an active token is set.
+    """
+    end = _pause_end(state, interval)
+    signalled = Event()
+    with cancel_wakeups(state.cancel_tokens, signalled.set):
+        while (now := time.monotonic()) < end:
+            signalled.clear()
+            check_observation(state)
+            # A wait beyond the OS primitive's limit resumes in the next pass.
+            signalled.wait(min(end - now, TIMEOUT_MAX))
+
+
+def _pause(state: ObservationState, interval: float) -> None:
+    """Wait for the next poll, noticing cancellation and expiry promptly.
+
+    Block on the tokens themselves when each one can signal; otherwise sleep in
+    short slices and check the observation each time.
+    """
+    if wakes_on_cancel(state):
+        pause_on_signal(state, interval)
+        return
+    end = _pause_end(state, interval)
     while (now := time.monotonic()) < end:
         check_observation(state)
         time.sleep(min(end - now, SLEEP_SLICE))

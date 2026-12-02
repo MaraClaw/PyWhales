@@ -420,7 +420,9 @@ def test_image_pull_each_threadpool_worker_receives_the_selected_budget(
     def execute(args: Sequence[object], **kwargs: object) -> str:
         command = [str(arg) for arg in args]
         if command[1:3] == ["image", "inspect"]:
-            return json.dumps([{"Id": "sha256:" + command[-1]}])
+            # One batch inspect resolves every handle, outside the transfer deadline.
+            assert "timeout" not in kwargs
+            return json.dumps([{"Id": "sha256:" + name} for name in command[3:]])
         assert command[1:3] == ["image", "pull"]
         assert kwargs["timeout"] == 2.5
         return ""
@@ -429,6 +431,10 @@ def test_image_pull_each_threadpool_worker_receives_the_selected_budget(
 
     client.image.pull(["one", "two", "three"], quiet=True, timeout=2.5)
 
+    launched_commands = [
+        [str(arg) for arg in launched.args[0]][1:]
+        for launched in commands.call_args_list
+    ]
     pull_calls = [
         launched
         for launched in commands.call_args_list
@@ -436,6 +442,10 @@ def test_image_pull_each_threadpool_worker_receives_the_selected_budget(
     ]
     assert len(pull_calls) == 3
     assert all(launched.kwargs["timeout"] == 2.5 for launched in pull_calls)
+    assert launched_commands[-1] == ["image", "inspect", "one", "two", "three"]
+    assert (
+        sum(command[:2] == ["image", "inspect"] for command in launched_commands) == 1
+    )
 
 
 def test_manifest_push_preflight_is_outside_selected_budget(

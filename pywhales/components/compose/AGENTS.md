@@ -72,7 +72,8 @@ Build progress overrides and Compose globals follow [the package guide](../../AG
 
 - `build`, `execute`, `run`, `pull`, `push`, `watch`, `logs`, and `events` take keyword-only `timeout`: positive finite seconds from the
   local CLI launch, or `None` to inherit `ClientConfig.default_timeout`. Expiry kills and reaps the local CLI and
-  raises `DockerTimeout`; it doesn't stop services, undo pulled or pushed layers, or change post-exit pipe draining.
+  raises `DockerTimeout`; it doesn't stop services or undo pulled or pushed layers. Natural exits keep their status
+  even if the client's opt-in `post_exit_drain_idle_timeout` ends a stalled pipe drain.
   On POSIX the kill takes the CLI's whole process group, so the `docker-compose` plugin dies with it. Terminal-facing
   launches (`tty=True`, the `run`/`execute` default, or an inherited terminal descriptor) and Windows kill only the
   `docker` process, and the plugin can outlive it there.

@@ -50,6 +50,16 @@ class ExecutionPolicySource(Protocol):
         ...
 
     @property
+    def post_exit_drain_idle_timeout(self) -> float | None:
+        """Return the post-exit idle drain bound in seconds, or None."""
+        ...
+
+    @property
+    def stream_stderr_retention_bytes(self) -> int | None:
+        """Return the stream stderr history cap in bytes, or None."""
+        ...
+
+    @property
     def raw_diagnostics(self) -> bool:
         """Return whether new launches may expose raw diagnostic values."""
         ...
@@ -92,6 +102,8 @@ class ExecutionPolicy:
         default_timeout: Default local CLI deadline in seconds, or None.
         strict_workload_errors: Whether marked workload failures remain generic.
         max_captured_output_bytes: Combined captured output limit, or None.
+        post_exit_drain_idle_timeout: Post-exit idle drain bound, or None.
+        stream_stderr_retention_bytes: Owned stream stderr history cap, or None.
     """
 
     stream_buffer_bytes: int | None = None
@@ -106,6 +118,8 @@ class ExecutionPolicy:
     default_timeout: float | None = None
     strict_workload_errors: bool = False
     max_captured_output_bytes: int | None = None
+    post_exit_drain_idle_timeout: float | None = None
+    stream_stderr_retention_bytes: int | None = None
 
 
 class BufferDefault(Enum):
@@ -238,5 +252,7 @@ def get_execution_policy(command: Sequence[object]) -> ExecutionPolicy:
             _scoped_timeout(source),
             source.strict_workload_errors,
             source.max_captured_output_bytes,
+            source.post_exit_drain_idle_timeout,
+            source.stream_stderr_retention_bytes,
         )
     return ExecutionPolicy()

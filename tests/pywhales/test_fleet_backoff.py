@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from scripts.fleet_harness.experiment import Comparison, Experiment, decide
 from scripts.fleet_harness.models import (
+    QUEUE_RECORD_CEILING,
     Plan,
     QueueRetryExponential,
     RetryJitter,
@@ -1233,3 +1234,103 @@ def test_jittered_report_validates_without_replay_and_rejects_tampering(
         with pytest.raises(ValidationError) as caught:
             RunReport.model_validate_json(json.dumps(raw))
     assert any(error["type"].startswith("schedule_") for error in caught.value.errors())
+
+
+def capped(limit: int | None, *steps: dict[str, object]) -> Plan:
+    """Return a validated plan declaring a `maximum_queue_records` of `limit`."""
+    raw = json.loads(overlap_plan(*steps).model_dump_json())
+    if limit is not None:
+        raw["maximum_queue_records"] = limit
+    return Plan.model_validate_json(json.dumps(raw))
+
+
+@pytest.mark.parametrize(
+    ("fields", "records"),
+    [
+        ({}, 0),
+        ({"queue_lease_seconds": 1.0}, 1),
+        ({"queue_lease_seconds": 1.0, "max_queue_attempts": 3}, 3),
+        (POLICY, 7),
+        (exponential(0.5, 2.0, 5), 9),
+    ],
+)
+def test_worst_case_queue_records_are_attempts_plus_one_fewer_backoffs(
+    fields: dict[str, object], records: int
+) -> None:
+    assert overlap_plan(at(0.0) | fields).steps[0].queue_records == records
+
+
+@pytest.mark.parametrize(("limit", "accepted"), [(15, True), (14, True), (13, False)])
+def test_plan_accepts_queue_records_below_and_at_the_cap_and_rejects_above(
+    limit: int, accepted: bool
+) -> None:
+    # Given two steps whose worst cases are seven records each, and one unleased.
+    steps = (at(0.0) | POLICY, at(0.0) | exponential(0.5, 2.0), at(0.0))
+
+    # When the plan declares a cap around their fourteen records.
+    if accepted:
+        assert capped(limit, *steps).maximum_queue_records == limit
+        return
+
+    # Then one record above the cap fails with one fixed payload-free error.
+    with pytest.raises(ValidationError) as caught:
+        capped(limit, *steps)
+    [error] = caught.value.errors(include_input=False)
+    assert (error["type"], error["msg"], error["loc"]) == (
+        "queue_record_cap",
+        "queue_record_cap",
+        (),
+    )
+    assert "ctx" not in error
+
+
+@pytest.mark.parametrize("value", [1, QUEUE_RECORD_CEILING])
+def test_queue_record_cap_accepts_its_schema_bounds(value: int) -> None:
+    assert capped(value, at(0.0)).maximum_queue_records == value
+
+
+@pytest.mark.parametrize(
+    "value", [0, -1, QUEUE_RECORD_CEILING + 1, 1.5, True, "7", [7]]
+)
+def test_queue_record_cap_rejects_values_outside_its_schema(value: object) -> None:
+    raw = json.loads(overlap_plan(at(0.0)).model_dump_json())
+    raw["maximum_queue_records"] = value
+    with pytest.raises(ValidationError):
+        Plan.model_validate_json(json.dumps(raw))
+
+
+def test_unset_queue_record_cap_is_omitted_and_the_cap_leaves_reports_unchanged() -> (
+    None
+):
+    # Given the same plan with and without a cap that it exactly meets.
+    steps = (at(0.0, 2.5), at(0.0, 0.5) | POLICY)
+    free, bound = capped(None, *steps), capped(7, *steps)
+
+    # Then only the declared cap serializes, and it round-trips.
+    assert "maximum_queue_records" not in free.model_dump()
+    assert "maximum_queue_records" not in json.loads(free.model_dump_json())
+    assert json.loads(bound.model_dump_json())["maximum_queue_records"] == 7
+    assert Plan.model_validate_json(bound.model_dump_json()) == bound
+
+    # And a run reports identically, digest included.
+    declared = overlap_manifest(1, "operation_count", 2)
+    assert (
+        run(declared, bound).model_dump_json() == run(declared, free).model_dump_json()
+    )
+
+
+def test_worst_case_queue_records_are_attained_and_never_exceeded() -> None:
+    # Given a waiter that expires on each of its four leases behind a blocker.
+    recipe = capped(7, at(0.0, 0.1), at(0.0, 30.0), at(0.0) | POLICY)
+
+    # When it runs to its final lease expiry.
+    report = run(overlap_manifest(1, "operation_count", 3, error_fraction=1.0), recipe)
+
+    # Then it retained exactly its worst case, and no receipt exceeds its step's.
+    waiter = schedule(report).receipts[2]
+    assert waiter.outcome == "timed_out" and waiter.admitted_seconds is None
+    assert len(waiter.attempts or ()) == 4 and len(waiter.backoffs or ()) == 3
+    for receipt, step in zip(schedule(report).receipts, recipe.steps, strict=True):
+        retained = len(receipt.attempts or ()) + len(receipt.backoffs or ())
+        assert retained <= step.queue_records
+    assert sum(step.queue_records for step in recipe.steps) == 7

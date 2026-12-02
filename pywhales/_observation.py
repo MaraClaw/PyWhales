@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Event, Lock
 from types import TracebackType
-from typing import Self
+from typing import Self, override
 
 from pywhales.exceptions import (
     ObservationCancelled,
@@ -16,6 +16,66 @@ from pywhales.exceptions import (
     ObservationTimeout,
 )
 from pywhales.inventory import InspectionPolicy
+
+
+class CancelToken(Event):
+    """Cancellation event that can also wake library-owned blocking waits.
+
+    Use it anywhere an observation or convergence call accepts an event.
+    Setting it signals waiters; their owning threads decide how to stop and
+    clean up. Like an ordinary event, it can be cleared and reused.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._wake_lock = Lock()
+        self._wakers: dict[object, Callable[[], None]] = {}
+
+    @override
+    def set(self) -> None:
+        """Set the flag and signal current waiters without holding the token lock."""
+        with self._wake_lock:
+            super().set()
+            wakers = tuple(self._wakers.values())
+        # A condition waker may need a lock held by a thread checking the token.
+        for wake in wakers:
+            wake()
+
+    @contextmanager
+    def _waking(self, wake: Callable[[], None]) -> Generator[None]:
+        """Sign up a wait and signal it if cancellation already happened."""
+        registration = object()
+        with self._wake_lock:
+            self._wakers[registration] = wake
+            is_set = self.is_set()
+        try:
+            if is_set:
+                wake()
+            yield
+        finally:
+            with self._wake_lock:
+                del self._wakers[registration]
+
+
+def needs_cancel_poll(tokens: tuple[Event, ...]) -> bool:
+    """Return whether any active token cannot signal a library wait."""
+    return any(not isinstance(token, CancelToken) for token in tokens)
+
+
+@contextmanager
+def cancel_wakeups(
+    tokens: tuple[Event, ...], wake: Callable[[], None]
+) -> Generator[None]:
+    """Forward cancellation signals to a wait for the lifetime of its registration.
+
+    The signal must be safe after teardown: a concurrent setter may already have
+    taken its snapshot. Plain events have no registration and still need polling.
+    """
+    with ExitStack() as registrations:
+        for token in tokens:
+            if isinstance(token, CancelToken):
+                registrations.enter_context(token._waking(wake))
+        yield
 
 
 @dataclass(slots=True)
@@ -211,7 +271,7 @@ class ObservationState:
         A launch retains the snapshot only when it has something to enforce after
         the scope's ``with`` block exits: a deadline, a cancel token, or a stream,
         stdin or aggregate I/O budget, or owned-child capacity. Only a deadline or
-        a token ever needs a timed wait.
+        a plain cancellation event needs a timed wait.
         """
         return (
             self.deadline is not None

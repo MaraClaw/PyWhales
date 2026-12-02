@@ -60,7 +60,8 @@ including the Compose interpolation caveat.
 
 If passing an existing `client_config=...`, configure that object directly,
 `inherited_environment_names`, `inherit_environment`, `strict_env_transport`,
-`strict_workload_errors`, `max_captured_output_bytes`, and
+`strict_workload_errors`, `max_captured_output_bytes`,
+`post_exit_drain_idle_timeout`, `stream_stderr_retention_bytes`, and
 `strict_interpolation_environment` included: the constructor retains it unchanged and
 ignores the other constructor options.
 
@@ -184,6 +185,86 @@ records one `limit` completion with stop reason `response`, as described in
 This bounds captured output only. Streams and archive reads keep their own
 buffers and observation limits, and it isn't a total-memory cap.
 
+## Bound Post-Exit Draining
+
+The `docker` CLI can exit while a process it started, such as a CLI plugin or
+helper, still holds its stdout or stderr open. PyWhales reads those pipes to
+end of file, so by default the call or stream keeps waiting. A scope deadline or
+a cancel token ends the wait, and so does the `timeout` of a captured call
+outside any scope, about a second after it expires. Without one of those, the
+wait can last indefinitely.
+
+`DockerClient(post_exit_drain_idle_timeout=...)` bounds that wait. It takes
+positive finite seconds as an `int` or `float`, or `None`, the default, which
+leaves draining as it is. A bool, a string, `nan`, infinity, zero, a negative
+number or an integer too large for a float raises `ValueError` at construction.
+The value is read at each launch, so changing the config later affects only new
+launches.
+
+```python
+from pywhales import DockerClient
+
+client = DockerClient(post_exit_drain_idle_timeout=5)
+
+try:
+    DockerClient(post_exit_drain_idle_timeout=0)
+except ValueError as error:
+    print(error)
+```
+
+The bound covers captured calls, with or without `observation()`, owned
+streams, and direct image archives. It applies only after the CLI has exited on
+its own: once a wait for pipe data sees nothing for that many seconds, PyWhales
+stops draining, kills the launch, reaps it and finishes with the CLI's own exit
+status. Your code sees:
+
+- A captured call returns the output read so far when the CLI exited with 0.
+  After a nonzero exit it raises the exception its stderr selects, with the
+  same `return_code`.
+- An owned stream ends after its last record. A nonzero exit still raises the
+  classified exception from iteration, or plain `DockerException` for a marked
+  workload stream under `strict_workload_errors`.
+- A lazy image `save()` or a byte or iterator `load()` stops waiting on a
+  descendant's open pipe at the bound, even with no `timeout` and no scope, and
+  a failing save reads its error text without blocking past the bound. A lazy
+  `save()` still yields 64 KiB blocks, and archive stderr allowances behave as
+  before; see [Save and load](registry-and-archives.md#save-and-load) and
+  [Bound archive diagnostics](registry-and-archives.md#bound-archive-diagnostics).
+
+An abandoned drain never raises `DockerTimeout`, `ObservationTimeout` or
+`ObservationLimitError`. Telemetry records the usual `success` or `failure`
+completion with no stop reason, so the closed list in
+[Telemetry and admission](telemetry-and-admission.md) is unchanged. Output a
+descendant writes after the bound expires is never read, so pick a value longer
+than any pause you expect from a helper that still has output to write.
+
+New data restarts the interval, and output already sitting in a pipe is read
+before the bound can fire. A launch whose pipes reach end of file in time is
+never signaled. While the CLI is still running the bound does nothing:
+cancellation, the command deadline and scope expiry keep their documented
+precedence, and the command deadline still ends at a natural exit, so a call
+that exited by itself is never turned into a timeout. After a natural exit, a
+scope stop or cancellation that arrives first still wins over the bound.
+
+For streams, idle time counts only while a read for the next record waits on an
+empty queue and the pipe readers wait for data after the CLI exited. Time spent
+blocked on a full buffer, or while your code hasn't asked for the next record,
+never counts, so a slow consumer can't trigger the bound. See
+[Bound stream buffering](containers-and-output.md#bound-stream-buffering) for
+the buffer limits and `stream_stderr_retention_bytes`. Output sent straight to
+your terminal (`tty=True`) isn't read through a pipe, so there's nothing to
+bound.
+
+On POSIX the kill takes the CLI's whole process group when PyWhales started the
+CLI in its own group, so a descendant that held the pipes dies with it. A
+launch that inherits one of your terminal's descriptors, and every Windows
+launch, isn't grouped: only the `docker` process is signaled, and a descendant
+can outlive it after your call has returned. Compose uses the same rule as its
+deadlines; see
+[Distinguish timeout meanings](compose.md#distinguish-timeout-meanings). A
+Compose CLI that exits by itself keeps its own status even when the bound ends
+a stalled drain.
+
 ## Guard Stack And Bake Interpolation Environments
 
 `stack.deploy()` merges `env_files` and `variables` into the Docker CLI's child
@@ -301,6 +382,63 @@ Ordinary inspect and bulk reload don't pin. Unpinned cache expiry uses monotonic
 time; copying or unpickling a handle resets freshness and pins. Don't sleep to
 try to expire a hydrated snapshot.
 
+## Create Commands Return Lazy Handles
+
+Four create-style commands print the identity of what they made, and PyWhales
+builds the returned handle from that output without a follow-up inspect launch:
+
+- `docker.run(..., detach=True)` and `docker.container.run(..., detach=True)`,
+  keyed by the printed container ID.
+- `volume.create()`, keyed by the printed volume name.
+- `image.import_()`, keyed by the printed image ID.
+- `buildx.create()`, keyed by the printed builder name. It still returns `None`
+  with `leave=True`.
+
+Return types, overloads and `timeout` validation are unchanged. What the old
+lookup would have raised at creation now surfaces at the handle's first
+property read or `reload()`. A detached `run(..., remove=True)` whose container
+exits and is removed at once used to raise `NoSuchContainer` from `run()` and
+lose the container ID. Now `run()` returns the handle, and the first read or
+`reload()` raises. If your code relied on creation to prove the resource
+exists, read a property or call `reload()` where that matters and handle the
+matching `NoSuch*` error there.
+
+```python
+from pywhales import docker
+from pywhales.exceptions import NoSuchContainer
+
+# Needs a reachable daemon.
+container = docker.run("alpine:3.22", ["true"], detach=True, remove=True)
+print(container.id)
+
+try:
+    print(container.state)
+except NoSuchContainer:
+    print("the container was already removed")
+```
+
+The identity itself needs no lookup: `container.id` and `volume.name` read
+without launching anything. A handle's `repr()` never inspects either, so it
+shows `<not loaded>` for fields nobody has read yet.
+
+`volume.clone()` creates its destination through `volume.create()`, runs its
+two helper copies and returns the destination `Volume` without inspecting it.
+`timeout` still applies to each launch separately, not as a total.
+
+`image.pull()` with several unique references resolves every handle with one
+batch `image.inspect` after the transfers finish, outside the per-transfer
+deadline. It checks the results against each requested reference and returns
+the handles in request order; if they can't be matched it raises
+`ParsingError`. A single string, or one unique reference in a list, keeps its
+own inspect, which also resolves a tag to the image ID. Streaming and empty
+requests are unchanged; see
+[Pull and push](registry-and-archives.md#pull-and-push).
+
+A handle keeps its lookup when the value PyWhales has isn't the resource's
+identity: plugin `create` and `install` go by name, and a pull of one reference
+goes by tag or digest. PyWhales never keys an ID-based handle by a tag, alias
+or name, which is why those lookups stay.
+
 ## Handle the Right Failure
 
 ```python
@@ -322,7 +460,11 @@ else:
 a CLI failure (including local deadline expiry) and exposes
 `docker_command: list[str]`, `return_code: int`,
 and `stdout`/`stderr` as `str | None`. Output can be `None` when it wasn't
-captured. More specific errors, such as `NoSuchContainer`, `NoSuchImage`, and
+captured. `stderr` holds all captured error text, except that an exception
+raised from an owned stream carries only the newest retained bytes while
+`stream_stderr_retention_bytes` is set, `DockerTimeout` included; see
+[Bound stream buffering](containers-and-output.md#bound-stream-buffering).
+More specific errors, such as `NoSuchContainer`, `NoSuchImage`, and
 `DockerTimeout` (a local CLI deadline expiry, not a daemon-side timeout), are
 imported from `pywhales.exceptions`.
 

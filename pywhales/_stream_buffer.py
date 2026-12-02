@@ -93,6 +93,11 @@ class StreamBuffer:
             self.condition.notify_all()
             return item
 
+    def has_items(self) -> bool:
+        """Return whether a record or completion marker waits to be taken."""
+        with self.condition:
+            return bool(self._items)
+
     def stdout(self) -> bytes:
         """Return queued stdout payloads concatenated without consuming them."""
         with self.condition:

@@ -166,6 +166,8 @@ class DockerClient(DockerCLICaller):
         compose_ansi: Literal["never", "always", "auto"] | None = None,
         strict_interpolation_environment: bool = False,
         max_captured_output_bytes: int | None = None,
+        post_exit_drain_idle_timeout: float | None = None,
+        stream_stderr_retention_bytes: int | None = None,
     ) -> None:
         """Configure command groups and aliases without invoking the CLI.
 
@@ -247,6 +249,12 @@ class DockerClient(DockerCLICaller):
             max_captured_output_bytes: Positive cap on combined captured stdout and
                 stderr bytes per CLI launch, or `None` for no client cap. A tighter
                 observation response limit still applies.
+            post_exit_drain_idle_timeout: Positive finite seconds of idle pipe
+                draining after CLI exit. `None` keeps existing waits. A drain
+                stopped this way still reports the CLI's exit status.
+            stream_stderr_retention_bytes: Positive byte cap on retained stderr
+                for each owned stream. `None` keeps existing behavior. The cap
+                does not change delivered records or failure classification.
 
         Raises:
             ValueError: If a newly created config has an invalid budget, default
@@ -292,6 +300,8 @@ class DockerClient(DockerCLICaller):
                 compose_ansi=compose_ansi,
                 strict_interpolation_environment=strict_interpolation_environment,
                 max_captured_output_bytes=max_captured_output_bytes,
+                post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
+                stream_stderr_retention_bytes=stream_stderr_retention_bytes,
             )
         super().__init__(client_config)
 

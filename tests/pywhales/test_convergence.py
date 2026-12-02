@@ -6,17 +6,18 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import FrozenInstanceError, asdict, dataclass, field, fields, replace
 from pathlib import Path
-from threading import Event, Thread
+from threading import TIMEOUT_MAX, Event, Thread
 from types import SimpleNamespace
-from typing import Any, NotRequired, TypedDict
+from typing import Any, NotRequired, TypedDict, override
 
 import pytest
 from pydantic import JsonValue
 
-from pywhales import DockerClient
-from pywhales._observation import ObservationState
+from pywhales import CancelToken, DockerClient
+from pywhales._observation import ObservationState, observation
 from pywhales.convergence import (
     Cancelled,
     ComposeService,
@@ -38,6 +39,7 @@ from pywhales.convergence import (
 )
 from pywhales.convergence import _wire as wire_types
 from pywhales.convergence._service import ServiceObservation
+from pywhales.exceptions import ObservationCancelled, ObservationTimeout
 from pywhales.inventory import InspectionPolicy
 from pywhales.telemetry import LaunchRecord, RefusalRecord, TelemetryRecord
 
@@ -2213,6 +2215,273 @@ def test_compose_cancel_is_noticed_within_sleep_slices(
     result = wait(target, policy=policy, timeout=30, poll_interval=20, cancel=cancel)
     assert result == Cancelled()
     assert slices == [0.05]
+
+
+@dataclass
+class PauseWaits:
+    """What the convergence pauses asked of their wake event, and of the timer."""
+
+    timeouts: list[float | None] = field(default_factory=list)
+    slept: list[float] = field(default_factory=list)
+    blocked: Event = field(default_factory=Event)
+    now: float = 100.0
+    reads: int = 0
+    virtual: bool = False
+
+
+@pytest.fixture
+def pause_waits(monkeypatch: pytest.MonkeyPatch) -> PauseWaits:
+    """Record each wake-event wait of a signalled pause; blocked is set when one starts."""
+    import pywhales.convergence._compose as compose_module
+
+    record = PauseWaits()
+
+    class Recording(Event):
+        @override
+        def wait(self, timeout: float | None = None) -> bool:
+            record.timeouts.append(timeout)
+            record.blocked.set()
+            if not record.virtual:
+                return super().wait(timeout)
+            assert timeout is not None
+            record.now += timeout
+            return self.is_set()
+
+    monkeypatch.setattr(compose_module, "Event", Recording)
+    return record
+
+
+def use_virtual_clock(monkeypatch: pytest.MonkeyPatch, record: PauseWaits) -> None:
+    """Run the convergence modules on a clock that only pauses and sleeps advance."""
+    import pywhales._observation as observation_module
+    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._wait as wait_module
+
+    def monotonic() -> float:
+        record.reads += 1
+        assert record.reads < 10_000, "A wait polled a clock that never advances"
+        return record.now
+
+    def sleep(seconds: float) -> None:
+        record.slept.append(seconds)
+        record.now += seconds
+
+    clock = SimpleNamespace(monotonic=monotonic, sleep=sleep)
+    record.virtual = True
+    for module in (compose_module, observation_module, wait_module):
+        monkeypatch.setattr(module, "time", clock)
+
+
+def pending_target(
+    kind: str, client: DockerClient, policy: InspectionPolicy, path: Path
+) -> ComposeTarget | ServiceTarget:
+    """Capture a target that never settles, so its wait pauses between polls."""
+    if kind == "compose":
+        store_compose(path, snapshot(container(A, health="starting")))
+        return compose_target(client, policy)
+    store(path, [service()], [])
+    return capture(client, policy)
+
+
+@pytest.mark.parametrize("kind", ["compose", "swarm"])
+@pytest.mark.parametrize("fire", ["own", "enclosing"])
+def test_pause_blocks_until_any_cancel_token_signals(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    pause_waits: PauseWaits,
+    kind: str,
+    fire: str,
+) -> None:
+    target = pending_target(kind, fake_cli, policy, tmp_path)
+    own, enclosing = CancelToken(), CancelToken()
+    results: list[Outcome] = []
+
+    def run() -> None:
+        with suppress(ObservationCancelled), observation(policy, cancel=enclosing):
+            results.append(
+                wait(target, policy=policy, timeout=30, poll_interval=20, cancel=own)
+            )
+
+    worker = Thread(target=run)
+    worker.start()
+    try:
+        assert pause_waits.blocked.wait(10)
+        (own if fire == "own" else enclosing).set()
+        worker.join(5)
+        assert not worker.is_alive()
+    finally:
+        own.set()
+        enclosing.set()
+        worker.join(5)
+    assert results == [Cancelled()]
+    (timeout,) = pause_waits.timeouts
+    assert timeout is not None and timeout > 10
+    assert not own._wakers and not enclosing._wakers
+
+
+def test_a_plain_event_in_scope_keeps_the_timer_slices(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    pause_waits: PauseWaits,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pywhales.convergence._compose as compose_module
+
+    target = pending_target("compose", fake_cli, policy, tmp_path)
+    plain = Event()
+    slices: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slices.append(seconds)
+        plain.set()
+
+    clock = SimpleNamespace(monotonic=time.monotonic, sleep=sleep)
+    monkeypatch.setattr(compose_module, "time", clock)
+    results: list[Outcome] = []
+    with pytest.raises(ObservationCancelled), observation(policy, cancel=plain):
+        results.append(
+            wait(
+                target,
+                policy=policy,
+                timeout=30,
+                poll_interval=20,
+                cancel=CancelToken(),
+            )
+        )
+    assert results == [Cancelled()]
+    assert slices == [0.05]
+    assert pause_waits.timeouts == []
+
+
+def test_pause_without_a_token_keeps_the_timer_slices(
+    policy: InspectionPolicy,
+    pause_waits: PauseWaits,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pywhales.convergence._compose as compose_module
+
+    use_virtual_clock(monkeypatch, pause_waits)
+    with observation(policy) as state:
+        compose_module._pause(state, 0.2)
+    assert pause_waits.timeouts == []
+    assert len(pause_waits.slept) >= 4
+    assert max(pause_waits.slept) <= compose_module.SLEEP_SLICE
+    assert sum(pause_waits.slept) == pytest.approx(0.2)
+
+
+def test_signalled_swarm_pause_ends_at_the_deadline(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    pause_waits: PauseWaits,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pywhales.convergence._wait as wait_module
+
+    target = pending_target("swarm", fake_cli, policy, tmp_path)
+    use_virtual_clock(monkeypatch, pause_waits)
+    polls: list[float] = []
+
+    def observe(_: ServiceTarget) -> ServiceObservation:
+        polls.append(pause_waits.now)
+        return ServiceObservation(True, False, False, False, False, False)
+
+    monkeypatch.setattr(wait_module, "check_service", observe)
+    result = wait(
+        target, policy=policy, timeout=2, poll_interval=10, cancel=CancelToken()
+    )
+    assert isinstance(result, Deadline)
+    assert polls == [100.0]
+    assert pause_waits.timeouts == [2.0]
+    assert pause_waits.slept == []
+
+
+def test_signalled_compose_pause_honors_an_earlier_enclosing_deadline(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    pause_waits: PauseWaits,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pywhales.convergence._compose as compose_module
+
+    target = pending_target("compose", fake_cli, policy, tmp_path)
+    use_virtual_clock(monkeypatch, pause_waits)
+    cycles: list[float] = []
+
+    def check(_: ComposeTarget) -> DeadlineDetail:
+        cycles.append(pause_waits.now)
+        return DeadlineDetail(1, unhealthy_containers=1)
+
+    monkeypatch.setattr(compose_module, "check_compose", check)
+    results: list[Outcome] = []
+    with (
+        pytest.raises(ObservationTimeout),
+        observation(policy, deadline=101.5, cancel=CancelToken()),
+    ):
+        results.append(
+            wait(
+                target,
+                policy=policy,
+                timeout=30,
+                poll_interval=20,
+                cancel=CancelToken(),
+            )
+        )
+    assert results == [Deadline(DeadlineDetail(1, unhealthy_containers=1))]
+    assert cycles == [100.0]
+    assert pause_waits.timeouts == [1.5]
+    assert pause_waits.slept == []
+
+
+def test_signalled_pause_keeps_a_huge_wait_under_the_os_limit(
+    policy: InspectionPolicy, pause_waits: PauseWaits
+) -> None:
+    import pywhales.convergence._compose as compose_module
+
+    token = CancelToken()
+    raised: list[type[Exception]] = []
+
+    def pause() -> None:
+        try:
+            with observation(policy, cancel=token) as state:
+                compose_module._pause(state, 1e300)
+        except (ObservationCancelled, OverflowError) as error:
+            raised.append(type(error))
+
+    worker = Thread(target=pause)
+    worker.start()
+    try:
+        assert pause_waits.blocked.wait(10)
+        token.set()
+        worker.join(5)
+        assert not worker.is_alive()
+    finally:
+        token.set()
+        worker.join(5)
+    assert raised == [ObservationCancelled]
+    assert pause_waits.timeouts == [TIMEOUT_MAX]
+
+
+def test_capture_and_wait_accept_a_cancel_token_and_leave_no_registration(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path
+) -> None:
+    store_compose(tmp_path, snapshot(container(A)))
+    token = CancelToken()
+    captured = capture_compose(
+        fake_cli, ("web",), policy=policy, timeout=5, cancel=token
+    )
+    assert isinstance(captured, ComposeTarget)
+    result = wait(captured, policy=policy, timeout=5, poll_interval=0.01, cancel=token)
+    assert result == Success()
+    token.set()
+    cancelled = capture_compose(
+        fake_cli, ("web",), policy=policy, timeout=5, cancel=token
+    )
+    assert cancelled == Cancelled()
+    assert not token._wakers
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,106 @@
 # Changelog
 
+## 1.4.1
+
+### New Features
+
+- `CancelToken`, exported from `pywhales`, is a `threading.Event` that wakes
+  blocked waits when it is set. It is accepted wherever `cancel` is:
+  `observation(cancel=...)`, `convergence.wait()` and the `capture_*` helpers.
+  When every token in the effective scope, enclosing scopes included, is a
+  `CancelToken`, captured runs, owned streams, archive reads and convergence
+  pauses wait without the 50 ms timer and stop as soon as `set()` runs. One
+  plain `Event` in the scope keeps the poll, and Windows keeps its pipe slices.
+  Setting a token only signals: the waiting call kills, reaps and closes its
+  own launch. A token holds no registration after the wait, launch or stream
+  that made it ends, and the precedence of cancellation, command deadline and
+  scope expiry is unchanged.
+- `DockerClient(post_exit_drain_idle_timeout=...)` (appended to `ClientConfig`
+  after `max_captured_output_bytes`) bounds how long a drain may sit idle after
+  the CLI exits while a process it started, such as a CLI plugin, keeps stdout
+  or stderr open. The default `None` keeps today's behavior; a value is positive
+  finite seconds, snapshotted per launch. When a post-exit wait sees no data for
+  that long, PyWhales kills the launch, reaps it and finishes with the CLI's own
+  exit status: success with the bytes captured so far, or the usual
+  stderr-classified exception. It never raises `DockerTimeout`,
+  `ObservationTimeout` or `ObservationLimitError`, and telemetry records an
+  ordinary completion with no stop reason. It covers captured calls with and
+  without `observation()`, owned streams (time blocked on a full queue or on the
+  consumer doesn't count as idle) and image `save()` and `load()` archives.
+  Terminal-facing and Windows launches aren't tracked as a process group, so
+  there only the CLI itself is killed.
+- `DockerClient(stream_stderr_retention_bytes=...)` (the last `ClientConfig`
+  field) keeps only the newest N bytes of an owned stream's stderr history, and
+  no more than `stream_buffer_bytes` when that is smaller. Without it a stream
+  keeps every stderr byte it reads, for example from a followed `docker logs`
+  on a non-TTY container. PyWhales classifies each complete stderr record as it
+  arrives, so `next()` still raises the exception `get_docker_exception_type`
+  returns for the full history, even after the deciding line has left the
+  window. `StreamBufferLimitError` with category `stderr_history` no longer
+  applies while the option is set, every record still reaches the consumer
+  unchanged, and exceptions raised from such a stream carry the retained tail as
+  `stderr`. The default `None` changes nothing.
+- `AdmissionOwner(fair_owner_demand=True)` (keyword-only, off by default, no
+  effect without `owner_demand_capacity`) refuses owner demand to a request
+  that arrived after another class's head that is waiting only for owner demand
+  capacity, on the immediate path and for queued grants, so one class can't
+  keep overtaking another. Under `SaturationPolicy.REJECT` the request raises
+  `AdmissionRejected` with `RejectionReason.OWNER_DEMAND_FULL`, counted in
+  `OutcomeCounts.rejected_owner_demand_full`; under `WAIT` it queues. No
+  counter, snapshot field or telemetry value is added, and schema 11 is
+  unchanged.
+- Offline fleet plans accept `maximum_queue_records`, a strict integer from 1 to
+  1,000,000 that caps the `QueueAttempt` and `QueueBackoff` records a plan can
+  retain across all its steps and repetitions. A plan over the cap fails
+  validation with the fixed, payload-free error type `queue_record_cap`. When
+  unset the field is omitted from serialization, so existing plans, reports and
+  operation digests stay byte-identical.
+
+### Behavior Changes And Fixes
+
+- Create-style commands no longer spend a launch inspecting what they just
+  created. Detached `container.run()` returns its `Container` from the printed
+  ID, as `create()` does; `volume.create()` returns a `Volume` keyed by the
+  printed name; `image.import_()` returns an `Image` from the printed ID; and
+  `buildx.create()` returns a `Builder` keyed by the printed name without
+  listing builders (still `None` with `leave=True`). A failure the lookup used
+  to raise at creation now surfaces at the first property read or `reload()`: a
+  detached `run(remove=True)` of a container that exits at once returns its
+  handle instead of raising `NoSuchContainer` and losing the ID.
+  `volume.clone()` runs one launch fewer. Return types, overloads and timeout
+  validation are unchanged, and handles whose printed value isn't their
+  identity (plugin `create()` and `install()`, a single-reference pull, tags)
+  keep their lookup.
+- A multi-reference `image.pull()` resolves its handles with one batch
+  `image.inspect` after the transfers instead of one inspect per image. Each
+  snapshot is checked against its request's ID or normalized tag and digest
+  aliases, handles keep request order, and the lookup stays outside the
+  transfer deadline.
+- `AdmissionOwner` wakes only the requests that can now be granted, the ones a
+  cancel or close ended, and `wait_drained()` callers, instead of every queued
+  request on each release, cancel, timeout, shrink or close, so wakeups grow
+  with grants rather than with queue length. Grants stay FIFO and head-only,
+  `close()` wakes each request it rejects, and a request that isn't its class
+  head leaves the queue in constant time.
+- `AdmissionRequest.stream()` now exits the entered source and releases the
+  permit once, as failed, when building the admitted stream fails, for example
+  when the shared reclaimer can't start. The permit used to leak.
+- The offline fleet simulator expires queued submissions and looks up and
+  removes live resources in constant time, so large overlapping plans scale
+  linearly. Event order, peaks, receipts, ledgers, cleanup order and operation
+  digests are unchanged.
+
+### Documentation
+
+- Updated the consumer skill for `CancelToken`, the post-exit drain idle bound,
+  stream stderr retention, fair owner-demand admission, lazy create-command
+  handles and batched pull inspection.
+
+### Packaging and Publishing
+
+- The publish workflow authenticates the PyPI upload with the
+  `PYPI_PUBLISH_PACKAGE_TOKEN` repository secret.
+
 ## 1.4.0
 
 ### Breaking Changes

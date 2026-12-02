@@ -13,8 +13,10 @@ from pywhales.client_config import ClientNotFoundError, ParsingError
 from pywhales.convergence._compose import (
     Selection,
     capture_project,
+    pause_on_signal,
     validate_selection,
     wait_compose,
+    wakes_on_cancel,
 )
 from pywhales.convergence._container import capture_selected, wait_containers
 from pywhales.convergence._node import capture_selected as capture_selected_nodes
@@ -332,7 +334,9 @@ def wait(
         policy: Required per-launch observation bounds.
         timeout: Positive finite total seconds from entry.
         poll_interval: Positive finite seconds between observations.
-        cancel: Optional cancellation event.
+        cancel: Optional cancellation event. When it and every enclosing token are
+            ``CancelToken`` instances, the pause between polls ends the moment one
+            is set; a plain event anywhere in scope is checked in 50 ms slices.
 
     Returns:
         Success, terminal failure, deadline, or cancellation. Failure causes and
@@ -420,6 +424,9 @@ def wait(
                 last_complete = summarize(observations, rechecked_updates)
                 if ready:
                     return Success()
+                if wakes_on_cancel(state):
+                    pause_on_signal(state, poll_interval)
+                    continue
                 next_poll = time.monotonic() + poll_interval
                 while time.monotonic() < next_poll:
                     check_observation(state)

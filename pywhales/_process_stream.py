@@ -27,6 +27,7 @@ from pywhales._readiness import (
     bounded_wait,
     kill_launch,
     leader_status,
+    read_ready_now,
     reap_launch,
     unwind_launch,
     wait_ready,
@@ -40,6 +41,7 @@ from pywhales.exceptions import (
     ObservationCancelled,
     ObservationLimitError,
     ObservationTimeout,
+    StderrClassifier,
     StreamBufferCategory,
     StreamBufferLimitError,
     get_docker_exception_type,
@@ -71,6 +73,8 @@ class _ProcessCore:
         telemetry: ExecutionTelemetry | None = None,
         observation: ObservationState | None = None,
         reservation: _ChildReservation | None = None,
+        post_exit_drain_idle_timeout: float | None = None,
+        stream_stderr_retention_bytes: int | None = None,
     ) -> None:
         """Take ownership of a launched process and start readers and a watchdog.
 
@@ -91,6 +95,16 @@ class _ProcessCore:
                 deadline, cancel tokens, and stream accounts are enforced for the
                 stream's whole life, whether or not the scope is still active.
             reservation: Child capacity released at reap, before output drains.
+            post_exit_drain_idle_timeout: Positive finite seconds, or ``None`` to
+                drain until EOF. After the leader exits, silence this long on the
+                pipes while the consumer waits for the next record ends the drain
+                with the leader's own status. Time spent blocked on a full queue
+                or between the consumer's pulls never counts.
+            stream_stderr_retention_bytes: Positive byte budget, or ``None`` to
+                keep all stderr history. Otherwise only the newest bytes, at most
+                this and ``buffer_bytes``, are kept for exception ``stderr``; each
+                record is classified as it arrives, so the raised type is the one
+                the full history gives.
         """
         self._process = process
         self._reservation = reservation
@@ -126,6 +140,31 @@ class _ProcessCore:
         self._live_readers = 2
         self._drained_pipes = 0
         self._stderr = bytearray()
+        self._stderr_cap = (
+            stream_stderr_retention_bytes
+            if buffer_bytes is None or stream_stderr_retention_bytes is None
+            else min(stream_stderr_retention_bytes, buffer_bytes)
+        )
+        self._stderr_kinds = (
+            None if stream_stderr_retention_bytes is None else StderrClassifier()
+        )
+        self._stderr_done = False
+        self._idle_timeout = post_exit_drain_idle_timeout
+        self._idle_since = 0.0
+        self._pulls = 0
+        self._waiting: dict[str, tuple[int, float]] = {}
+        self._abandon: WakeLatch | None = None
+        self._cancel_tokens = (
+            () if self._observation is None else self._observation.cancel_tokens
+        )
+        self._poll_cancel = False
+        self._monitor_wake: Event | None = None
+        if self._cancel_tokens:
+            from pywhales._observation import needs_cancel_poll
+
+            self._poll_cancel = needs_cancel_poll(self._cancel_tokens)
+            if not self._poll_cancel:
+                self._monitor_wake = Event()
         self._pending = {"stdout": bytearray(), "stderr": bytearray()}
         self._pending_bytes = {"stdout": 0, "stderr": 0}
         self._inflight = {"stdout": b"", "stderr": b""}
@@ -135,6 +174,8 @@ class _ProcessCore:
         started: list[Thread] = []
         try:
             stop = self._stop = WakeLatch()
+            if post_exit_drain_idle_timeout is not None:
+                self._abandon = WakeLatch()
             self._threads = tuple(
                 Thread(target=self._read_pipe, args=(pipe, name), daemon=True)
                 for pipe, name in (
@@ -152,6 +193,8 @@ class _ProcessCore:
         except BaseException:
             self._queue.close()
             unwind_launch(process, stop, started)
+            if self._abandon is not None:
+                self._abandon.close()
             if reservation is not None:
                 reservation.release()
             raise
@@ -162,7 +205,10 @@ class _ProcessCore:
             self._reservation.release()
         with self._queue.condition:
             self._exited = True
+            if self._idle_timeout is not None:
+                self._idle_since = monotonic()
             self._queue.condition.notify_all()
+            self._signal()
 
     def _on_failure(
         self, callback: Callable[[OSError | BufferError | DockerException], None]
@@ -196,30 +242,42 @@ class _ProcessCore:
             self._error = error.with_traceback(None)
             callback = self._failure_callback
             self._failure_callback = None
-            self._stop.set()
-            self._queue.close()
+            self._halt()
         if callback is not None:
             callback(error)
 
     def _notify_exit_failure(self) -> None:
-        """Notify a registered owner if the child has exited unsuccessfully."""
+        """Notify a registered owner if the child has exited unsuccessfully.
+
+        With stderr retention the exception type and its retained ``stderr``
+        depend on all of stderr, so the notice waits until the stderr reader
+        finishes, which then repeats this call. Otherwise it fires at leader
+        exit, before the readers finish.
+        """
         with self._queue.condition:
             exit_code = leader_status(self._process) if self._exited else None
             if exit_code is None or exit_code == 0 or self._failure_callback is None:
                 return
+            if self._stderr_kinds is not None and not self._stderr_done:
+                return
             stderr = bytes(self._stderr)
+            exception_type = self._failure_type()
         self._fail(
-            (
-                DockerException
-                if self._strict_workload_errors
-                else get_docker_exception_type(stderr)
-            )(
+            exception_type(
                 self._full_cmd,
                 exit_code,
                 stderr=stderr,
                 raw_diagnostics=self._raw_diagnostics,
             )
         )
+
+    def _failure_type(self) -> type[DockerException]:
+        """Return the class of a nonzero exit, once all of stderr was read."""
+        if self._strict_workload_errors:
+            return DockerException
+        if self._stderr_kinds is not None:
+            return self._stderr_kinds.kind
+        return get_docker_exception_type(bytes(self._stderr))
 
     def _read_pipe(self, pipe: IO[bytes], name: str) -> None:
         """Read newline-delimited records and publish completion for one pipe.
@@ -235,10 +293,11 @@ class _ProcessCore:
         chunk = b""
         offset = 0
         drained = False
+        wait_started = None
         try:
             with pipe:
                 os.set_blocking(pipe.fileno(), False)
-                while not self._stop.is_set():
+                while not self._stop.is_set() and not self._abandoned():
                     try:
                         with self._queue.condition:
                             if self._stop.is_set():
@@ -250,27 +309,22 @@ class _ProcessCore:
                                 return
                             if self._telemetry is not None:
                                 self._read_bytes[name] += len(chunk)
+                            if self._idle_timeout is not None:
+                                self._idle_since = monotonic()
+                            wait_started = None
                             offset = 0
                             if self._charge_stream(len(chunk), overflow):
                                 return
                     except BlockingIOError:
-                        wait_ready(pipe.fileno(), latch=self._stop)
+                        wait_started = self._wait_for_data(pipe, name, wait_started)
                         continue
                     if not chunk:
-                        if pending:
-                            with self._queue.condition:
-                                record = bytes(pending)
-                                pending.clear()
-                                self._pending_bytes[name] = 0
-                                self._publish(name, record)
+                        self._flush_partial(name, pending)
                         drained = True
                         break
                     if name == "stderr":
                         with self._queue.condition:
-                            self._check_size(
-                                len(self._stderr) + len(chunk), "stderr_history"
-                            )
-                            self._stderr.extend(chunk)
+                            self._retain_stderr(chunk)
                     while offset < len(chunk) and not self._stop.is_set():
                         newline = chunk.find(b"\n", offset)
                         end = len(chunk) if newline < 0 else newline + 1
@@ -288,6 +342,10 @@ class _ProcessCore:
                                 self._pending_bytes[name] = 0
                                 if not self._publish(name, record):
                                     return
+                if not drained and not self._stop.is_set():
+                    # The idle bound ended the drain: the pipe's last record is
+                    # whatever was read, as at EOF.
+                    self._flush_partial(name, pending)
         except (OSError, BufferError) as error:
             self._fail(error)
         finally:
@@ -299,7 +357,70 @@ class _ProcessCore:
                 self._pending_bytes[name] = 0
                 self._live_readers -= 1
                 self._drained_pipes += drained
+                self._stderr_done |= name == "stderr"
+                self._signal()
+            if (
+                name == "stderr"
+                and self._stderr_kinds is not None
+                and not self._stop.is_set()
+            ):
+                self._notify_exit_failure()
             self._queue.finish()
+
+    def _abandoned(self) -> bool:
+        """Whether the idle bound ended the post-exit drain."""
+        return self._abandon is not None and self._abandon.is_set()
+
+    def _wait_for_data(
+        self, pipe: IO[bytes], name: str, started: float | None
+    ) -> float | None:
+        """Block until the pipe is readable or the stream stops or abandons its drain.
+
+        With an idle bound the reader is recorded as waiting for data while it
+        blocks, so the bound never counts a reader that is doing anything else.
+        Return the start time of this idle interval for the next attempt if a
+        Windows slice or other wait expires without a read.
+        """
+        if self._abandon is None:
+            wait_ready(pipe.fileno(), latch=self._stop)
+            return None
+        with self._queue.condition:
+            if started is None:
+                started = monotonic()
+            self._waiting[name] = (pipe.fileno(), started)
+            self._queue.condition.notify_all()
+            self._signal()
+        try:
+            wait_ready(pipe.fileno(), latch=self._stop, wake=self._abandon)
+        finally:
+            with self._queue.condition:
+                del self._waiting[name]
+        return started
+
+    def _flush_partial(self, name: str, pending: bytearray) -> None:
+        """Publish the unterminated record a pipe ended with, if there is one."""
+        if pending:
+            with self._queue.condition:
+                record = bytes(pending)
+                pending.clear()
+                self._pending_bytes[name] = 0
+                self._publish(name, record)
+
+    def _retain_stderr(self, chunk: bytes) -> None:
+        """Add a stderr chunk to the history; the queue lock must be held.
+
+        Without retention the history is whole and bounded by ``buffer_bytes``.
+        With it the history is the newest bytes up to its cap, never exceeded.
+        """
+        cap = self._stderr_cap
+        if cap is None:
+            self._check_size(len(self._stderr) + len(chunk), "stderr_history")
+            self._stderr.extend(chunk)
+        elif len(chunk) >= cap:
+            self._stderr[:] = chunk[-cap:]
+        else:
+            del self._stderr[: max(0, len(self._stderr) + len(chunk) - cap)]
+            self._stderr.extend(chunk)
 
     def _read(self, pipe: IO[bytes]) -> tuple[bytes, ObservationLimitError | None]:
         """Read one chunk of a nonblocking pipe; the queue lock must be held.
@@ -350,8 +471,7 @@ class _ProcessCore:
         if overflow is None:
             return False
         self._scope_error = overflow.with_traceback(None)
-        self._stop.set()
-        self._queue.close()
+        self._halt()
         return True
 
     def _publish(self, name: str, record: bytes) -> bool:
@@ -365,6 +485,8 @@ class _ProcessCore:
             Whether the record was queued; false if cleanup closed the queue.
         """
         with self._queue.condition:
+            if name == "stderr" and self._stderr_kinds is not None:
+                self._stderr_kinds.add(record)
             self._inflight[name] = record
             try:
                 return self._queue.put((name, record))
@@ -424,8 +546,7 @@ class _ProcessCore:
             self._scope_error = ObservationTimeout()
         else:
             return
-        self._stop.set()
-        self._queue.close()
+        self._halt()
 
     def _check_scope(self) -> None:
         """Stop the stream now if its observation was cancelled or has expired."""
@@ -445,52 +566,163 @@ class _ProcessCore:
         scope = self._observation
         if scope is not None and scope.deadline is not None:
             ends.append(scope.deadline)
+        if (idle_end := self._idle_end()) is not None:
+            ends.append(idle_end)
         wait = bounded_wait(min(ends) - monotonic()) if ends else None
-        if scope is not None and scope.cancel_tokens:
+        if self._poll_cancel:
             wait = CANCEL_CHECK if wait is None else min(wait, CANCEL_CHECK)
         return wait
 
-    def _monitor(self) -> None:
-        """Enforce deadlines and scope, and reap the child independently of iteration.
+    def _idle_end(self) -> float | None:
+        """Return when the idle bound ends the drain, or ``None`` while it is not running.
 
-        Sleep until stop, child exit, or the next deadline or cancel check, never
-        on a fixed interval. Kill a running child when stopped, join the exit
-        watcher, and then, for an observed stream, keep the scope in force until
-        the readers finish. Join the readers; if a stop left a pipe short of EOF,
-        kill the launch again so descendants holding it die while the exited
-        leader is still unreaped. Reap the leader, close piped stdin, then close
-        the stop latch's wake descriptor, which no thread waits on any longer,
-        before signalling that owned resources have been released.
+        The bound runs only after the leader exited, while the consumer waits
+        on an empty queue and every unfinished reader waits for pipe data. A
+        queued record, a reader assembling or publishing one, including one
+        blocked on a full queue, and a consumer between pulls never count.
+        The clock starts no earlier than the last of these conditions to become
+        true. The queue lock must be held.
+        """
+        if (
+            self._idle_timeout is None
+            or not self._exited
+            or not self._pulls
+            or self._abandoned()
+            or not self._live_readers
+            or len(self._waiting) < self._live_readers
+            or self._queue.has_items()
+        ):
+            return None
+        return max(
+            self._idle_since, *(start for _, start in self._waiting.values())
+        ) + (self._idle_timeout)
+
+    def _abandon_idle(self) -> None:
+        """End the drain if the idle bound has elapsed and no pipe has data to take.
+
+        Wake the readers to finish their pipes, and kill the launch at once,
+        before any reader flush can block on the queue, so descendants holding
+        the pipes die while the exited leader is still unreaped. The queue lock
+        must be held. Neither the stop latch nor the queue is touched, so queued
+        records and the child's own status are still delivered.
+        """
+        idle_end = self._idle_end()
+        if idle_end is None or self._abandon is None or monotonic() < idle_end:
+            return
+        if read_ready_now(fd for fd, _ in self._waiting.values()):
+            self._idle_since = monotonic()
+            return
+        self._abandon.set()
+        kill_launch(self._process)
+
+    def _signal(self) -> None:
+        """Tell a wake-capable launch's watchdog that state it waits on changed.
+
+        Every state change the watchdog's wait depends on calls this after the
+        change: leader exit, a finished reader, a stop, a consumer pull. It only
+        sets an event, so it is safe under the queue lock. Other launches wait
+        on the queue condition, which those changes already notify.
+        """
+        if self._monitor_wake is not None:
+            self._monitor_wake.set()
+
+    def _halt(self) -> None:
+        """Stop the stream and wake everything waiting; the queue lock must be held."""
+        self._stop.set()
+        self._queue.close()
+        self._signal()
+
+    def _pull(self) -> tuple[str, bytes] | None:
+        """Take the next queue item, counting the wait as a pending pull for the idle bound."""
+        if self._idle_timeout is None:
+            return self._queue.get()
+        with self._queue.condition:
+            self._pulls += 1
+            self._idle_since = monotonic()
+            self._queue.condition.notify_all()
+            self._signal()
+        try:
+            return self._queue.get()
+        finally:
+            with self._queue.condition:
+                self._pulls -= 1
+
+    def _monitor(self) -> None:
+        """Run the supervisor, with cancel-token wakeups if it can use them.
+
+        Only a launch whose tokens all wake it registers: the registration lasts
+        for the supervision and is removed before owned resources are reported
+        released. The token callback only sets the watchdog's own event.
         """
         try:
-            with self._queue.condition:
-                while not self._stop.is_set() and not self._exited:
-                    self._expire()
-                    if not self._stop.is_set():
-                        self._queue.condition.wait(self._wake_in())
-                exited = self._exited
-            if self._stop.is_set() and not exited:
-                kill_launch(self._process)
-            self._reaper.join()
-            self._notify_exit_failure()
-            if self._observation is not None:
-                with self._queue.condition:
-                    while not self._stop.is_set() and self._live_readers:
-                        self._expire()
-                        if not self._stop.is_set():
-                            self._queue.condition.wait(self._wake_in())
-            for thread in self._threads:
-                thread.join()
-            if self._stop.is_set() and self._drained_pipes < len(self._threads):
-                kill_launch(self._process)
-            reap_launch(self._process)
-            if self.stdin is not None and not self.stdin.closed:
-                os.set_blocking(self.stdin.fileno(), False)
-                with suppress(BrokenPipeError, BlockingIOError):
-                    self.stdin.close()
-            self._stop.close()
+            if self._monitor_wake is None:
+                self._supervise()
+            else:
+                from pywhales._observation import cancel_wakeups
+
+                with cancel_wakeups(self._cancel_tokens, self._monitor_wake.set):
+                    self._supervise()
         finally:
             self._released.set()
+
+    def _watch(self, done: Callable[[], bool]) -> None:
+        """Enforce deadlines, scope and the idle bound until a stop or ``done()``.
+
+        Wait for a notification of the queue condition, or the next timer. A
+        wake-capable launch waits on its own event outside the queue lock: that
+        event is cleared before the state is rechecked, so a token set or state
+        change after the recheck ends the next wait instead of being lost.
+        """
+        wake = self._monitor_wake
+        while True:
+            with self._queue.condition:
+                if wake is not None:
+                    wake.clear()
+                if self._stop.is_set() or done():
+                    return
+                self._expire()
+                self._abandon_idle()
+                if self._stop.is_set():
+                    return
+                timeout = self._wake_in()
+                if wake is None:
+                    self._queue.condition.wait(timeout)
+                    continue
+            wake.wait(timeout)
+
+    def _supervise(self) -> None:
+        """Enforce deadlines and scope, and reap the child independently of iteration.
+
+        Sleep until stop, child exit, or the next deadline, idle end or poll
+        of a plain cancel token, never on a fixed interval. Kill a running child
+        when stopped, join the exit watcher, and then, for a stream with a scope
+        or an idle bound, keep both in force until the readers finish. Join the
+        readers; if a stop left a pipe short of EOF, kill the launch so descendants
+        holding it die while the exited leader is still unreaped. An idle drain was
+        already killed at abandonment. Reap the leader, close piped stdin, then
+        close the wake descriptors, which no thread waits on any longer.
+        """
+        self._watch(lambda: self._exited)
+        with self._queue.condition:
+            exited = self._exited
+        if self._stop.is_set() and not exited:
+            kill_launch(self._process)
+        self._reaper.join()
+        self._notify_exit_failure()
+        if self._observation is not None or self._abandon is not None:
+            self._watch(lambda: not self._live_readers)
+        for thread in self._threads:
+            thread.join()
+        if self._abandon is not None:
+            self._abandon.close()
+        if self._drained_pipes < len(self._threads) and not self._abandoned():
+            kill_launch(self._process)
+        reap_launch(self._process)
+        if self.stdin is not None and not self.stdin.closed:
+            os.set_blocking(self.stdin.fileno(), False)
+            with suppress(BrokenPipeError, BlockingIOError):
+                self.stdin.close()
+        self._stop.close()
 
     def _stop_outcome(self) -> tuple[Outcome | None, StopReason | None]:
         """Return the outcome and reason of the error delivery would raise next.
@@ -565,7 +797,7 @@ class _ProcessCore:
             if self._stop.is_set():
                 self._raise_error()
                 raise StopIteration
-            item = self._queue.get()
+            item = self._pull()
             if self._stop.is_set():
                 self._raise_error()
                 raise StopIteration
@@ -581,21 +813,14 @@ class _ProcessCore:
                 raise StopIteration
             exit_code = self._process.returncode
             self._closed = True
-            self._stop.set()
-            self._queue.close()
+            self._halt()
             self._telemetry_outcome = "success" if exit_code == 0 else "failure"
         self._complete_telemetry()
         if exit_code != 0:
-            stderr = bytes(self._stderr)
-            exception_type = (
-                DockerException
-                if self._strict_workload_errors
-                else get_docker_exception_type(stderr)
-            )
-            raise exception_type(
+            raise self._failure_type()(
                 self._full_cmd,
                 exit_code,
-                stderr=stderr,
+                stderr=bytes(self._stderr),
                 raw_diagnostics=self._raw_diagnostics,
             )
         raise StopIteration
@@ -613,8 +838,7 @@ class _ProcessCore:
                 outcome, self._telemetry_stop_reason = self._stop_outcome()
                 self._telemetry_outcome = outcome or "closed"
             self._closed = True
-            self._stop.set()
-            self._queue.close()
+            self._halt()
         self._watchdog.join()
         self._complete_telemetry()
 
@@ -672,6 +896,8 @@ class ProcessStream(Iterator[tuple[str, bytes]]):
         telemetry: ExecutionTelemetry | None = None,
         observation: ObservationState | None = None,
         reservation: _ChildReservation | None = None,
+        post_exit_drain_idle_timeout: float | None = None,
+        stream_stderr_retention_bytes: int | None = None,
     ) -> None:
         """Take ownership of a launched process and start readers and a watchdog.
 
@@ -692,6 +918,16 @@ class ProcessStream(Iterator[tuple[str, bytes]]):
                 deadline, cancel tokens, and stream accounts are enforced for the
                 stream's whole life, whether or not the scope is still active.
             reservation: Child capacity released at reap, before output drains.
+            post_exit_drain_idle_timeout: Positive finite seconds, or ``None`` to
+                drain until EOF. After the leader exits, silence this long on the
+                pipes while the consumer waits for the next record ends the drain
+                with the leader's own status. Time spent blocked on a full queue
+                or between the consumer's pulls never counts.
+            stream_stderr_retention_bytes: Positive byte budget, or ``None`` to
+                keep all stderr history. Otherwise only the newest bytes, at most
+                this and ``buffer_bytes``, are kept for exception ``stderr``; each
+                record is classified as it arrives, so the raised type is the one
+                the full history gives.
         """
         self._core = _ProcessCore(
             process,
@@ -703,6 +939,8 @@ class ProcessStream(Iterator[tuple[str, bytes]]):
             telemetry=telemetry,
             observation=observation,
             reservation=reservation,
+            post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
+            stream_stderr_retention_bytes=stream_stderr_retention_bytes,
         )
         self.stdin = self._core.stdin
         watch(self, self._core)

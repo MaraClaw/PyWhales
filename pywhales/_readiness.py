@@ -17,7 +17,7 @@ import select
 import signal
 import socket
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from subprocess import Popen
 from threading import Event, Lock, Thread
@@ -32,8 +32,8 @@ MAX_WAIT: Final = 86400.0
 CANCEL_CHECK: Final = 0.05
 """Longest wait, in seconds, while an observation cancel token must be polled.
 
-Cancel tokens are plain events that cannot wake a readiness wait, so this is the
-only timer a wait may add for them. Deadlines and pipe readiness need no slice.
+A plain event cannot wake a readiness wait. Wake-capable tokens instead signal
+the wait directly; deadlines and pipe readiness need no cancellation slice.
 """
 
 
@@ -50,12 +50,14 @@ def bounded_wait(seconds: float | None) -> float | None:
 
 
 class WakeLatch(Event):
-    """One-way event that also makes a descriptor readable once it is set.
+    """Event that also makes a descriptor readable while it is set.
 
     Every stop or exit path calls ``set()``, which wakes any thread blocked in
     ``wait_ready``. ``set()`` and ``close()`` are serialized, so a late ``set()``
     after ``close()`` can never signal a recycled descriptor. Close only after
-    every thread waiting on the descriptor has been joined. Never ``clear()``.
+    every thread waiting on the descriptor has been joined. Stop and exit
+    latches stay set; a reusable notification can be cleared before checking
+    what changed.
 
     A socket pair carries the signal so wake bytes stay out of ``os.read`` and
     ``os.write`` accounting of the payload pipes. Windows has no descriptor.
@@ -76,11 +78,20 @@ class WakeLatch(Event):
     @override
     def set(self) -> None:
         """Set the event and make the wake descriptor readable, once."""
-        super().set()
         with self._guard:
+            super().set()
             if self._sockets is not None and not self._signaled:
-                self._signaled = True
                 self._sockets[1].send(b"\0")
+                self._signaled = True
+
+    @override
+    def clear(self) -> None:
+        """Clear a reusable wake signal and remove its byte from the descriptor."""
+        with self._guard:
+            if self._sockets is not None and self._signaled:
+                self._sockets[0].recv(1)
+            self._signaled = False
+            super().clear()
 
     def close(self) -> None:
         """Release the wake descriptor; repeated calls and later ``set()`` are safe."""
@@ -97,6 +108,7 @@ def wait_ready(
     writable: bool = False,
     latch: WakeLatch | None = None,
     timeout: float | None = None,
+    wake: WakeLatch | None = None,
 ) -> None:
     """Block until a descriptor is ready, a latch is set, or a timeout elapses.
 
@@ -109,9 +121,14 @@ def wait_ready(
         writable: Wait for space to write instead of data to read.
         latch: Optional stop latch whose ``set()`` ends the wait early.
         timeout: Remaining seconds, or ``None`` to wait without a timer.
+        wake: Optional second signal for changes other than a terminal stop.
     """
     if os.name == "nt":
+        if wake is not None and wake.is_set():
+            return
         slice_ = POLL_SLICE if timeout is None else min(POLL_SLICE, timeout)
+        if latch is None:
+            latch = wake
         if latch is None:
             time.sleep(slice_)
         else:
@@ -119,11 +136,60 @@ def wait_ready(
         return
     poller = select.poll()
     poller.register(fd, select.POLLOUT if writable else select.POLLIN)
-    wake = None if latch is None else latch.fileno()
-    if wake is not None:
-        poller.register(wake, select.POLLIN)
+    for notification in (latch, wake):
+        if (
+            notification is not None
+            and (descriptor := notification.fileno()) is not None
+        ):
+            poller.register(descriptor, select.POLLIN)
     limit = bounded_wait(timeout)
     poller.poll(None if limit is None else math.ceil(limit * 1000))
+
+
+def windows_pipe_readiness(fds: Iterable[int]) -> list[tuple[int, int]]:
+    """Peek at Windows pipes without reading; count a broken pipe as ready EOF."""
+    if os.name != "nt":
+        raise RuntimeError("Windows pipe readiness requires Windows")
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    peek = kernel.PeekNamedPipe
+    peek.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    peek.restype = wintypes.BOOL
+    ready: list[tuple[int, int]] = []
+    for fd in fds:
+        available = wintypes.DWORD()
+        success = peek(
+            msvcrt.get_osfhandle(fd), None, 0, None, ctypes.byref(available), None
+        )
+        if not success:
+            error = ctypes.get_last_error()
+            if error != 109:
+                raise OSError(error, "Pipe readiness check failed")
+            ready.append((fd, 0))
+        elif available.value:
+            ready.append((fd, available.value))
+    return ready
+
+
+def read_ready_now(fds: Iterable[int]) -> bool:
+    """Check whether any pipe already has data or EOF before abandoning a drain."""
+    if os.name == "nt":
+        return bool(windows_pipe_readiness(fds))
+    poller = select.poll()
+    for fd in fds:
+        poller.register(fd, select.POLLIN)
+    return bool(poller.poll(0))
 
 
 class _Group:

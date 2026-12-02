@@ -1,4 +1,4 @@
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from threading import Barrier, Event, current_thread
@@ -103,7 +103,7 @@ def test_cancel_races_grant_atomically_without_starting_cancelled_preflight(
         assert release.wait(3)
         race.wait(3)
 
-    wait = owner._condition.wait
+    wait = request._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
@@ -117,7 +117,7 @@ def test_cancel_races_grant_atomically_without_starting_cancelled_preflight(
         first = executor.submit(owner.request(pressure).call, active)
         try:
             assert held.wait(3)
-            with patch.object(owner._condition, "wait", side_effect=signal_wait):
+            with patch.object(request._ticket.wake, "wait", side_effect=signal_wait):
                 second = executor.submit(request.call, lambda: calls.append(1))
                 assert queued.wait(3)
                 cancelled = executor.submit(cancel)
@@ -174,7 +174,6 @@ def test_close_wakes_pending_callers_and_serializes_cancellation(
         for pressure in pressures
     ]
     requests = [owner.request(pressure) for pressure in pressures]
-    wait = owner._condition.wait
 
     with ThreadPoolExecutor(2) as executor:
         results = []
@@ -183,12 +182,18 @@ def test_close_wakes_pending_callers_and_serializes_cancellation(
                 queued = Event()
 
                 def signal_wait(
-                    timeout: float | None = None, signal: Event = queued
+                    timeout: float | None = None,
+                    signal: Event = queued,
+                    wait_for: Callable[
+                        [float | None], bool
+                    ] = request._ticket.wake.wait,
                 ) -> bool:
                     signal.set()
-                    return wait(timeout)
+                    return wait_for(timeout)
 
-                with patch.object(owner._condition, "wait", side_effect=signal_wait):
+                with patch.object(
+                    request._ticket.wake, "wait", side_effect=signal_wait
+                ):
                     results.append(
                         executor.submit(
                             request.call, lambda: pytest.fail("closed callback ran")
@@ -248,7 +253,8 @@ def test_close_races_grant_without_interrupting_the_winner(_repetition: int) -> 
         race.wait(3)
         owner.close()
 
-    wait = owner._condition.wait
+    request = owner.request(pressure)
+    wait = request._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
@@ -258,10 +264,8 @@ def test_close_races_grant_without_interrupting_the_winner(_repetition: int) -> 
         first = executor.submit(owner.request(pressure).call, active)
         try:
             assert held.wait(3)
-            with patch.object(owner._condition, "wait", side_effect=signal_wait):
-                second = executor.submit(
-                    owner.request(pressure).call, lambda: calls.append(1)
-                )
+            with patch.object(request._ticket.wake, "wait", side_effect=signal_wait):
+                second = executor.submit(request.call, lambda: calls.append(1))
                 assert queued.wait(3)
                 closer = executor.submit(close)
                 release.set()

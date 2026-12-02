@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from threading import Event
@@ -31,7 +32,6 @@ def test_shrink_wakes_fifo_head_without_allowing_growth_to_bypass_waiters() -> N
     stream = request.stream(lambda: nullcontext(iter(())))
     release, head_started, tail_started = Event(), Event(), Event()
     order: list[int] = []
-    wait = owner._condition.wait
 
     def hold(number: int, started: Event) -> None:
         order.append(number)
@@ -42,17 +42,23 @@ def test_shrink_wakes_fifo_head_without_allowing_growth_to_bypass_waiters() -> N
         try:
             for demand, started, number in ((4, head_started, 1), (1, tail_started, 2)):
                 queued = Event()
+                waiting = owner.request(pressure, demand=demand)
 
                 def signal_wait(
-                    timeout: float | None = None, signal: Event = queued
+                    timeout: float | None = None,
+                    signal: Event = queued,
+                    wait_for: Callable[
+                        [float | None], bool
+                    ] = waiting._ticket.wake.wait,
                 ) -> bool:
                     signal.set()
-                    return wait(timeout)
+                    return wait_for(timeout)
 
-                with patch.object(owner._condition, "wait", side_effect=signal_wait):
+                with patch.object(
+                    waiting._ticket.wake, "wait", side_effect=signal_wait
+                ):
                     executor.submit(
-                        owner.request(pressure, demand=demand).call,
-                        lambda n=number, s=started: hold(n, s),
+                        waiting.call, lambda n=number, s=started: hold(n, s)
                     )
                     assert queued.wait(3)
             snapshot = owner.snapshot().classes[0]
@@ -92,7 +98,8 @@ def test_pending_request_refuses_growth_even_with_unbounded_demand() -> None:
     request = owner.request(pressure, demand=4)
     stream = request.stream(lambda: nullcontext(iter(())))
     queued = Event()
-    wait = owner._condition.wait
+    pending = owner.request(pressure, demand=9)
+    wait = pending._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
@@ -100,8 +107,7 @@ def test_pending_request_refuses_growth_even_with_unbounded_demand() -> None:
 
     with ThreadPoolExecutor(1) as executor:
         try:
-            with patch.object(owner._condition, "wait", side_effect=signal_wait):
-                pending = owner.request(pressure, demand=9)
+            with patch.object(pending._ticket.wake, "wait", side_effect=signal_wait):
                 result = executor.submit(pending.call, lambda: 7)
                 assert queued.wait(3)
             # When / Then
@@ -130,7 +136,7 @@ def test_queue_terminal_paths_drop_demand_without_releasing_active_work(
     stream = active.stream(lambda: nullcontext(iter(())))
     request = owner.request(pressure, 1 if terminal == "timeout" else None, demand=3)
     queued = Event()
-    wait = owner._condition.wait
+    wait = request._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
@@ -140,7 +146,7 @@ def test_queue_terminal_paths_drop_demand_without_releasing_active_work(
         try:
             with (
                 patch("pywhales.admission._owner.monotonic", return_value=100) as clock,
-                patch.object(owner._condition, "wait", side_effect=signal_wait),
+                patch.object(request._ticket.wake, "wait", side_effect=signal_wait),
             ):
                 result = executor.submit(
                     request.call, lambda: pytest.fail("terminal work ran")
@@ -156,7 +162,7 @@ def test_queue_terminal_paths_drop_demand_without_releasing_active_work(
                     case "timeout":
                         with owner._condition:
                             clock.return_value = 102
-                            owner._condition.notify_all()
+                            request._ticket.wake.notify_all()
                         with pytest.raises(AdmissionQueueTimeout):
                             result.result(3)
                     case "close":

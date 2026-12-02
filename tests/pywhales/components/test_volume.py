@@ -504,7 +504,8 @@ def _patch_clone(
     def run(command: Sequence[object]) -> str:
         scoped = get_execution_policy(command).default_timeout
         launches.append(([str(part) for part in command], scoped))
-        return "destination" if "create" in command else '[{"Name": "destination"}]'
+        # create prints the new name; its handle is lazy, so no inspect launch follows.
+        return "destination"
 
     def copy(
         self: object, source: object, destination: object, **kwargs: object
@@ -523,7 +524,7 @@ def _patch_clone(
 
 @pytest.mark.parametrize("timeout", [None, 3.5])
 @pytest.mark.parametrize("via_handle", [False, True], ids=["cli", "handle"])
-def test_volume_clone_bounds_creation_inspection_and_both_copies(
+def test_volume_clone_bounds_creation_and_both_copies(
     mocker: MockerFixture, via_handle: bool, timeout: float | None
 ) -> None:
     client = DockerClient()
@@ -535,17 +536,15 @@ def test_volume_clone_bounds_creation_inspection_and_both_copies(
     else:
         result = client.volume.clone(source, "destination", timeout=timeout)
 
-    assert [command[1:3] for command, _ in launches] == [
-        ["volume", "create"],
-        ["volume", "inspect"],
-    ]
+    assert [command[1:3] for command, _ in launches] == [["volume", "create"]]
     assert {scoped for _, scoped in launches} == {timeout}
     assert [copy["timeout"] for copy in copies] == [timeout, timeout]
     assert {copy["scoped"] for copy in copies} == {timeout}
     assert copies[0]["source"] == (source, ".")
     assert copies[1]["destination"] == (result, "")
     assert result.client_config is client.client_config
-    assert result.name == "destination"
+    assert str(result) == "destination"
+    assert len(launches) == 1
 
 
 @pytest.mark.parametrize("error_type", [DockerException, _Interrupted])

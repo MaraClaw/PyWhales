@@ -11,6 +11,7 @@ from pywhales.admission import (
     AdmissionOwner,
     AdmissionQueueTimeout,
     AdmissionRejected,
+    AdmissionRequest,
     ClassLimit,
     DemandSnapshot,
     EndpointIdentity,
@@ -24,15 +25,15 @@ FIRST, SECOND = PressureClass("first"), PressureClass("second")
 
 
 @contextmanager
-def queued_signal(owner: AdmissionOwner) -> Generator[Event]:
+def queued_signal(request: AdmissionRequest) -> Generator[Event]:
     queued = Event()
-    wait = owner._condition.wait
+    wait = request._ticket.wake.wait
 
     def signal_wait(timeout: float | None = None) -> bool:
         queued.set()
         return wait(timeout)
 
-    with patch.object(owner._condition, "wait", side_effect=signal_wait):
+    with patch.object(request._ticket.wake, "wait", side_effect=signal_wait):
         yield queued
 
 
@@ -77,13 +78,14 @@ def test_impossible_initial_and_resized_demand_is_rejected_before_activation() -
 
 def test_unset_capacity_keeps_classes_independent_and_growth_unblocked() -> None:
     owner = owner_of(None, ClassLimit(2, 1), ClassLimit(1, 1, demand_capacity=1))
+    request = owner.request(SECOND)
     with (
         owner.request(FIRST, demand=10**30).stream(lambda: nullcontext(iter(()))) as a,
         owner.request(SECOND).stream(lambda: nullcontext(iter(()))),
         ThreadPoolExecutor(1) as executor,
-        queued_signal(owner) as queued,
+        queued_signal(request) as queued,
     ):
-        waiter = executor.submit(owner.request(SECOND).call, lambda: 1)
+        waiter = executor.submit(request.call, lambda: 1)
         assert queued.wait(3)
         assert a.try_resize(10**31)
         assert owner.request(FIRST, demand=10**40).call(lambda: 5) == 5
@@ -151,11 +153,10 @@ def test_wait_requests_keep_queue_limits_before_owner_demand() -> None:
 def test_queued_grant_waits_for_other_class_release_then_reuses_exact_fit() -> None:
     owner = owner_of(2, ClassLimit(1, 1), ClassLimit(1, 1))
     holder = owner.request(FIRST, demand=2).stream(lambda: nullcontext(iter(())))
+    request = owner.request(SECOND, demand=2)
     try:
-        with ThreadPoolExecutor(1) as executor, queued_signal(owner) as queued:
-            result = executor.submit(
-                owner.request(SECOND, demand=2).call, lambda: active_demand(owner)
-            )
+        with ThreadPoolExecutor(1) as executor, queued_signal(request) as queued:
+            result = executor.submit(request.call, lambda: active_demand(owner))
             assert queued.wait(3)
             assert [(s.active, s.pending) for s in owner.snapshot().classes] == [
                 (1, 0),
@@ -181,12 +182,10 @@ def test_head_only_fifo_survives_owner_blocking_and_shrink_wakes_head() -> None:
         with ThreadPoolExecutor(2) as executor:
             futures = []
             for name, demand in (("head", 2), ("follower", 1)):
-                with queued_signal(owner) as queued:
+                request = owner.request(FIRST, demand=demand)
+                with queued_signal(request) as queued:
                     futures.append(
-                        executor.submit(
-                            owner.request(FIRST, demand=demand).call,
-                            lambda name=name: work(name),
-                        )
+                        executor.submit(request.call, lambda name=name: work(name))
                     )
                     assert queued.wait(3)
             # The follower would fit the owner allowance but cannot pass its head.
@@ -209,8 +208,9 @@ def test_failed_growth_is_atomic_and_shrink_or_release_wakes_other_class() -> No
         assert not second.try_resize(2)
         assert owner.snapshot() == before
         assert second.try_resize(1)
-        with ThreadPoolExecutor(1) as executor, queued_signal(owner) as queued:
-            waiter = executor.submit(owner.request(SECOND, demand=1).call, lambda: 9)
+        request = owner.request(SECOND, demand=1)
+        with ThreadPoolExecutor(1) as executor, queued_signal(request) as queued:
+            waiter = executor.submit(request.call, lambda: 9)
             assert queued.wait(3)
             assert not first.try_resize(3)
             assert second.try_resize(1)
@@ -231,9 +231,10 @@ def test_enabled_capacity_stops_growth_from_bypassing_any_classs_queue(
     owner = owner_of(capacity, ClassLimit(3, 0), ClassLimit(3, 1, demand_capacity=1))
     grower = owner.request(FIRST).stream(lambda: nullcontext(iter(())))
     blocker = owner.request(SECOND).stream(lambda: nullcontext(iter(())))
+    request = owner.request(SECOND)
     try:
-        with ThreadPoolExecutor(1) as executor, queued_signal(owner) as queued:
-            waiter = executor.submit(owner.request(SECOND).call, lambda: 4)
+        with ThreadPoolExecutor(1) as executor, queued_signal(request) as queued:
+            waiter = executor.submit(request.call, lambda: 4)
             assert queued.wait(3)
             assert grower.try_resize(2) is grows
             assert active_demand(owner) == [2 if grows else 1, 1]
@@ -249,8 +250,9 @@ def test_cancellation_and_timeout_leave_active_owner_demand_untouched() -> None:
     owner = owner_of(1, ClassLimit(1, 2), ClassLimit(1, 2))
     holder = owner.request(FIRST).stream(lambda: nullcontext(iter(())))
     cancelled = owner.request(SECOND)
+    timed_out = owner.request(SECOND, queue_timeout=1)
     try:
-        with ThreadPoolExecutor(1) as executor, queued_signal(owner) as queued:
+        with ThreadPoolExecutor(1) as executor, queued_signal(cancelled) as queued:
             result = executor.submit(cancelled.call, lambda: pytest.fail("ran"))
             assert queued.wait(3)
             assert cancelled.cancel()
@@ -258,10 +260,10 @@ def test_cancellation_and_timeout_leave_active_owner_demand_untouched() -> None:
                 result.result(3)
         with (
             patch("pywhales.admission._owner.monotonic", side_effect=[0, 0, 1]),
-            patch.object(owner._condition, "wait", return_value=True),
+            patch.object(timed_out._ticket.wake, "wait", return_value=True),
             pytest.raises(AdmissionQueueTimeout),
         ):
-            owner.request(SECOND, queue_timeout=1).call(lambda: None)
+            timed_out.call(lambda: None)
         assert active_demand(owner) == [1, 0]
         assert [state.demand.pending for state in owner.snapshot().classes] == [0, 0]
     finally:
@@ -271,9 +273,10 @@ def test_cancellation_and_timeout_leave_active_owner_demand_untouched() -> None:
 def test_owner_close_rejects_waiters_but_keeps_active_demand_reserved() -> None:
     owner = owner_of(1, ClassLimit(1, 1), ClassLimit(1, 1))
     holder = owner.request(FIRST).stream(lambda: nullcontext(iter(())))
+    request = owner.request(SECOND)
     try:
-        with ThreadPoolExecutor(1) as executor, queued_signal(owner) as queued:
-            result = executor.submit(owner.request(SECOND).call, lambda: None)
+        with ThreadPoolExecutor(1) as executor, queued_signal(request) as queued:
+            result = executor.submit(request.call, lambda: None)
             assert queued.wait(3)
             owner.close()
             with pytest.raises(AdmissionRejected) as raised:

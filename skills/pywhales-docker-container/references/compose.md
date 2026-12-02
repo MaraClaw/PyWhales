@@ -113,6 +113,15 @@ an inherited terminal descriptor, and every launch on Windows, kill only the
 `docker` CLI. There the plugin can outlive it, as live checks showed for
 `attach` and `logs`, so don't treat expiry as proof the plugin stopped.
 
+`DockerClient(post_exit_drain_idle_timeout=...)` is a different kind of bound.
+It applies only after a Compose CLI has exited on its own while a helper still
+holds its output pipes open: once no data arrives for that many seconds,
+PyWhales stops draining and kills the launch, with the same reach as a
+deadline's kill above. The CLI keeps its own exit status, so a zero exit returns
+normally and a nonzero exit raises the usual classified exception. This isn't a
+timeout and raises no `DockerTimeout`. See
+[Bound post-exit draining](client-and-errors.md#bound-post-exit-draining).
+
 ## One-Off Commands and TTY Defaults
 
 Service-name operands that start with `-` raise `ValueError` before any

@@ -19,7 +19,7 @@ cleanup. Arrivals at or beyond the load deadline are never submitted.
 """
 
 import heapq
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Final, Literal, assert_never
 
@@ -76,7 +76,13 @@ class Submission:
 
 
 class Simulation:
-    """Mutable state of one scheduled load: queue, slots, receipts and stop flag."""
+    """Mutable state of one scheduled load: queue, slots, receipts and stop flag.
+
+    The queue holds each waiting attempt once, keyed by submission number in
+    enqueue order. A departure by expiry, admission or cancellation is constant
+    time and leaves no placeholder, so its length is the queued count of the
+    peaks and its first entry is always the admission head.
+    """
 
     def __init__(
         self, manifest: RunnableManifest, plan: Plan, driver: FakeDriver
@@ -93,7 +99,7 @@ class Simulation:
         self.action_active: defaultdict[Action, int] = defaultdict(int)
         self.action_peaks: dict[Action, int] = {}
         self.events: list[tuple[float, int, int, Kind]] = []
-        self.queue: deque[Submission] = deque()
+        self.queue: OrderedDict[int, Submission] = OrderedDict()
         self.submissions: list[Submission] = []
         self.operations: dict[int, Operation] = {}
         self.samples: dict[int, tuple[Observation, ...]] = {}
@@ -125,13 +131,18 @@ class Simulation:
         for action, count in self.action_active.items():
             self.action_peaks[action] = max(self.action_peaks.get(action, 0), count)
 
+    def head(self) -> Submission | None:
+        """Return the oldest queued attempt, or None when nothing waits."""
+        return next(iter(self.queue.values()), None)
+
     def wake(self) -> None:
         """Request one admission pass at this instant when a slot and a waiter exist."""
+        head = self.head()
         if (
-            self.queue
+            head is not None
             and self.active < self.limit
-            and self.action_active.get(self.queue[0].step.action, 0)
-            < self.action_limits[self.queue[0].step.action]
+            and self.action_active.get(head.step.action, 0)
+            < self.action_limits[head.step.action]
             and not self.stopping
             and not self.waking
         ):
@@ -183,7 +194,7 @@ class Simulation:
         """Stop the load: cancel queued work; active operations keep draining."""
         self.stopping = True
         while self.queue:
-            self.lapse(self.queue.popleft(), "cancelled")
+            self.lapse(self.queue.popitem(last=False)[1], "cancelled")
         for submission in self.submissions:
             if submission.pending_retry:
                 self.lapse(submission, "cancelled")
@@ -214,7 +225,7 @@ class Simulation:
         submission.queued = True
         submission.pending_retry = False
         submission.enqueued = self.driver.now
-        self.queue.append(submission)
+        self.queue[submission.number] = submission
         lease = submission.step.queue_lease_seconds
         expiry = (
             min(submission.deadline, self.driver.now + lease)
@@ -229,7 +240,7 @@ class Simulation:
             self.lapse(submission, "timed_out")
             self.settle("timed_out")
             return
-        self.queue.remove(submission)
+        del self.queue[submission.number]
         if self.driver.now < submission.deadline and len(submission.attempts) + 1 < (
             submission.step.max_queue_attempts or 1
         ):
@@ -267,8 +278,11 @@ class Simulation:
         """Admit queued submissions FIFO into free slots at the current instant."""
         self.waking = False
         driver = self.driver
-        while self.queue and self.active < self.limit and not self.stopping:
-            submission = self.queue[0]
+        while (
+            (submission := self.head()) is not None
+            and self.active < self.limit
+            and not self.stopping
+        ):
             action = submission.step.action
             if self.action_active.get(action, 0) >= self.action_limits[action]:
                 break
@@ -280,7 +294,7 @@ class Simulation:
                 self.reasons.append("asset_limit")
                 self.stop()
                 return
-            self.queue.popleft()
+            del self.queue[submission.number]
             submission.attempts.append(
                 QueueAttempt(
                     enqueued_seconds=submission.enqueued, ended_seconds=driver.now

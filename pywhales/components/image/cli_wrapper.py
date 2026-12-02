@@ -7,7 +7,6 @@ archive-byte iterators have different startup and cleanup contracts.
 from __future__ import annotations
 
 import builtins
-import os
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
@@ -247,9 +246,24 @@ def _own_archive(
     raw: bool,
     observation: ObservationState | None,
     reservation: _ChildReservation | None,
+    post_exit_drain_idle_timeout: float | None,
 ) -> ArchiveDeadline:
-    """Start the archive watchdog, passing the scope along only when observed."""
+    """Start the archive watchdog, passing the scope along only when observed.
+
+    The post-exit idle bound is forwarded only when set, so an owner without it
+    is built exactly as before.
+    """
     try:
+        if post_exit_drain_idle_timeout is not None:
+            return ArchiveDeadline(
+                process,
+                command,
+                deadline,
+                raw=raw,
+                observation=observation,
+                reservation=reservation,
+                post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
+            )
         if observation is None:
             return ArchiveDeadline(process, command, deadline, raw=raw)
         if not observation.child_accounts:
@@ -669,7 +683,9 @@ class ImageCLI(DockerCLICaller):
             platform: Set platform if server is multi-platform capable
 
         Returns:
-            The imported image, inspected using the originating configuration.
+            The imported image, keyed by the image ID Docker printed, using the
+            originating configuration. No lookup runs: its first property read
+            or `reload()` inspects it.
         """
         if tag is not None:
             validate_operands(tag)
@@ -680,7 +696,7 @@ class ImageCLI(DockerCLICaller):
         full_cmd.append(source)
         if tag is not None:
             full_cmd.append(tag)
-        return Image(self.client_config, run(full_cmd))
+        return Image(self.client_config, run(full_cmd), is_immutable_id=True)
 
     @overload
     def inspect(self, x: str, *, platform: None = None) -> Image: ...
@@ -860,6 +876,10 @@ class ImageCLI(DockerCLICaller):
         code is not interrupted. Inside `observation()` the load first checks
         cancellation and the argv and environment limits, before consuming any
         input, and the active scope's deadline and tokens reap the CLI the same way.
+        If the CLI exits on its own while a descendant keeps its output open, the
+        client's `post_exit_drain_idle_timeout`, when set, ends the wait once no
+        output has arrived for that long: the CLI's exit status is reported and
+        the launch is killed, including its process group where it has one.
 
         Args:
             input: Archive path, complete archive bytes, or an iterator of archive
@@ -952,6 +972,7 @@ class ImageCLI(DockerCLICaller):
                     raw=policy.raw_diagnostics,
                     observation=observation,
                     reservation=reservation,
+                    post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
                 )
                 try:
                     for buffer_bytes in input:
@@ -1298,7 +1319,11 @@ class ImageCLI(DockerCLICaller):
 
         Returns:
             One image for a string, or an ordered list for iterable input when
-            `stream_logs=False`, even for one unique reference. With streaming,
+            `stream_logs=False`, even for one unique reference. A string or one
+            unique reference resolves its handle by its own inspection; several
+            unique references resolve every handle with one batch inspection,
+            checked against each requested reference and seeded onto the
+            handles in request order. With streaming,
             return an owned stream of `(image_reference, bytes)` progress records,
             without global ordering across images or stdout/stderr. Empty
             iterable input returns `[]`, or a closeable empty stream when streaming.
@@ -1314,6 +1339,8 @@ class ImageCLI(DockerCLICaller):
                 digest; this is raised before any CLI is resolved.
                 An operand starts with `-`.
             DockerException: A transfer or subsequent image inspection fails.
+            ParsingError: The batch inspection of several references cannot be
+                matched to the requested references.
             DockerTimeout: A transfer subprocess exceeds its own deadline; it is
                 killed and reaped without undoing the pull or guaranteeing that
                 daemon-side work stops.
@@ -1419,7 +1446,7 @@ class ImageCLI(DockerCLICaller):
                 )
 
             map_in_contexts(pull_one, image_names)
-            return [Image(self.client_config, image_name) for image_name in image_names]
+            return self.inspect(image_names)
 
     def _pull_multiple_tags_stream(
         self,
@@ -1965,6 +1992,10 @@ class ImageCLI(DockerCLICaller):
             completing telemetry. Closure before the child exited and stdout
             reached EOF kills the local child; on POSIX, unless an inherited
             descriptor is a terminal, it kills the child's whole process group.
+            If the child exited on its own while a descendant keeps a pipe open,
+            the client's `post_exit_drain_idle_timeout`, when set, ends the wait
+            once no output has arrived for that long and reports the child's own
+            exit status; a consumer that has paused is never counted as idle.
 
         Raises:
             NoSuchImage: The save CLI reports a missing image.
@@ -1997,6 +2028,7 @@ class ImageCLI(DockerCLICaller):
                     raw=policy.raw_diagnostics,
                     observation=observation,
                     reservation=reservation,
+                    post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
                 )
                 try:
                     if not owner.bounded:
@@ -2010,10 +2042,7 @@ class ImageCLI(DockerCLICaller):
                     stderr = owner.diagnostics() if owner.concurrent else b""
                     if exit_code != 0:
                         if not owner.concurrent:
-                            with owner.lock:
-                                os.set_blocking(process.stderr.fileno(), True)
-                                stderr = process.stderr.read()
-                                owner.record_read(process.stderr, stderr)
+                            stderr = owner.failure_stderr()
                         if "No such image" in stderr.decode():
                             raise NoSuchImage(
                                 command,

@@ -2513,10 +2513,13 @@ class ContainerCLI(DockerCLICaller):
             volumes_from: Containers whose volumes should be mounted.
             workdir: The directory in the container where the process will be executed.
             timeout: Positive finite seconds from run subprocess launch, or None
-                to inherit the client default. Does not budget image preflight or handle lookup.
+                to inherit the client default. Does not budget image preflight.
 
         Returns:
-            A container handle with detach=True; an owned stream of
+            A container handle with detach=True, built from the printed ID
+            without a lookup, so its first property read or `reload()` inspects
+            (a `remove=True` container that already exited then raises
+            `NoSuchContainer` there); an owned stream of
             ("stdout" or "stderr", bytes) records with stream=True; otherwise
             captured stdout text, or an empty string when tty=True.
 
@@ -2724,6 +2727,7 @@ class ContainerCLI(DockerCLICaller):
             return Container(
                 self.client_config,
                 run(full_cmd, env=child_env, pass_fds=(), timeout=timeout),
+                is_immutable_id=True,
             )
         elif stream:
             return stream_stdout_and_stderr(

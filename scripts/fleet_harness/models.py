@@ -24,6 +24,14 @@ from scripts.fleet_contract.results import Outcome
 from scripts.fleet_contract.safety import Authorization, Budgets
 from scripts.fleet_contract.workload import Action, Identity, Measurements, Workload
 
+# Largest declarable cap on retained queue attempts and backoffs. A record is
+# about 550 bytes of Python objects (tracemalloc) and under 100 bytes of report
+# JSON, so the ceiling holds history near 550 MiB while still admitting
+# thousands of submissions with dozens of attempts each.
+QUEUE_RECORD_CEILING: Final = 1_000_000
+
+type QueueRecordCap = Annotated[int, Field(gt=0, le=QUEUE_RECORD_CEILING)]
+
 
 class RunnableManifest(Contract):
     """Fully resolved declarations; never proof of permission or isolation."""
@@ -180,6 +188,20 @@ class Step(Contract):
             or self.queue_retry_exponential is not None
         )
 
+    @property
+    def queue_records(self) -> int:
+        """Return the most queue attempts and backoffs a receipt of this step retains.
+
+        Only a leased step retains any. Its attempts never exceed
+        `max_queue_attempts`, and a backoff follows only an expired attempt that
+        is not the last, so a delayed step retains one backoff fewer than its
+        attempts.
+        """
+        if self.queue_lease_seconds is None:
+            return 0
+        attempts = self.max_queue_attempts or 1
+        return attempts + (attempts - 1 if self.delayed else 0)
+
     def retry_delay(self, attempt: int, submission: int) -> float:
         """Return the wait after queued attempt `attempt` of `submission` expires.
 
@@ -234,6 +256,9 @@ class Plan(Contract):
     metrics: tuple[Metric, ...] = ()
     cleanup_seconds_per_asset: Amount = 0.1
     cleanup_fail_assets: tuple[Token, ...] = ()
+    maximum_queue_records: QueueRecordCap | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def bounded(self) -> Self:
@@ -260,6 +285,16 @@ class Plan(Contract):
             raise PydanticCustomError("arrival_repetitions", "arrival_repetitions")
         if present != tuple(sorted(present)):
             raise PydanticCustomError("arrival_order", "arrival_order")
+        return self
+
+    @model_validator(mode="after")
+    def retained(self) -> Self:
+        """Bound the retained retry history by the declared record cap, if any."""
+        if self.maximum_queue_records is not None and (
+            self.repetitions * sum(step.queue_records for step in self.steps)
+            > self.maximum_queue_records
+        ):
+            raise PydanticCustomError("queue_record_cap", "queue_record_cap")
         return self
 
     @property

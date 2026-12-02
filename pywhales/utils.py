@@ -306,6 +306,7 @@ def _run_owned_capture(
     capture_stdout: bool,
     capture_stderr: bool,
     raw_diagnostics: bool,
+    post_exit_drain_idle_timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Drain an unobserved launch, isolated or subject to a client byte cap.
 
@@ -313,7 +314,8 @@ def _run_owned_capture(
     only once the call stops waiting, so each stop still reaches the group: a
     deadline expiring while the leader runs, pipes that a descendant still
     holds one second after the deadline, or any exception, KeyboardInterrupt
-    included, SIGKILLs it. Without isolation only the leader is stopped.
+    included, SIGKILLs it. An opt-in idle bound replaces the natural-exit drain
+    wait, not the command timeout. Without isolation only the leader is stopped.
     A launch ending with EOF on every pipe signals nothing.
 
     Args:
@@ -329,6 +331,8 @@ def _run_owned_capture(
         capture_stdout: Pipe stdout instead of inheriting it.
         capture_stderr: Pipe stderr instead of inheriting it.
         raw_diagnostics: Permission to expose values in a timeout's message.
+        post_exit_drain_idle_timeout: Seconds of idle draining to allow after
+            natural exit, or None to keep the original drain behavior.
 
     Returns:
         The reaped leader's status and captured output; an uncaptured stream is
@@ -367,7 +371,19 @@ def _run_owned_capture(
             limit, grace = deadline, False
             while ready or not exited.is_set():
                 now = monotonic()
-                if limit is not None and now >= limit:
+                idle_expired = False
+                if (
+                    post_exit_drain_idle_timeout is not None
+                    and not timed_out
+                    and exited.is_set()
+                ):
+                    if not ready:
+                        break
+                    wait = max(
+                        0.0, ready.idle_remaining(now, post_exit_drain_idle_timeout)
+                    )
+                    idle_expired = wait == 0
+                elif limit is not None and now >= limit:
                     if grace:
                         kill_launch(process)
                         break
@@ -377,9 +393,13 @@ def _run_owned_capture(
                         kill_launch(process)
                     limit, grace = now + 1, True
                     continue
-                for fd, available in ready.ready(
-                    None if limit is None else limit - now
-                ):
+                else:
+                    wait = None if limit is None else limit - now
+                reads = ready.ready(wait)
+                if idle_expired and not reads:
+                    kill_launch(process)
+                    break
+                for fd, available in reads:
                     size = min(65536, available)
                     if remaining is not None:
                         size = min(size, remaining + 1)
@@ -387,6 +407,8 @@ def _run_owned_capture(
                     if not chunk:
                         ready.discard(fd)
                         continue
+                    if post_exit_drain_idle_timeout is not None:
+                        ready.note_data()
                     if remaining is not None:
                         remaining -= len(chunk)
                         if remaining < 0:
@@ -578,6 +600,11 @@ def run(
         and not tty
         and (capture_stdout or capture_stderr)
     )
+    idle_capture = (
+        policy.post_exit_drain_idle_timeout is not None
+        and not tty
+        and (capture_stdout or capture_stderr)
+    )
     with ExecutionTelemetry(policy.telemetry_observer, "captured") as telemetry:
         if observation is not None:
             if (
@@ -602,10 +629,15 @@ def run(
                 telemetry=telemetry,
                 input=input,
             )
-        elif isolated or capped_capture:
+        elif isolated or capped_capture or idle_capture:
             launch = (
-                partial(_run_owned_capture, isolated, policy.max_captured_output_bytes)
-                if capped_capture
+                partial(
+                    _run_owned_capture,
+                    isolated,
+                    policy.max_captured_output_bytes,
+                    post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
+                )
+                if capped_capture or idle_capture
                 else _run_isolated
             )
             telemetry.start()
@@ -1012,6 +1044,8 @@ def _start_process(
             telemetry=telemetry if policy.telemetry_observer is not None else None,
             observation=observation,
             reservation=reservation,
+            post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
+            stream_stderr_retention_bytes=policy.stream_stderr_retention_bytes,
         )
     except BaseException as error:
         if process is not None:
