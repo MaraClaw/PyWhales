@@ -7,7 +7,6 @@ archive-byte iterators have different startup and cleanup contracts.
 from __future__ import annotations
 
 import builtins
-import os
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
@@ -247,9 +246,24 @@ def _own_archive(
     raw: bool,
     observation: ObservationState | None,
     reservation: _ChildReservation | None,
+    post_exit_drain_idle_timeout: float | None,
 ) -> ArchiveDeadline:
-    """Start the archive watchdog, passing the scope along only when observed."""
+    """Start the archive watchdog, passing the scope along only when observed.
+
+    The post-exit idle bound is forwarded only when set, so an owner without it
+    is built exactly as before.
+    """
     try:
+        if post_exit_drain_idle_timeout is not None:
+            return ArchiveDeadline(
+                process,
+                command,
+                deadline,
+                raw=raw,
+                observation=observation,
+                reservation=reservation,
+                post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
+            )
         if observation is None:
             return ArchiveDeadline(process, command, deadline, raw=raw)
         if not observation.child_accounts:
@@ -862,6 +876,10 @@ class ImageCLI(DockerCLICaller):
         code is not interrupted. Inside `observation()` the load first checks
         cancellation and the argv and environment limits, before consuming any
         input, and the active scope's deadline and tokens reap the CLI the same way.
+        If the CLI exits on its own while a descendant keeps its output open, the
+        client's `post_exit_drain_idle_timeout`, when set, ends the wait once no
+        output has arrived for that long: the CLI's exit status is reported and
+        the launch is killed, including its process group where it has one.
 
         Args:
             input: Archive path, complete archive bytes, or an iterator of archive
@@ -954,6 +972,7 @@ class ImageCLI(DockerCLICaller):
                     raw=policy.raw_diagnostics,
                     observation=observation,
                     reservation=reservation,
+                    post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
                 )
                 try:
                     for buffer_bytes in input:
@@ -1973,6 +1992,10 @@ class ImageCLI(DockerCLICaller):
             completing telemetry. Closure before the child exited and stdout
             reached EOF kills the local child; on POSIX, unless an inherited
             descriptor is a terminal, it kills the child's whole process group.
+            If the child exited on its own while a descendant keeps a pipe open,
+            the client's `post_exit_drain_idle_timeout`, when set, ends the wait
+            once no output has arrived for that long and reports the child's own
+            exit status; a consumer that has paused is never counted as idle.
 
         Raises:
             NoSuchImage: The save CLI reports a missing image.
@@ -2005,6 +2028,7 @@ class ImageCLI(DockerCLICaller):
                     raw=policy.raw_diagnostics,
                     observation=observation,
                     reservation=reservation,
+                    post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
                 )
                 try:
                     if not owner.bounded:
@@ -2018,10 +2042,7 @@ class ImageCLI(DockerCLICaller):
                     stderr = owner.diagnostics() if owner.concurrent else b""
                     if exit_code != 0:
                         if not owner.concurrent:
-                            with owner.lock:
-                                os.set_blocking(process.stderr.fileno(), True)
-                                stderr = process.stderr.read()
-                                owner.record_read(process.stderr, stderr)
+                            stderr = owner.failure_stderr()
                         if "No such image" in stderr.decode():
                             raise NoSuchImage(
                                 command,

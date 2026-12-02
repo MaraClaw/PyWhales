@@ -4,7 +4,9 @@ import signal
 import sys
 import threading
 from collections import Counter
-from collections.abc import Buffer, Generator
+from collections.abc import Buffer, Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import copy_context
 from functools import partial
 from subprocess import PIPE, Popen
 from threading import Event, Thread
@@ -15,17 +17,18 @@ import pytest
 
 from pywhales import DockerClient, _archive_deadline
 from pywhales._archive_deadline import ArchiveDeadline
-from pywhales._observation import ObservationState, observation
-from pywhales._readiness import CANCEL_CHECK, WakeLatch
+from pywhales._observation import CancelToken, ObservationState, observation
+from pywhales._readiness import CANCEL_CHECK, POLL_SLICE, WakeLatch
 from pywhales.components.image import cli_wrapper
 from pywhales.exceptions import (
+    DockerException,
     DockerTimeout,
     ObservationCancelled,
     ObservationLimitError,
     ObservationTimeout,
 )
 from pywhales.inventory import InspectionPolicy
-from tests.pywhales.process_groups import Grandchild, holder, stdin_from
+from tests.pywhales.process_groups import BOUNDED_WAIT, Grandchild, holder, stdin_from
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX readiness waits")
 
@@ -236,11 +239,17 @@ def test_owner_start_failure_kills_the_child_and_joins_its_helper(
 
 
 def scope_state(
-    *, deadline: float | None = None, cancel: Event | None = None
+    *,
+    deadline: float | None = None,
+    cancel: Event | None = None,
+    archive_stderr: int | None = None,
 ) -> ObservationState:
     """Return the state of a scope that has already exited, as a launch keeps it."""
     policy = InspectionPolicy(
-        max_references=1, max_argv_bytes=65536, max_response_bytes=1024
+        max_references=1,
+        max_argv_bytes=65536,
+        max_response_bytes=1024,
+        max_total_archive_stderr_bytes=archive_stderr,
     )
     with observation(policy, deadline=deadline, cancel=cancel) as state:
         return state
@@ -467,11 +476,18 @@ def test_policy_only_scope_adds_no_monitoring() -> None:
 
 
 def _archive_client(
-    code: str, grandchild: Grandchild, monkeypatch: pytest.MonkeyPatch
+    code: str,
+    grandchild: Grandchild,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    idle: float | None = None,
 ) -> DockerClient:
     """Return a client whose archive CLI runs ``code`` with the grandchild's pipes."""
     monkeypatch.setattr(cli_wrapper, "Popen", partial(Popen, pass_fds=grandchild.fds))
-    client = DockerClient(client_call=[sys.executable, "-c", code, *grandchild.argv])
+    client = DockerClient(
+        client_call=[sys.executable, "-c", code, *grandchild.argv],
+        post_exit_drain_idle_timeout=idle,
+    )
     monkeypatch.setattr(client.image, "inspect", lambda images: [])
     return client
 
@@ -591,3 +607,698 @@ def test_save_closure_kills_the_group_but_completion_signals_nothing(
             grandchild.assert_gone()
         else:
             grandchild.assert_alive()
+
+
+_IDLE = 0.3
+
+
+def _within[T](call: Callable[[], T]) -> T:
+    """Run ``call`` on a thread, in this context, and fail if it stays blocked."""
+    outcome: list[T | BaseException] = []
+
+    def run() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as error:
+            outcome.append(error)
+
+    worker = Thread(target=copy_context().run, args=(run,), daemon=True)
+    worker.start()
+    worker.join(BOUNDED_WAIT)
+    assert not worker.is_alive(), "the call stayed blocked"
+    result = outcome[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def _diagnostic_scope(concurrent: bool) -> AbstractContextManager[object]:
+    """Return a scope enabling concurrent archive diagnostics, or no scope at all."""
+    if not concurrent:
+        return nullcontext()
+    return observation(
+        InspectionPolicy(
+            max_references=1,
+            max_argv_bytes=65536,
+            max_response_bytes=1024,
+            max_total_archive_stderr_bytes=1024,
+        )
+    )
+
+
+def _stderr_holder(tail: str) -> str:
+    """Return ``holder()`` code whose grandchild keeps only stderr open."""
+    return holder(tail).replace(
+        "    os.write(status, b'R')\n",
+        "    os.close(1)\n    os.write(status, b'R')\n",
+        1,
+    )
+
+
+@contextmanager
+def _holding_descendant(
+    tail: str, *, piped_stderr: bool = False
+) -> Generator[tuple[Popen[bytes], list[str]]]:
+    """Run ``_HOLDER`` code whose descendant keeps the CLI's pipes open."""
+    release_read, release_write = os.pipe()
+    status_read, status_write = os.pipe()
+    command = [
+        sys.executable,
+        "-c",
+        _HOLDER + tail,
+        str(release_read),
+        str(status_write),
+    ]
+    try:
+        with Popen(
+            command,
+            stdout=PIPE,
+            stderr=PIPE if piped_stderr else None,
+            bufsize=0,
+            pass_fds=(release_read, status_write),
+        ) as process:
+            assert select.select([status_read], [], [], 3)[0]
+            assert os.read(status_read, 1) == b"R"
+            yield process, command
+    finally:
+        os.write(release_write, b"x")
+        for descriptor in (release_read, release_write, status_write):
+            os.close(descriptor)
+        assert os.read(status_read, 1) == b""
+        os.close(status_read)
+
+
+@pytest.mark.parametrize(
+    ("concurrent", "sliced"),
+    [(False, False), (True, False), (True, True)],
+    ids=["legacy", "concurrent", "concurrent-with-pipe-slices"],
+)
+@pytest.mark.parametrize("status", [0, 3])
+def test_save_abandons_an_idle_drain_and_reports_the_leader_status(
+    concurrent: bool, sliced: bool, status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sliced:
+        wait_ready = _archive_deadline.wait_ready
+
+        def wait_slice(
+            fd: int,
+            *,
+            writable: bool = False,
+            latch: WakeLatch | None = None,
+            timeout: float | None = None,
+            wake: WakeLatch | None = None,
+        ) -> None:
+            # Model the repeated pipe wakeup of a Windows slice without EOF.
+            wait_ready(
+                fd,
+                writable=writable,
+                latch=latch,
+                timeout=POLL_SLICE if timeout is None else min(timeout, POLL_SLICE),
+                wake=wake,
+            )
+
+        monkeypatch.setattr(_archive_deadline, "wait_ready", wait_slice)
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given a CLI that exits on its own while its grandchild holds both pipes.
+        tail = f"os.write(1, b'archive')\nos.write(2, b'boom\\n')\nos._exit({status})\n"
+        client = _archive_client(holder(tail), grandchild, monkeypatch, idle=_IDLE)
+
+        # When the archive is consumed under the idle bound.
+        with _diagnostic_scope(concurrent):
+            archive = client.image.save("sample")
+            if status == 0:
+                assert _within(lambda: b"".join(archive)) == b"archive"
+            else:
+                with pytest.raises(DockerException) as failure:
+                    _within(lambda: list(archive))
+
+                # Then the leader's own status and stderr are reported.
+                assert failure.value.return_code == status
+                assert failure.value.stderr == "boom\n"
+
+        # And the group that held the pipes is gone.
+        grandchild.started()
+        grandchild.assert_gone()
+
+
+def test_save_failure_stderr_read_is_bounded_while_only_stderr_stays_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given a failing save whose stdout reaches EOF but whose grandchild keeps stderr.
+        tail = "os.write(1, b'archive')\nos.write(2, b'boom\\n')\nos._exit(3)\n"
+        client = _archive_client(
+            _stderr_holder(tail), grandchild, monkeypatch, idle=_IDLE
+        )
+        archive = client.image.save("sample")
+
+        # When the failure path reads stderr.
+        with pytest.raises(DockerException) as failure:
+            _within(lambda: list(archive))
+
+        # Then it didn't block past the bound, and kept the stderr it could read.
+        assert failure.value.return_code == 3
+        assert failure.value.stderr == "boom\n"
+        grandchild.started()
+        grandchild.assert_gone()
+
+
+@pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
+@pytest.mark.parametrize("status", [0, 4])
+def test_load_abandons_an_idle_drain_and_reports_the_leader_status(
+    concurrent: bool, status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Grandchild() as grandchild:
+        # Given a load whose CLI exits on its own while its grandchild holds stdout.
+        tail = (
+            "sys.stdin.buffer.read()\n"
+            "os.write(1, b'Loaded image: sample\\n')\n"
+            "os.write(2, b'boom\\n')\n"
+            f"os._exit({status})\n"
+        )
+        client = _archive_client(holder(tail), grandchild, monkeypatch, idle=_IDLE)
+
+        # When the bytes are loaded under the idle bound.
+        with _diagnostic_scope(concurrent):
+            if status == 0:
+                assert _within(lambda: client.image.load(b"input")) == ["sample"]
+            else:
+                with pytest.raises(DockerException) as failure:
+                    _within(lambda: client.image.load(b"input"))
+
+                # Then the leader's status, and stderr when it is drained, survive.
+                assert failure.value.return_code == status
+                assert failure.value.stderr == ("boom\n" if concurrent else None)
+        if concurrent:
+            grandchild.started()
+            grandchild.assert_gone()
+
+
+def test_a_paused_save_consumer_is_not_idle(monkeypatch: pytest.MonkeyPatch) -> None:
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given a save with diagnostics whose CLI exited and whose grandchild is silent.
+        client = _archive_client(
+            holder("os.write(1, b'first')\nos._exit(0)\n"),
+            grandchild,
+            monkeypatch,
+            idle=_IDLE,
+        )
+        with _diagnostic_scope(True):
+            archive = client.image.save("sample")
+            assert next(archive) == b"first"
+            grandchild.started()
+
+            # When the consumer pauses for several idle bounds.
+            assert not Event().wait(3 * _IDLE)
+
+            # Then nothing was killed, and the archive still completes once released.
+            grandchild.assert_alive()
+            assert _within(lambda: list(archive)) == []
+
+
+def test_save_without_the_idle_bound_still_waits_for_the_holder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given the default client and a CLI whose grandchild holds stdout after exit.
+        client = _archive_client(
+            holder("os.write(1, b'archive')\n"), grandchild, monkeypatch
+        )
+        archive = client.image.save("sample")
+        outcome: list[bytes] = []
+        consumer = Thread(target=lambda: outcome.append(b"".join(archive)), daemon=True)
+        consumer.start()
+        grandchild.started()
+
+        # When several idle bounds pass.
+        assert not Event().wait(3 * _IDLE)
+
+        # Then the consumer still waits, untimed, and ends when the grandchild lets go.
+        assert consumer.is_alive()
+        grandchild.assert_alive()
+        consumer.join(BOUNDED_WAIT)
+        assert outcome == [b"archive"]
+
+
+@pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
+def test_idle_bound_never_signals_a_launch_whose_pipes_reach_eof(
+    concurrent: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given a save whose grandchild released the pipes before the CLI exited.
+        client = _archive_client(
+            holder("os.write(1, b'x\\n')\n", holds_output=False),
+            grandchild,
+            monkeypatch,
+            idle=_IDLE,
+        )
+
+        # When it is consumed to the end under the idle bound.
+        with _diagnostic_scope(concurrent):
+            archive = client.image.save("sample")
+            assert _within(lambda: b"".join(archive)) == b"x\n"
+
+        # Then the bound signalled nothing.
+        grandchild.started()
+        grandchild.assert_alive()
+
+
+@pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
+def test_idle_bound_ends_a_blocked_read_at_eof_and_keeps_the_exit_status(
+    concurrent: bool,
+) -> None:
+    state = scope_state(archive_stderr=1024) if concurrent else None
+    with _holding_descendant("os._exit(0)\n", piped_stderr=concurrent) as (
+        process,
+        command,
+    ):
+        stdout = process.stdout
+        assert stdout is not None
+        owner = ArchiveDeadline(
+            process,
+            command,
+            None,
+            raw=False,
+            observation=state,
+            post_exit_drain_idle_timeout=_IDLE,
+        )
+        started = monotonic()
+
+        # When a read waits for output only the descendant could still write.
+        assert _within(lambda: owner.read(stdout)) == b""
+
+        # Then it ended no earlier than the bound, without an error or an expiry.
+        assert monotonic() - started >= _IDLE
+        owner.check()
+        assert owner.wait() == 0 and not owner.expired
+        owner.close()
+        assert process.returncode == 0 and not owner.thread.is_alive()
+        if concurrent:
+            assert owner.diagnostics() == b""
+
+
+def test_idle_bound_replaces_the_untimed_wait_but_not_the_command_deadline() -> None:
+    with _holding_descendant("os._exit(0)\n") as (process, command):
+        stdout = process.stdout
+        assert stdout is not None
+        owner = ArchiveDeadline(
+            process,
+            command,
+            monotonic() + 0.4,
+            raw=False,
+            post_exit_drain_idle_timeout=0.8,
+        )
+
+        # When the command deadline passes after the CLI exited on its own.
+        assert _within(lambda: owner.read(stdout)) == b""
+
+        # Then the read ended through the idle bound, never as a DockerTimeout.
+        assert not owner.expired and owner.wait() == 0
+        owner.close()
+
+
+@pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
+def test_scope_deadline_wins_over_the_idle_bound(concurrent: bool) -> None:
+    state = scope_state(
+        deadline=monotonic() + 0.4, archive_stderr=1024 if concurrent else None
+    )
+    with _holding_descendant("os._exit(0)\n", piped_stderr=concurrent) as (
+        process,
+        command,
+    ):
+        stdout = process.stdout
+        assert stdout is not None
+        owner = ArchiveDeadline(
+            process,
+            command,
+            None,
+            raw=False,
+            observation=state,
+            post_exit_drain_idle_timeout=30,
+        )
+
+        with pytest.raises(ObservationTimeout):
+            _within(lambda: owner.read(stdout))
+
+        owner.close()
+
+
+def _recording_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[float | None], list[float | None], Event]:
+    """Record every pipe-wait and Event-wait timeout the archive owner makes.
+
+    Returns:
+        The pipe-wait timeouts, the Event-wait timeouts and an Event set by the
+        first pipe wait.
+    """
+    pipe_waits: list[float | None] = []
+    event_waits: list[float | None] = []
+    blocked = Event()
+    wait_ready = _archive_deadline.wait_ready
+
+    def record(
+        fd: int,
+        *,
+        writable: bool = False,
+        latch: WakeLatch | None = None,
+        timeout: float | None = None,
+        wake: WakeLatch | None = None,
+    ) -> None:
+        pipe_waits.append(timeout)
+        blocked.set()
+        wait_ready(fd, writable=writable, latch=latch, timeout=timeout, wake=wake)
+
+    class RecordingEvent(Event):
+        @override
+        def wait(self, timeout: float | None = None) -> bool:
+            event_waits.append(timeout)
+            return super().wait(timeout)
+
+    monkeypatch.setattr(_archive_deadline, "wait_ready", record)
+    monkeypatch.setattr(_archive_deadline, "Event", RecordingEvent)
+    return pipe_waits, event_waits, blocked
+
+
+@pytest.mark.parametrize("idle", [None, 30.0], ids=["no-idle", "idle"])
+@pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
+def test_wake_capable_token_ends_a_blocked_read_without_any_timer(
+    concurrent: bool, idle: float | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipe_waits, event_waits, blocked = _recording_waits(monkeypatch)
+    cancel = CancelToken()
+    state = scope_state(cancel=cancel, archive_stderr=1024 if concurrent else None)
+    before = set(threading.enumerate())
+    with Popen(
+        _BLOCKER, stdout=PIPE, stderr=PIPE if concurrent else None, bufsize=0
+    ) as process:
+        assert process.stdout is not None
+        stdout = process.stdout
+        owner = ArchiveDeadline(
+            process,
+            _BLOCKER,
+            None,
+            raw=False,
+            observation=state,
+            post_exit_drain_idle_timeout=idle,
+        )
+        outcome: list[BaseException] = []
+
+        def consume() -> None:
+            try:
+                owner.read(stdout)
+            except ObservationCancelled as error:
+                outcome.append(error)
+
+        reader = Thread(target=consume, daemon=True)
+        reader.start()
+        assert blocked.wait(timeout=3)
+
+        # When the token is set while the read waits.
+        cancel.set()
+        reader.join(timeout=BOUNDED_WAIT)
+
+        # Then the read ends cancelled, and no wait of the owner ever had a timer.
+        assert not reader.is_alive()
+        assert [type(error) for error in outcome] == [ObservationCancelled]
+        owner.thread.join(timeout=3)
+        assert process.returncode == -signal.SIGKILL
+        owner.close()
+    assert pipe_waits and all(timeout is None for timeout in pipe_waits)
+    assert event_waits and all(timeout is None for timeout in event_waits)
+    assert set(threading.enumerate()) == before
+
+
+def test_wake_capable_token_ends_a_saturated_write_without_any_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipe_waits, event_waits, blocked = _recording_waits(monkeypatch)
+    command = [sys.executable, "-c", "import time; time.sleep(60)"]
+    cancel = CancelToken()
+    state = scope_state(cancel=cancel)
+    with Popen(command, stdin=PIPE, bufsize=0) as process:
+        assert process.stdin is not None
+        stdin = process.stdin
+        owner = ArchiveDeadline(process, command, None, raw=False, observation=state)
+        outcome: list[BaseException] = []
+
+        def feed() -> None:
+            try:
+                owner.write(stdin, b"x" * (8 * 1024 * 1024))
+            except ObservationCancelled as error:
+                outcome.append(error)
+
+        writer = Thread(target=feed, daemon=True)
+        writer.start()
+        assert blocked.wait(timeout=3)
+
+        cancel.set()
+        writer.join(timeout=BOUNDED_WAIT)
+
+        assert not writer.is_alive()
+        assert [type(error) for error in outcome] == [ObservationCancelled]
+        owner.thread.join(timeout=3)
+        assert process.returncode == -signal.SIGKILL and stdin.closed
+        owner.close()
+    assert pipe_waits and all(timeout is None for timeout in pipe_waits)
+    assert event_waits and all(timeout is None for timeout in event_waits)
+
+
+def test_a_plain_token_beside_a_wake_capable_one_keeps_the_bounded_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipe_waits, _, blocked = _recording_waits(monkeypatch)
+    plain = Event()
+    policy = InspectionPolicy(
+        max_references=1, max_argv_bytes=65536, max_response_bytes=1024
+    )
+    with (
+        observation(policy, cancel=plain),
+        observation(policy, cancel=CancelToken()) as state,
+    ):
+        pass
+    with Popen(_BLOCKER, stdout=PIPE, bufsize=0) as process:
+        assert process.stdout is not None
+        stdout = process.stdout
+        owner = ArchiveDeadline(process, _BLOCKER, None, raw=False, observation=state)
+        outcome: list[BaseException] = []
+
+        def consume() -> None:
+            try:
+                owner.read(stdout)
+            except ObservationCancelled as error:
+                outcome.append(error)
+
+        reader = Thread(target=consume, daemon=True)
+        reader.start()
+        assert blocked.wait(timeout=3)
+
+        plain.set()
+        reader.join(timeout=BOUNDED_WAIT)
+
+        assert [type(error) for error in outcome] == [ObservationCancelled]
+        owner.close()
+    assert pipe_waits
+    assert all(
+        timeout is not None and timeout <= CANCEL_CHECK for timeout in pipe_waits
+    )
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_owner_start_failure_closes_the_nudge_latch(
+    fail_at: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    latches: list[WakeLatch] = []
+    starts = 0
+
+    class RecordingLatch(WakeLatch):
+        def __init__(self) -> None:
+            super().__init__()
+            latches.append(self)
+
+    class FailingThread(Thread):
+        @override
+        def start(self) -> None:
+            nonlocal starts
+            starts += 1
+            if starts == fail_at:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(_archive_deadline, "WakeLatch", RecordingLatch)
+    monkeypatch.setattr(_archive_deadline, "Thread", FailingThread)
+    command = [sys.executable, "-c", "import time; time.sleep(60)"]
+    with Popen(command, stdout=PIPE, bufsize=0) as process:
+        with pytest.raises(RuntimeError):
+            ArchiveDeadline(
+                process,
+                command,
+                monotonic() + 30,
+                raw=False,
+                post_exit_drain_idle_timeout=_IDLE,
+            )
+
+        assert process.wait(timeout=3) == -signal.SIGKILL
+    assert latches and all(latch.fileno() is None for latch in latches)
+
+
+def test_wake_capable_scope_without_the_idle_bound_cancels_a_failure_stderr_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = Event()
+    stalled = Event()
+    late_waits: list[float | None] = []
+    failure_stderr = ArchiveDeadline.failure_stderr
+    wait_ready = _archive_deadline.wait_ready
+
+    def entering(owner: ArchiveDeadline) -> bytes:
+        entered.set()
+        return failure_stderr(owner)
+
+    def record(
+        fd: int,
+        *,
+        writable: bool = False,
+        latch: WakeLatch | None = None,
+        timeout: float | None = None,
+        wake: WakeLatch | None = None,
+    ) -> None:
+        if entered.is_set():
+            late_waits.append(timeout)
+            stalled.set()
+        wait_ready(fd, writable=writable, latch=latch, timeout=timeout, wake=wake)
+
+    monkeypatch.setattr(ArchiveDeadline, "failure_stderr", entering)
+    monkeypatch.setattr(_archive_deadline, "wait_ready", record)
+    cancel = CancelToken()
+    policy = InspectionPolicy(
+        max_references=1, max_argv_bytes=65536, max_response_bytes=1024
+    )
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given a failed save whose stdout ended while a grandchild keeps stderr,
+        # in a scope with only a wake-capable token and no idle bound.
+        tail = "os.write(1, b'archive')\nos.write(2, b'boom\\n')\nos._exit(3)\n"
+        client = _archive_client(_stderr_holder(tail), grandchild, monkeypatch)
+        outcome: list[BaseException] = []
+        with pytest.raises(ObservationCancelled), observation(policy, cancel=cancel):
+            archive = client.image.save("sample")
+
+            def consume() -> None:
+                try:
+                    list(archive)
+                except ObservationCancelled as error:
+                    outcome.append(error)
+
+            consumer = Thread(target=copy_context().run, args=(consume,), daemon=True)
+            consumer.start()
+            assert stalled.wait(BOUNDED_WAIT)
+
+            # When the token is set while the failure path waits for stderr.
+            cancel.set()
+            consumer.join(BOUNDED_WAIT)
+
+            # Then the wait ended cancelled, and it never had a timer.
+            assert not consumer.is_alive()
+            assert [type(error) for error in outcome] == [ObservationCancelled]
+            assert late_waits and all(timeout is None for timeout in late_waits)
+            grandchild.started()
+            grandchild.assert_gone()
+
+
+def test_idle_bound_never_abandons_drains_whose_pipes_already_reached_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kills: list[Popen[bytes]] = []
+    drains = 0
+    both_waiting = Event()
+    gate = Event()
+    guard = threading.Lock()
+    kill_launch = _archive_deadline.kill_launch
+    wait_ready = _archive_deadline.wait_ready
+
+    def record_kill(process: Popen[bytes]) -> None:
+        kills.append(process)
+        kill_launch(process)
+
+    def stall(
+        fd: int,
+        *,
+        writable: bool = False,
+        latch: WakeLatch | None = None,
+        timeout: float | None = None,
+        wake: WakeLatch | None = None,
+    ) -> None:
+        nonlocal drains
+        if wake is None:
+            wait_ready(fd, writable=writable, latch=latch, timeout=timeout)
+            return
+        with guard:
+            drains += 1
+            if drains == 2:
+                both_waiting.set()
+        wait_ready(fd, writable=writable, latch=latch, timeout=timeout, wake=wake)
+        gate.wait()
+
+    monkeypatch.setattr(_archive_deadline, "kill_launch", record_kill)
+    monkeypatch.setattr(_archive_deadline, "wait_ready", stall)
+    with Grandchild() as grandchild:
+        command = [sys.executable, "-c", holder("os._exit(0)\n"), *grandchild.argv]
+        with Popen(
+            command, stdout=PIPE, stderr=PIPE, bufsize=0, pass_fds=grandchild.fds
+        ) as process:
+            stdout = process.stdout
+            assert stdout is not None
+            owner = ArchiveDeadline(
+                process,
+                command,
+                None,
+                raw=False,
+                observation=scope_state(archive_stderr=1024),
+                post_exit_drain_idle_timeout=_IDLE,
+            )
+            outcome: list[bytes] = []
+            consumer = Thread(
+                target=lambda: outcome.append(owner.read(stdout)), daemon=True
+            )
+            consumer.start()
+            assert both_waiting.wait(BOUNDED_WAIT)
+            grandchild.started()
+
+            # Given both drains waited on a descendant that now exits, so EOF is
+            # ready on both pipes while their readers have not been scheduled.
+            grandchild.assert_alive()
+
+            # When the idle bound elapses at that moment.
+            assert not Event().wait(3 * _IDLE)
+            gate.set()
+            consumer.join(BOUNDED_WAIT)
+
+            # Then nothing was killed: both drains simply reached EOF.
+            assert outcome == [b""]
+            assert owner.wait() == 0
+            owner.close()
+            assert not kills

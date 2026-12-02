@@ -1,8 +1,8 @@
 """Deadline ownership for direct binary archive subprocesses."""
 
 import os
-from collections.abc import Iterator
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager, suppress
 from functools import partial
 from subprocess import Popen
 from threading import Event, Lock, Thread
@@ -15,6 +15,7 @@ from pywhales._readiness import (
     await_exit,
     bounded_wait,
     kill_launch,
+    read_ready_now,
     reap_launch,
     unwind_launch,
     wait_ready,
@@ -56,11 +57,14 @@ class ArchiveDeadline:
     tokens, and keeps them after its ``with`` block exits. The watchdog expires
     the child when the scope ends first, and ``check()`` then raises
     ``ObservationTimeout`` or ``ObservationCancelled`` once the child is
-    reaped. Tokens are plain events, so they add only the bounded cancel check
-    to a wait. A command deadline reports ``DockerTimeout`` only when strictly
-    earlier than the scope's, and a set token wins over both, as in a captured
-    run. After a natural exit nothing is left to stop, but ``check()`` still
-    reports a scope that ended before the transfer was delivered.
+    reaped. A plain ``Event`` token adds only the bounded cancel check to a
+    wait. When every token is a wake-capable ``CancelToken``, the watcher and
+    each caller wait sign up for it instead and sleep without that timer, so
+    setting it ends them at once. A command deadline reports ``DockerTimeout``
+    only when strictly earlier than the scope's, and a set token wins over
+    both, as in a captured run. After a natural exit nothing is left to stop,
+    but ``check()`` still reports a scope that ended before the transfer was
+    delivered.
 
     The snapshot's stream accounts are charged by ``read()`` only, which runs on
     the caller's thread. The first read past a limit kills the child and stops
@@ -93,6 +97,18 @@ class ArchiveDeadline:
     survives child exit until output EOF or closure, so inherited pipes remain
     cancellable. Diagnostic reads use their separate shared accounts even after
     reap, and retain at most the effective allowance, excluding the detection byte.
+
+    The opt-in post-exit idle bound covers a drain that waits for output after
+    the CLI exited on its own while a descendant still holds a pipe. Only
+    waiting counts, so a paused save consumer or a drain at EOF is never idle.
+    Once every open output drain has waited without data for the bound, the
+    launch is killed through ``kill_launch()`` and each drain ends at EOF,
+    keeping the exit status, the output read so far and the bytes still buffered
+    in the pipes. A scope stop wins over it, and it adds no stop reason, error
+    or timeout. Data or EOF that is already waiting when the bound elapses wins
+    too: a final nonblocking readiness check precedes every abandonment, since a
+    reader whose wait ended may not have run yet. An owner with only this bound
+    still gets nonblocking pipes and a watcher.
     """
 
     def __init__(
@@ -104,7 +120,24 @@ class ArchiveDeadline:
         raw: bool,
         observation: ObservationState | None = None,
         reservation: _ChildReservation | None = None,
+        post_exit_drain_idle_timeout: float | None = None,
     ) -> None:
+        """Start the owner's workers for a launched archive child.
+
+        Args:
+            process: Child to account for, and on a stop kill and reap.
+            command: Argument list, reported by a command timeout.
+            deadline: Monotonic command deadline, or ``None`` for none.
+            raw: Whether a command timeout may expose raw diagnostics.
+            observation: Scope snapshotted at launch, or ``None`` when unobserved.
+            reservation: Child capacity released once, when the leader exits.
+            post_exit_drain_idle_timeout: Positive finite seconds an output drain
+                may wait without data after the CLI exited on its own, or
+                ``None`` to wait untimed. Expiry ends the drain at EOF without
+                an error and keeps the exit status.
+        """
+        from pywhales._observation import needs_cancel_poll
+
         self.process = process
         self._reservation = reservation
         self.command = command
@@ -116,6 +149,12 @@ class ArchiveDeadline:
             else None
         )
         self.bounded = deadline is not None or self._scope is not None
+        tokens: tuple[Event, ...] = (
+            () if self._scope is None else self._scope.cancel_tokens
+        )
+        self._poll_cancel = needs_cancel_poll(tokens)
+        self._push_cancel = bool(tokens) and not self._poll_cancel
+        self._idle = post_exit_drain_idle_timeout
         self._stop: _Stop | None = None
         self._stop_lock = Lock()
         self._limit: ObservationLimitError | None = None
@@ -131,7 +170,13 @@ class ArchiveDeadline:
         self._finished = False
         self.concurrent = bool(self._scope and self._scope.archive_stderr_accounts)
         self._wake: WakeLatch | None = None
+        self._nudge: WakeLatch | None = None
         self._changed = Event()
+        self._abandoned = Event()
+        self._exit_at: float | None = None
+        self._idle_start: float | None = None
+        self._idle_lock = Lock()
+        self._drain_waits: dict[IO[bytes], float] = {}
         self._stdout_done = Event()
         self._stderr_done = Event()
         self._readers: list[Thread] = []
@@ -147,9 +192,13 @@ class ArchiveDeadline:
         try:
             if self.concurrent:
                 self._wake = WakeLatch()
+            if self._idle is not None or (self._push_cancel and not self.concurrent):
+                self._nudge = WakeLatch()
             for pipe in (process.stdin, process.stdout, process.stderr):
                 if pipe is not None and (
-                    self.bounded or (pipe is process.stdin and os.name != "nt")
+                    self.bounded
+                    or self._idle is not None
+                    or (pipe is process.stdin and os.name != "nt")
                 ):
                     os.set_blocking(pipe.fileno(), False)
             self._reaper = (
@@ -191,16 +240,26 @@ class ArchiveDeadline:
                 self._wake.set()
             self._changed.set()
             unwind_launch(process, self._wake, started)
+            if self._nudge is not None:
+                self._nudge.close()
             if reservation is not None:
                 reservation.release()
             raise
 
     def _publish_exit(self) -> None:
-        """Release child capacity before publishing exit, without draining pipes."""
+        """Release child capacity before publishing exit, without draining pipes.
+
+        A legacy caller already blocked in a pipe wait is nudged, so it can start
+        timing the idle bound from the exit.
+        """
         if self._reservation is not None:
             self._reservation.release()
+        if self._idle is not None:
+            self._exit_at = monotonic()
         self._exited.set()
         self._changed.set()
+        if self._nudge is not None and not self.concurrent:
+            self._nudge.set()
 
     def _collect(self, pipe: IO[bytes]) -> None:
         """Drain an enabled output pipe without running caller iterator code."""
@@ -227,22 +286,27 @@ class ArchiveDeadline:
         """Enforce stops through pipe EOF, independently of local child exit."""
         assert self._wake is not None
         try:
-            while not self._wake.is_set():
-                running = not self._exited.is_set()
-                reason = self._stop_reason(running=running)
-                if reason is not None:
-                    self._claim(reason)
-                    self.expired = True
-                    self._wake.set()
-                    break
-                if (
-                    not running
-                    and self._stdout_done.is_set()
-                    and self._stderr_done.is_set()
-                ):
-                    break
-                self._changed.wait(self._remaining(running=running))
-                self._changed.clear()
+            with self._cancel_wakeups(self._changed.set):
+                while True:
+                    # Clear before reading state: a change made afterwards keeps
+                    # the flag set, so the wait below returns at once.
+                    self._changed.clear()
+                    if self._wake.is_set():
+                        break
+                    running = not self._exited.is_set()
+                    reason = self._stop_reason(running=running)
+                    if reason is not None:
+                        self._claim(reason)
+                        self.expired = True
+                        self._wake.set()
+                        break
+                    if (
+                        not running
+                        and self._stdout_done.is_set()
+                        and self._stderr_done.is_set()
+                    ):
+                        break
+                    self._changed.wait(self._watch_timeout(running=running))
             drained = (
                 self._exited.is_set()
                 and self._stdout_done.is_set()
@@ -289,6 +353,8 @@ class ArchiveDeadline:
                 kill_launch(self.process)
             self.thread.join()
         reap_launch(self.process)
+        if self._nudge is not None:
+            self._nudge.close()
 
     def wait(self) -> int:
         """Wait for the child's exit after a completed transfer, without reaping.
@@ -313,9 +379,55 @@ class ArchiveDeadline:
         self.check()
         return bytes(self._diagnostics)
 
+    def failure_stderr(self) -> bytes:
+        """Read what stderr holds for a failed legacy save, uncharged.
+
+        Without the idle bound or wake-capable tokens this is one blocking read to
+        EOF. With either, the pipe is drained nonblockingly, so a descendant that
+        keeps stderr open cannot hold the failure back past the bound, and a token
+        ends the wait at once; an abandoned drain returns the bytes that were
+        readable.
+
+        Returns:
+            The stderr bytes read.
+
+        Raises:
+            ObservationTimeout: The scope's deadline passed while draining.
+            ObservationCancelled: A token of the scope was set while draining.
+        """
+        pipe = self.process.stderr
+        assert pipe is not None
+        if self._idle is None and not self._push_cancel:
+            with self.lock:
+                os.set_blocking(pipe.fileno(), True)
+                stderr = pipe.read()
+                self.record_read(pipe, stderr)
+            return stderr
+        self._finished = False  # A post-exit drain still owns the launch.
+        stderr = bytearray()
+        while True:
+            self.check()
+            settle = False
+            with self.lock:
+                try:
+                    chunk = self._read(pipe, _CHUNK_BYTES)
+                except BlockingIOError:
+                    if self._abandoned.is_set():
+                        self._finished = True
+                        return bytes(stderr)
+                    settle = not self._wait(pipe, writable=False)
+                else:
+                    if not chunk:
+                        self._finished = True
+                        return bytes(stderr)
+                    stderr += chunk
+            if settle:
+                self.released.wait()
+
     def _read_concurrent(self, pipe: IO[bytes], size: int) -> bytes:
         """Read with independent pipe ownership and no account lock during waits."""
         assert self._wake is not None
+        wait_started = None
         with self._pipe_locks[pipe]:
             while not self._wake.is_set():
                 with self.lock:
@@ -339,7 +451,12 @@ class ArchiveDeadline:
                             if self._charge(chunk, overflow):
                                 return b""
                     except BlockingIOError:
-                        pass
+                        if self._abandoned.is_set():
+                            # Nothing is buffered and no more will come.
+                            if pipe is self.process.stdout:
+                                self._stdout_done.set()
+                                self._changed.set()
+                            return b""
                     except ObservationLimitError as error:
                         self._exceed(error)
                         return b""
@@ -348,7 +465,9 @@ class ArchiveDeadline:
                             self._stdout_done.set()
                             self._changed.set()
                         return chunk
-                self._wait(pipe, writable=False)
+                wait_started = self._wait_concurrent(
+                    pipe, writable=False, started=wait_started
+                )
         return b""
 
     def _write_concurrent(self, pipe: IO[bytes], data: bytes) -> None:
@@ -373,7 +492,7 @@ class ArchiveDeadline:
                         self.stdin_bytes += written
                         offset += written
                 if blocked:
-                    self._wait(pipe, writable=True)
+                    self._wait_concurrent(pipe, writable=True)
 
     def _stop_reason(self, *, running: bool) -> _Stop | None:
         """Return why the transfer must stop now, in the captured path's precedence.
@@ -403,7 +522,8 @@ class ArchiveDeadline:
     def _remaining(self, *, running: bool = True) -> float | None:
         """Return seconds to the next deadline or cancel check; None means no timer.
 
-        Once the child has exited, only the observation still applies.
+        Once the child has exited, only the observation still applies. A scope
+        whose tokens are all wake-capable needs no cancel check.
         """
         scope = self._scope
         ends = [
@@ -415,7 +535,7 @@ class ArchiveDeadline:
             if end is not None
         ]
         remaining = bounded_wait(min(ends) - monotonic()) if ends else None
-        if scope is not None and scope.cancel_tokens:
+        if self._poll_cancel:
             remaining = (
                 CANCEL_CHECK if remaining is None else min(remaining, CANCEL_CHECK)
             )
@@ -433,11 +553,16 @@ class ArchiveDeadline:
                 await_exit(self.process)
                 self._publish_exit()
                 return
-            while not self._exited.wait(self._remaining()):
-                reason = self._stop_reason(running=True)
-                if reason is not None:
-                    self._claim(reason)
-                    break
+            with self._cancel_wakeups(self._changed.set):
+                while True:
+                    self._changed.clear()
+                    if self._exited.is_set():
+                        break
+                    reason = self._stop_reason(running=True)
+                    if reason is not None:
+                        self._claim(reason)
+                        break
+                    self._changed.wait(self._remaining())
             if self._exited.is_set() and self._stop != "limit":
                 return
             self.expired = True
@@ -463,24 +588,168 @@ class ArchiveDeadline:
         """Wait for readiness while holding the pipe lock.
 
         Returns:
-            False if a deadline has passed and the watchdog has yet to decide
-            between expiry and a natural exit; the caller then releases the
-            lock and waits for that decision.
+            False if a deadline has passed, or a wake-capable token was set, and
+            the watchdog has yet to decide between expiry and a natural exit;
+            the caller then releases the lock and waits for that decision.
         """
-        if self.concurrent:
-            wait_ready(
-                pipe.fileno(),
-                writable=writable,
-                latch=self._wake,
-                timeout=self._remaining(running=not self._exited.is_set()),
-            )
-            return True
+        if self._nudge is not None:
+            with self._cancel_wakeups(self._nudge.set):
+                self._nudge.clear()
+                return self._wait_nudged(pipe, writable=writable)
         running = not self.released.is_set()
         timeout = self._remaining(running=running)
         if timeout is not None and timeout <= 0:
             return not running
         wait_ready(pipe.fileno(), writable=writable, timeout=timeout)
         return True
+
+    def _wait_concurrent(
+        self, pipe: IO[bytes], *, writable: bool, started: float | None = None
+    ) -> float | None:
+        """Wait on one pipe of a concurrent owner, holding only its pipe lock.
+
+        With the idle bound, an output wait is registered as a drain wait: the
+        watcher decides when every open drain has idled, and an abandonment
+        wakes the wait through the nudge latch, which is never cleared. Return
+        the idle start time so Windows slices (or a scope poll) do not restart it.
+        """
+        timeout = self._remaining(running=not self._exited.is_set())
+        if self._idle is None or writable:
+            wait_ready(
+                pipe.fileno(), writable=writable, latch=self._wake, timeout=timeout
+            )
+            return None
+        with self._draining(pipe, started) as started:
+            wait_ready(
+                pipe.fileno(), latch=self._wake, timeout=timeout, wake=self._nudge
+            )
+        return started
+
+    def _wait_nudged(self, pipe: IO[bytes], *, writable: bool) -> bool:
+        """Wait on a legacy pipe that an exit, a token or the idle bound can re-time.
+
+        The caller registered the nudge for cancellation and cleared it before
+        this reads any state, so a change made afterwards ends the wait. A wait
+        for output after a natural exit starts the idle clock, which only data
+        resets, and abandons the drain once the bound has elapsed, unless a
+        scope stop is pending: that one is reported instead.
+
+        Returns:
+            What ``_wait`` returns.
+        """
+        running = not self.released.is_set()
+        timeout = self._remaining(running=running)
+        if self._push_cancel and self._stop_reason(running=running) == "cancelled":
+            return not running
+        if not writable and self._idle is not None and self._exited.is_set():
+            now = monotonic()
+            if self._idle_start is None:
+                self._idle_start = now
+            left = self._idle_start + self._idle - now
+            if left <= 0:
+                if self._stop_reason(running=False) is not None:
+                    return not running
+                if not read_ready_now((pipe.fileno(),)):
+                    self._abandon()
+                return True
+            timeout = left if timeout is None else min(timeout, left)
+        if timeout is not None and timeout <= 0:
+            return not running
+        wait_ready(pipe.fileno(), writable=writable, timeout=timeout, wake=self._nudge)
+        return True
+
+    @contextmanager
+    def _draining(self, pipe: IO[bytes], started: float | None) -> Generator[float]:
+        """Mark ``pipe`` as waiting for output, which is all the idle bound counts.
+
+        Once the child exited, the watcher is woken to time the new wait; before
+        that it has nothing to time, and the exit itself wakes it.
+        """
+        with self._idle_lock:
+            if started is None:
+                started = monotonic()
+            self._drain_waits[pipe] = started
+        if self._exited.is_set():
+            self._changed.set()
+        try:
+            yield started
+        finally:
+            with self._idle_lock:
+                del self._drain_waits[pipe]
+
+    def _open_drains(self) -> list[IO[bytes]]:
+        """Return the output pipes whose drain has not reached EOF."""
+        return [
+            pipe
+            for pipe, done in (
+                (self.process.stdout, self._stdout_done),
+                (self.process.stderr, self._stderr_done),
+            )
+            if pipe is not None and not done.is_set()
+        ]
+
+    def _drain_idle_end(self, open_pipes: list[IO[bytes]]) -> float | None:
+        """Return when the open output drains will all have idled, if all wait now.
+
+        A drain that is not waiting (a paused save consumer, or one processing
+        data) keeps the launch from being idle, and a drain at EOF no longer counts.
+        The caller holds the idle lock.
+        """
+        assert self._idle is not None and self._exit_at is not None
+        starts = [
+            self._drain_waits[pipe] for pipe in open_pipes if pipe in self._drain_waits
+        ]
+        if not open_pipes or len(starts) < len(open_pipes):
+            return None
+        return max(self._exit_at, *starts) + self._idle
+
+    def _watch_timeout(self, *, running: bool) -> float | None:
+        """Return how long the concurrent watcher may sleep, abandoning an idle drain.
+
+        A pending scope stop makes the next pass report it instead of abandoning.
+        """
+        timeout = self._remaining(running=running)
+        if running or self._idle is None or self._abandoned.is_set():
+            return timeout
+        with self._idle_lock:
+            open_pipes = self._open_drains()
+            end = self._drain_idle_end(open_pipes)
+            if end is None:
+                return timeout
+            left = end - monotonic()
+            if left > 0:
+                return left if timeout is None else min(timeout, left)
+            if self._stop_reason(running=False) is not None:
+                return 0.0
+            # A reader may not yet have resumed after its pipe became ready.
+            # Hold the idle lock through the decision so it cannot read between
+            # the timestamp check and the probe. Its next wait or EOF wakes us.
+            if not read_ready_now(pipe.fileno() for pipe in open_pipes):
+                self._abandon()
+        return timeout
+
+    def _abandon(self) -> None:
+        """Stop waiting for output that descendants of the exited CLI still hold open.
+
+        The group is killed through ``kill_launch()``, never reaped here, so the
+        leader keeps its own exit status. Drains end at EOF once nothing is
+        buffered; bytes still in the pipes stay readable.
+        """
+        with self._stop_lock:
+            if self._abandoned.is_set():
+                return
+            self._abandoned.set()
+        kill_launch(self.process)
+        if self._nudge is not None:
+            self._nudge.set()
+        self._changed.set()
+
+    def _cancel_wakeups(self, wake: Callable[[], None]) -> AbstractContextManager[None]:
+        """Sign ``wake`` up with the scope's wake-capable tokens for one wait."""
+        from pywhales._observation import cancel_wakeups
+
+        tokens = () if self._scope is None else self._scope.cancel_tokens
+        return cancel_wakeups(tokens, wake)
 
     def _drain(self, pipe: IO[bytes] | None) -> bytes | None:
         if pipe is None or pipe.closed:
@@ -500,6 +769,8 @@ class ArchiveDeadline:
         """Read once under the caller-held lock and account at the pipe boundary."""
         chunk = os.read(pipe.fileno(), size)
         self.record_read(pipe, chunk)
+        if chunk:
+            self._idle_start = None
         return chunk
 
     def _read_charged(
@@ -635,6 +906,8 @@ class ArchiveDeadline:
                 try:
                     chunk, overflow = self._read_charged(pipe, size)
                 except BlockingIOError:
+                    if self._abandoned.is_set():
+                        return b""
                     settle = not self._wait(pipe, writable=False)
                 except ObservationLimitError as error:
                     self._exceed(error)
