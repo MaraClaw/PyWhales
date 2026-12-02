@@ -31,27 +31,20 @@ class Slots:
 
         The lookup reads the driver's inventory as of the current event, so an
         overlapping removal or creation is observed in chronological order.
+        Aliases of one effective endpoint share their identities.
         """
         if step.asset is None:
             return None
         endpoint = self.endpoints[step.endpoint]
-        resource = next(
-            (
-                item
-                for item in reversed(driver.live)
-                if item.slot == step.asset and item.endpoint == endpoint
-            ),
-            None,
+        if step.action not in {"create", "pull", "build"}:
+            return driver.live.latest(step.asset, endpoint)
+        if len(driver.ledger) >= self.limit:
+            raise AssetLimit
+        return OwnedResource(
+            endpoint=endpoint,
+            kind=self.assets[step.asset].kind,
+            identity=f"fake-{submission}",
+            slot=step.asset,
+            namespace=self.namespace,
+            marker=self.marker,
         )
-        if step.action in {"create", "pull", "build"}:
-            if len(driver.ledger) >= self.limit:
-                raise AssetLimit
-            resource = OwnedResource(
-                endpoint=endpoint,
-                kind=self.assets[step.asset].kind,
-                identity=f"fake-{submission}",
-                slot=step.asset,
-                namespace=self.namespace,
-                marker=self.marker,
-            )
-        return resource
