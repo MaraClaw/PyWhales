@@ -28,7 +28,7 @@ lifecycle guidance in the relevant reference rather than copying an example
 from another Docker library. Client construction and introspection don't
 establish daemon or plugin availability.
 
-The guidance describes source APIs for project version 1.4.1.
+The guidance describes source APIs for project version 1.4.2.
 An installed version string alone isn't proof of support. Check the client's
 captured-output cap, post-exit drain idle bound, stream stderr retention and
 strict interpolation environment,
