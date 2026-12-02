@@ -354,3 +354,43 @@ def get_docker_exception_type(output: bytes | None) -> type[DockerException]:
         if pattern.search(decoded) is not None:
             return exception_type
     return DockerException
+
+
+_PRECEDENCE: dict[type[DockerException], int] = {
+    exception_type: rank for rank, (exception_type, _) in enumerate(_KIND_PATTERNS)
+}
+
+
+class StderrClassifier:
+    """Fold stderr records into the class ``get_docker_exception_type`` gives their join.
+
+    The classifier keeps one precedence rank, not the text, so a stream can drop
+    old stderr and still reproduce the full-history answer: patterns are anchored
+    at a line start and cannot span a newline, so the best kind of the whole text
+    is the best kind over its lines, whatever their order. The kinds and their
+    precedence stay owned by ``_KIND_PATTERNS``.
+    """
+
+    def __init__(self) -> None:
+        """Start with no record seen, which classifies as a plain failure."""
+        self._rank = len(_KIND_PATTERNS)
+
+    @property
+    def kind(self) -> type[DockerException]:
+        """The class for every record added so far, as if they were one output."""
+        if self._rank == len(_KIND_PATTERNS):
+            return DockerException
+        return _KIND_PATTERNS[self._rank][0]
+
+    def add(self, record: bytes) -> None:
+        """Take one record: a complete line with its newline, or an unterminated final one.
+
+        Args:
+            record: Stderr bytes from one line start through its newline, or
+                through end of output when the last line has none.
+        """
+        if self._rank:
+            self._rank = min(
+                self._rank,
+                _PRECEDENCE.get(get_docker_exception_type(record), len(_KIND_PATTERNS)),
+            )

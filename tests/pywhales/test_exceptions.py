@@ -1,3 +1,4 @@
+import random
 import sys
 from collections.abc import Mapping, Sequence
 from unittest.mock import patch
@@ -19,6 +20,7 @@ from pywhales.exceptions import (
     NoSuchService,
     NoSuchVolume,
     NotASwarmManager,
+    StderrClassifier,
     get_docker_exception_type,
 )
 from pywhales.utils import ProcessStream
@@ -392,6 +394,69 @@ def test_kind_precedence_ignores_line_order() -> None:
             ):
                 stderr = f"{first}\n{second}".encode()
                 assert get_docker_exception_type(stderr) is earlier, stderr
+
+
+def _records(output: bytes) -> list[bytes]:
+    """Split output into the line records a stream publishes, newline included."""
+    *lines, last = output.split(b"\n")
+    return [*(line + b"\n" for line in lines), *([last] if last else [])]
+
+
+def _classified(output: bytes) -> type[DockerException]:
+    classifier = StderrClassifier()
+    for record in _records(output):
+        classifier.add(record)
+    return classifier.kind
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        b"",
+        b"unrelated\n",
+        b"No such container: c\nNo such image: i\n",
+        b"No such image: i\nNo such container: c\n",
+        b"No such container: c\nfiller\nNo such volume: v",
+        b"x No such image: i\n",
+        b"No such container: c\rNo such image: i\n",
+        b"\xff\xfe\nNo such secret: s\n",
+        b"Error response from daemon: No such plugin: p\n",
+        b'context "c": context not found\nnetwork n not found\n',
+        b'could not select device driver "d" with capabilities\n',
+        NOT_A_MANAGER.encode(),
+    ],
+)
+def test_stderr_classifier_equals_the_class_of_the_whole_output(output: bytes) -> None:
+    assert _classified(output) is get_docker_exception_type(output)
+
+
+def test_stderr_classifier_equals_the_whole_output_for_any_line_order() -> None:
+    pool = [
+        b"No such image: a\n",
+        b"no such service: a\n",
+        b"No such container: a\n",
+        NOT_A_MANAGER.encode() + b"\n",
+        b"get a: no such volume\n",
+        b"network a not found\n",
+        b"config a not found\n",
+        b"secret a not found\n",
+        b'plugin "a" not found\n',
+        b'context "a" does not exist\n',
+        b"unrelated noise\n",
+        b"\xff\xfe broken bytes\n",
+        b"x No such image: a\n",
+    ]
+    generator = random.Random(2026)
+    for _ in range(300):
+        lines = generator.choices(pool, k=generator.randint(1, 8))
+        output = b"".join(lines)
+        if generator.random() < 0.5:
+            output = output.removesuffix(b"\n")
+        assert _classified(output) is get_docker_exception_type(output), output
+
+
+def test_stderr_classifier_starts_as_a_plain_failure() -> None:
+    assert StderrClassifier().kind is DockerException
 
 
 TYPE_WORDS = (
