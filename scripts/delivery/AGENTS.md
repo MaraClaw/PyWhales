@@ -37,8 +37,9 @@ Pages deployment workflow. `pages` and `verify-pages` remain CLI helpers.
 - `release` and `pages` rebuild the producer chain through `receipt()`, then need a fresh `destination()` with nothing
   missing. `prepare` and `confirm` check `PRODUCER_ATTEMPT`; `release` checks `PUBLISHER_ATTEMPT`. Nothing borrows from
   an older attempt, so rerun the whole workflow, not failed jobs. `confirm` retries only missing files (12 times, 5 s
-  apart, within the command deadline). Once complete, it requires per-file Integrity API provenance matching the GitHub
-  repository, publisher workflow and sealed SHA-256. Missing provenance, conflicts and malformed responses fail at once.
+  apart, within the command deadline). Once complete, it checks per-file Integrity API provenance against the GitHub
+  repository, publisher workflow and sealed SHA-256, but accepts a 404: token uploads carry no provenance. Mismatched
+  or malformed provenance, other non-200 answers (after the transport's GET retries) and conflicts fail at once.
 
 ## Transport Retries And Deadline
 
@@ -66,7 +67,8 @@ Pages deployment workflow. `pages` and `verify-pages` remain CLI helpers.
 
 - `python-publish.yml` and `release-on-merge.yml` start from `permissions: {}`; `python-package.yml`
   starts from `contents: read` and only the seal job adds `actions: read`. Third-party actions pin full commit SHAs.
-  Only the publish job grants `id-token: write` for PyPI Trusted Publishing.
+  Only the publish job grants `id-token: write`; only PyPI Trusted Publishing uses it, and the upload authenticates
+  with the `PYPI_PUBLISH_PACKAGE_TOKEN` secret.
 - Both consumers check out trusted `github.workflow_sha` with `persist-credentials: false`, handle only data, and never
   install or build downloaded distributions. The publisher serializes publication without cancelling in-progress runs.
 - `notes` reads the pyproject version and validates its `CHANGELOG.md` section without GitHub environment, through the same
