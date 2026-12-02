@@ -108,7 +108,8 @@ This guide also applies to `imagetools/`; paths below are relative to this direc
 - `BuildxCLI.remove()` takes an optional builder: none removes the current builder. `all_inactive` conflicts
   with a builder (`ValueError` before any launch). Without `force` the CLI may prompt on inherited stdin.
 - `create()` emits `--buildkitd-config` for its `config` parameter (the old `--config` is deprecated), plus
-  `leave`, `node` and `status_timeout`.
+  `leave`, `node` and `status_timeout`. It returns a `Builder` keyed by the printed name without listing builders
+  (`None` for `leave=True`); the first property read or `reload()` lists.
 
 ## Registry manifests
 

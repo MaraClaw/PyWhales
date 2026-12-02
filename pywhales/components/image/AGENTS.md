@@ -13,6 +13,10 @@
 
 - Deduplicate iterable references in first-seen order before choosing single or multiple transfers.
   An iterable pull still returns a list without streaming, even with one unique reference.
+- A string or one unique reference resolves its handle with its own inspect, so the stored identity is the image ID, never the
+  tag. Several unique references resolve every handle with one `inspect()` batch after the transfers, in request order, through
+  `_inspect_snapshots` (so alias validation and seeded unpinned snapshots are shared; tags and digests of one image give equal
+  handles). `import_()` returns a handle keyed by the printed image ID with no lookup.
 - `quiet=True` with `stream_logs=True` raises `ValueError` for both pull and push.
 - Nonstreamed transfers are eager; multiple unique references use a `ThreadPool` sized to the caller's remaining child allowance, capped at `WORKERS` (4),
   through `streams.py::map_in_contexts`. Each task enters its own `copy_context()` made in the
@@ -50,7 +54,9 @@
 - A single unique reference uses an eager `MappedProcessStream`, including duplicate-only input.
 - Records are `(image_reference, bytes)`; don't promise global ordering across images or pipes.
 - The first worker error, a child's `DockerTimeout` included, stops sibling work and queued transfers without
-  waiting for consumption. Deliver that original error once through iteration, including after explicit `close()`.
+  waiting for consumption once the error is known. With `stream_stderr_retention_bytes` set, a nonzero exit is
+  reported after stderr finishes so the failure callback gets the full-history class and final retained tail.
+  Deliver the original error once through iteration, including after explicit `close()`.
 - Snapshot the selected byte budget, including `None`, for the group queue and every eager, lazy, or queued
   child stream. Later budget mutations affect new public operations only. Pass `None` explicitly at
   the shared boundary so it stays unbounded. A record exceeding a configured budget raises `BufferError`.
@@ -96,6 +102,21 @@
 - Direct archives carry the preflight child reservation into `ArchiveDeadline`: release once at local reap,
   independently of payload-drain completion or generator exhaustion, or after failed setup leaves no owned child. Attempts stay
   consumed. A child-only scope retains ownership without a timed wait; lazy save reserves on first iteration.
+- `post_exit_drain_idle_timeout` (client option, default `None`) reaches direct archives through the launch's policy snapshot
+  (lazy save at first iteration): `_own_archive` forwards it to `ArchiveDeadline` only when set, so owners built without it keep
+  their exact constructor call. Set, it gives the owner nonblocking pipes and a watcher even with no deadline or scope, while
+  `owner.bounded` stays false and the lazy save still yields 64 KiB blocks. After the CLI exits on its own, a drain that waits for
+  output with no data for the bound kills the launch through `kill_launch()` and ends at EOF: never `DockerTimeout`, an
+  observation error or limit, or a telemetry stop reason; the leader keeps its status, the output read so far and any stderr
+  allowed by the diagnostic allowance, and bytes still buffered in the pipes stay readable. Only waiting counts. With enabled
+  diagnostics the watcher abandons once every open drain waits, so a paused save consumer is never idle, and a stdin write is
+  never bounded. The command deadline still ends at natural exit; a scope stop or cancellation wins over the bound.
+- A legacy lazy save that fails reads its stderr through `ArchiveDeadline.failure_stderr()`. It uses nonblocking reads when
+  the idle bound or push cancellation applies, so a descendant holding stderr can't hold the error back after a stop.
+  Otherwise it keeps the original blocking read.
+- A scope whose tokens are all `CancelToken`s adds no 50 ms `CANCEL_CHECK` timer to archive waits: the watcher and each caller
+  wait sign up for the tokens only for the length of the wait, setting one only signals, and the owner stops through its usual
+  path. One plain `Event` among the tokens keeps the polling for the whole owner. Windows keeps its pipe slices.
 - Direct byte-input loads and lazy saves share enclosing `max_total_io_bytes` accounts with captured/stream output and managed stdin, including copied contexts and after scope exit. Charge output reads and accepted upload writes atomically; exact EOF succeeds, output may read one detection byte, and source limits win ties. Legacy cleanup drains and post-exit stderr accounting stay outside the total, preserving `NoSuchImage`; enabled diagnostic stderr uses its separate allowance below. Filename payloads and direct caller stdin writes are excluded; see [the runtime guide](../../AGENTS.md#observation-and-subprocesses).
 - `InspectionPolicy.max_total_archive_stderr_bytes` opts direct byte/iterator load and lazy save into independent diagnostic readers. Load captures stderr and drains stdout concurrently with upload; save drains stderr while stdout consumption is paused. Nested/copied accounts charge actual stderr reads, including post-reap, separately from stream/aggregate I/O budgets. A positive exact integer is required, never bool; `None` preserves legacy behavior unless an outer scope supplies a bound. Lazy save selects the allowance at first iteration and retains it after scope exit.
 - Exact diagnostic EOF succeeds; one shared detection byte triggers `ObservationLimitError("total_archive_stderr")`, with no later diagnostic read or retention of that byte. Cleanup reaps the local child, closes pipes and joins workers. Overflow precedes classifying truncated stderr; below the bound load keeps raw stderr on `DockerException`, and save preserves `NoSuchImage` and its raw stderr. Telemetry uses `limit`/`other_limit`, with no new schema field or reason. This doesn't interrupt caller iterator code, roll back daemon work, or impose a payload/total-memory cap; filename paths keep their existing execution families and budgets.
@@ -126,11 +147,15 @@
   e.g. `test_push_inspect_preflight_is_outside_the_explicit_budget`). Static shapes: `tests/pywhales/test_command_deadline_types.py`.
 - `tests/pywhales/test_bounded_capture.py` and `test_telemetry_refusals.py` cover archive child-slot lifetimes,
   reap/drain independence, failed setup and saturation refusals with real local Python children, not Docker.
+- `tests/pywhales/test_telemetry_archive_waits.py` drives `ArchiveDeadline` and the lazy save/load with real children and
+  `process_groups.py`: deadline, scope and cancel stops that kill the CLI's group, the idle bound (leader status and stderr kept,
+  descendant gone, paused consumer not idle, option unset still untimed, EOF never signalled) and wake-capable tokens that add
+  no pipe or Event timer, with a plain token keeping the bounded check.
 - `test_bounded_capture.py` also covers aggregate I/O exact fits, detection bytes, partial uploads, retained scopes, source precedence, uncharged drains/stderr and contention across four execution families. `test_telemetry_stop_runtime.py` covers command/scope deadline reasons for both direct archive families.
 - Diagnostic allowance cases in `tests/pywhales/test_inventory_types.py`, `test_observation.py`, `test_bounded_capture.py`, `test_telemetry_archive_lifecycle.py`, and `components/test_image.py` cover validation, nested/copied atomic reads, exact EOF/post-reap overflow, noisy upload/paused-save progress, retained scopes, raw failures and worker cleanup. `test_telemetry_stop_reasons.py` keeps `total_archive_stderr` mapped to `other_limit`.
 - Copy forwarding uses `test_copy_from_pull` and `test_copy_to_pull`; archive integration includes `test_save_load`
   and `test_save_iterator_bytes`. Read fixtures before choosing daemon-free selections.
 - `tests/pywhales/components/test_image_cli29.py` is daemon-free: a recording fake CLI (`argv_fakes.py`) checks exact
-  argv, validation before lookup, parse errors and a real-child deadline for history, search, tree listing, `all_tags`
-  and `platform`. Its fixtures are `jsons/image_history/` and `jsons/image_search/`; static shapes are in
+  argv, validation before lookup, parse errors and a real-child deadline for history, search, tree listing, `all_tags`,
+  `platform`, `import_()` and the inspect launches of single versus multi-reference pulls. Its fixtures are `jsons/image_history/` and `jsons/image_search/`; static shapes are in
   `tests/pywhales/test_image_cli29_types.py`.
