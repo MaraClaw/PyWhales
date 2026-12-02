@@ -37,7 +37,7 @@ compatibility: >-
 
 Use the Python API that wraps the Docker CLI. Don't substitute Docker SDK APIs
 or treat the `pywhales` console command as a Docker command runner.
-This guidance describes source APIs for project version 1.4.1, which covers
+This guidance describes source APIs for project version 1.4.2, which covers
 Docker CLI 29.9.3, Buildx v0.39.0, and Compose v5.7.1. PyWhales forwards flags
 without probing, so an older CLI or plugin can reject newer options.
 An installed version string alone isn't proof of support; check actual
