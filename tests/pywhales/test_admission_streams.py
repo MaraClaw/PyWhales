@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager
 from types import TracebackType
 from typing import override
+from unittest.mock import patch
 
 import pytest
 
@@ -9,6 +10,7 @@ from pywhales.admission import (
     AdmissionOwner,
     AdmissionReentryError,
     AdmissionRejected,
+    AdmissionRequest,
     ClassLimit,
     EndpointIdentity,
     PressureClass,
@@ -122,6 +124,66 @@ def test_setup_failure_releases_without_exiting_partial_source(stage: str) -> No
     assert len(records) == 1
     assert isinstance(records[0], AdmissionDecisionRecord)
     assert records[0].outcome == "granted"
+    assert owner.request(pressure).call(lambda: 4) == 4
+
+
+class ScopedSource(Source):
+    """Source whose exit proves it runs in its owner's scope after close began."""
+
+    def __init__(self, request: AdmissionRequest) -> None:
+        super().__init__()
+        self.request = request
+        self.in_scope = False
+
+    @override
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool:
+        with pytest.raises(AdmissionReentryError):
+            self.request._owner.wait_drained(timeout=1)
+        with pytest.raises(RuntimeError):
+            self.request.try_resize(1)
+        self.in_scope = True
+        return super().__exit__(exc_type, exc_value, traceback)
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize(
+    ("seam", "error"),
+    [
+        ("watch", RuntimeError("reclaimer unavailable")),
+        ("_AdmittedCore", MemoryError("no stream core")),
+    ],
+)
+def test_handle_failure_after_entry_exits_source_and_releases_once(
+    cleanup_fails: bool, seam: str, error: Exception
+) -> None:
+    owner, pressure = _owner()
+    request = owner.request(pressure, demand=4)
+    source, cleanup = ScopedSource(request), OSError("exit failed")
+    source.cleanup_error = cleanup if cleanup_fails else None
+
+    with patch(f"pywhales.admission._stream.{seam}", side_effect=error):
+        if cleanup_fails:
+            with pytest.raises(BaseExceptionGroup) as grouped:
+                request.stream(lambda: source)
+            assert grouped.value.exceptions == (error, cleanup)
+        else:
+            with pytest.raises(type(error)) as raised:
+                request.stream(lambda: source)
+            assert raised.value is error
+
+    assert source.exits == [error] and source.in_scope
+    counts = owner.snapshot().classes[0]
+    assert (counts.active, counts.demand.active) == (0, 0)
+    assert (
+        counts.outcomes.failed,
+        counts.outcomes.completed,
+        counts.outcomes.stream_closed,
+    ) == (1, 0, 0)
     assert owner.request(pressure).call(lambda: 4) == 4
 
 
