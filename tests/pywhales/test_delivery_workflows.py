@@ -1840,6 +1840,7 @@ def test_cli_confirm_accepts_files_without_provenance(
         ("digest", "pypi provenance subject mismatch"),
         ("filename", "pypi provenance subject mismatch"),
         ("status", "pypi provenance response"),
+        ("unattested-wheel", "pypi provenance subject mismatch"),
         ("base64", "pypi provenance malformed"),
         ("empty", "pypi provenance malformed"),
         ("boolean-version", "pypi provenance malformed"),
@@ -1856,9 +1857,13 @@ def test_cli_confirm_refuses_invalid_provenance_without_receipt(
 ) -> None:
     service.published()
     url = f"{INTEGRITY}/{SDIST}/provenance"
+    if fault == "unattested-wheel":
+        service.routes[("GET", f"{INTEGRITY}/{WHEEL}/provenance")] = Response(404, b"")
     bundle = provenance_bundle(
         WHEEL if fault == "filename" else SDIST,
-        "0" * 64 if fault == "digest" else sha256(service.material[SDIST]),
+        "0" * 64
+        if fault in {"digest", "unattested-wheel"}
+        else sha256(service.material[SDIST]),
     )
     publisher = bundle["publisher"]
     assert isinstance(publisher, dict)
