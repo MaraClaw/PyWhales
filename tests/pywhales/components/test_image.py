@@ -2664,7 +2664,7 @@ def test_exists(ctr_client: DockerClient) -> None:
     assert not ctr_client.image.exists("dudurghurozgiozpfezjigfoeioengizeonig")
 
 
-@patch("pywhales.components.image.cli_wrapper.ContainerCLI")
+@patch("pywhales.components.container.cli_wrapper.ContainerCLI")
 def test_copy_from_default_pull(container_mock: Mock) -> None:
     container_cli_mock = MagicMock()
     container_mock.return_value = container_cli_mock
@@ -2678,7 +2678,7 @@ def test_copy_from_default_pull(container_mock: Mock) -> None:
     container_cli_mock.create.assert_called_with(test_image_name, pull="missing")
 
 
-@patch("pywhales.components.image.cli_wrapper.ContainerCLI")
+@patch("pywhales.components.container.cli_wrapper.ContainerCLI")
 def test_copy_from_pull(container_mock: Mock) -> None:
     container_cli_mock = MagicMock()
     container_mock.return_value = container_cli_mock
@@ -2698,7 +2698,7 @@ def test_copy_from_pull(container_mock: Mock) -> None:
     container_cli_mock.create.assert_called_with(test_image_name, pull=test_pull_flag)
 
 
-@patch("pywhales.components.image.cli_wrapper.ContainerCLI")
+@patch("pywhales.components.container.cli_wrapper.ContainerCLI")
 def test_copy_to_default_pull(container_mock: Mock) -> None:
     container_cli_mock = MagicMock()
     container_mock.return_value = container_cli_mock
@@ -2712,7 +2712,7 @@ def test_copy_to_default_pull(container_mock: Mock) -> None:
     container_cli_mock.create.assert_called_with(test_image_name, pull="missing")
 
 
-@patch("pywhales.components.image.cli_wrapper.ContainerCLI")
+@patch("pywhales.components.container.cli_wrapper.ContainerCLI")
 def test_copy_to_pull(container_mock: Mock) -> None:
     container_cli_mock = MagicMock()
     container_mock.return_value = container_cli_mock
@@ -2787,7 +2787,9 @@ def test_image_copy_invalid_timeout_rejected_before_inspection_and_create(
     client = _copy_client(default_timeout=3)
     handle = Image(client.client_config, "sha256:base", is_immutable_id=True)
     with (
-        patch("pywhales.components.image.cli_wrapper.ContainerCLI") as container_cli,
+        patch(
+            "pywhales.components.container.cli_wrapper.ContainerCLI"
+        ) as container_cli,
         patch.object(ImageCLI, "inspect") as inspect,
         pytest.raises(ValueError, match="timeout"),
     ):
@@ -2810,7 +2812,9 @@ def test_image_copy_forwards_timeout_to_container_copy_and_keeps_pull(
 ) -> None:
     client = _copy_client(default_timeout=3)
     handle = Image(client.client_config, "sha256:base", is_immutable_id=True)
-    with patch("pywhales.components.image.cli_wrapper.ContainerCLI") as container_cli:
+    with patch(
+        "pywhales.components.container.cli_wrapper.ContainerCLI"
+    ) as container_cli:
         created = container_cli.return_value.create
         tmp_container = created.return_value.__enter__.return_value
         if via_handle:

@@ -291,7 +291,7 @@ def test_log_deadline_forwarding_keeps_inspection_unbudgeted(
         expected += ["--no-color"]
     expected += ["--tail", "3", "--follow", "workload"]
     assert [str(arg) for arg in launch.call_args.args[0]] == expected
-    assert launch.call_args.kwargs == {"timeout": timeout}
+    assert launch.call_args.kwargs == {"timeout": timeout, "cap_output": not stream}
     if operation == "compose":
         inspect.assert_not_called()
     else:

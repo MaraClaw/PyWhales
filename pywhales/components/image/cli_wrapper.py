@@ -26,6 +26,7 @@ from typing import (
 from pydantic import JsonValue
 
 import pywhales.components.buildx.cli_wrapper
+import pywhales.components.container.cli_wrapper
 from pywhales._archive_deadline import ArchiveDeadline
 from pywhales._environment import finalize_environment, resolve_environment
 from pywhales._execution_policy import (
@@ -45,11 +46,7 @@ from pywhales.client_config import (
 from pywhales.components._cleanup import resource_cleanup
 from pywhales.components._hydration import hydrate_handles, release_pins
 from pywhales.components._json_output import JsonOutputParser
-from pywhales.components.container.cli_wrapper import (
-    ContainerCLI,
-    ContainerConfig,
-    ContainerPullPolicy,
-)
+from pywhales.components.container.models import ContainerConfig
 from pywhales.components.image.models import (
     ImageGraphDriver,
     ImageHistoryLayer,
@@ -530,7 +527,7 @@ class Image(ReloadableObjectFromJson[ImageInspectResult]):
         self,
         path_in_image: ValidPath,
         destination: ValidPath,
-        pull: ContainerPullPolicy = "missing",
+        pull: pywhales.components.container.cli_wrapper.ContainerPullPolicy = "missing",
         *,
         timeout: float | None = None,
     ) -> None:
@@ -559,7 +556,7 @@ class Image(ReloadableObjectFromJson[ImageInspectResult]):
         local_path: ValidPath,
         path_in_image: ValidPath,
         new_tag: str | None = None,
-        pull: ContainerPullPolicy = "missing",
+        pull: pywhales.components.container.cli_wrapper.ContainerPullPolicy = "missing",
         *,
         timeout: float | None = None,
     ) -> Image:
@@ -2166,7 +2163,7 @@ class ImageCLI(DockerCLICaller):
         image: ValidImage,
         path_in_image: ValidPath,
         destination: ValidPath,
-        pull: ContainerPullPolicy = "missing",
+        pull: pywhales.components.container.cli_wrapper.ContainerPullPolicy = "missing",
         *,
         timeout: float | None = None,
     ) -> None:
@@ -2198,7 +2195,9 @@ class ImageCLI(DockerCLICaller):
         validate_timeout(timeout)
         with (
             execution_timeout(self.client_config, timeout),
-            ContainerCLI(self.client_config).create(image, pull=pull) as tmp_container,
+            pywhales.components.container.cli_wrapper.ContainerCLI(
+                self.client_config
+            ).create(image, pull=pull) as tmp_container,
         ):
             tmp_container.copy_from(path_in_image, destination, timeout=timeout)
 
@@ -2208,7 +2207,7 @@ class ImageCLI(DockerCLICaller):
         local_path: ValidPath,
         path_in_image: ValidPath,
         new_tag: str | None = None,
-        pull: ContainerPullPolicy = "missing",
+        pull: pywhales.components.container.cli_wrapper.ContainerPullPolicy = "missing",
         *,
         timeout: float | None = None,
     ) -> Image:
@@ -2244,9 +2243,9 @@ class ImageCLI(DockerCLICaller):
         validate_timeout(timeout)
         with (
             execution_timeout(self.client_config, timeout),
-            ContainerCLI(self.client_config).create(
-                base_image, pull=pull
-            ) as tmp_container,
+            pywhales.components.container.cli_wrapper.ContainerCLI(
+                self.client_config
+            ).create(base_image, pull=pull) as tmp_container,
         ):
             tmp_container.copy_to(local_path, path_in_image, timeout=timeout)
             return tmp_container.commit(tag=new_tag)

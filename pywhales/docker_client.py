@@ -1,41 +1,115 @@
 """Docker CLI facade, version metadata, and registry authentication helpers.
 
 Clients share one config across command groups and convenience aliases.
-Construction does not probe the executable, daemon, or optional plugins;
-operations require their corresponding external CLI support when invoked.
+Construction does not probe the executable, daemon, or optional plugins, and it
+builds no command group: a group is imported and created the first time the
+client or one of its aliases uses it. Operations require their corresponding
+external CLI support when invoked.
 """
 
 import base64
 from collections.abc import Collection, Mapping, Sequence
-from typing import Annotated, Literal
+from threading import Lock
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Annotated, Final, Literal, override
 
 import pydantic
 
 from pywhales._json import loads_compat
+from pywhales._lazy import import_lazily
 from pywhales.client_config import ClientConfig, Command, DockerCLICaller
 from pywhales.components._json_output import JsonOutputParser
-from pywhales.components.buildx.cli_wrapper import BuildxCLI
-from pywhales.components.checkpoint.cli_wrapper import CheckpointCLI
-from pywhales.components.compose.cli_wrapper import ComposeCLI
-from pywhales.components.config.cli_wrapper import ConfigCLI
-from pywhales.components.container.cli_wrapper import ContainerCLI
-from pywhales.components.context.cli_wrapper import ContextCLI
-from pywhales.components.image.cli_wrapper import ImageCLI
-from pywhales.components.manifest.cli_wrapper import ManifestCLI
-from pywhales.components.network.cli_wrapper import NetworkCLI
-from pywhales.components.node.cli_wrapper import NodeCLI
-from pywhales.components.plugin.cli_wrapper import PluginCLI
-from pywhales.components.secret.cli_wrapper import SecretCLI
-from pywhales.components.service.cli_wrapper import ServiceCLI
-from pywhales.components.stack.cli_wrapper import StackCLI
-from pywhales.components.swarm.cli_wrapper import SwarmCLI
-from pywhales.components.system.cli_wrapper import SystemCLI
-from pywhales.components.task.cli_wrapper import TaskCLI
-from pywhales.components.volume.cli_wrapper import VolumeCLI
 from pywhales.enums import ClientTypeInput, ComposeProgressInput
 from pywhales.telemetry import TelemetryObserver
 
 from .utils import DockerCamelModel, ValidPath, run, validate_operands
+
+if TYPE_CHECKING:
+    from pywhales.components.buildx.cli_wrapper import BuildxCLI
+    from pywhales.components.checkpoint.cli_wrapper import CheckpointCLI
+    from pywhales.components.compose.cli_wrapper import ComposeCLI
+    from pywhales.components.config.cli_wrapper import ConfigCLI
+    from pywhales.components.container.cli_wrapper import ContainerCLI
+    from pywhales.components.context.cli_wrapper import ContextCLI
+    from pywhales.components.image.cli_wrapper import ImageCLI
+    from pywhales.components.manifest.cli_wrapper import ManifestCLI
+    from pywhales.components.network.cli_wrapper import NetworkCLI
+    from pywhales.components.node.cli_wrapper import NodeCLI
+    from pywhales.components.plugin.cli_wrapper import PluginCLI
+    from pywhales.components.secret.cli_wrapper import SecretCLI
+    from pywhales.components.service.cli_wrapper import ServiceCLI
+    from pywhales.components.stack.cli_wrapper import StackCLI
+    from pywhales.components.swarm.cli_wrapper import SwarmCLI
+    from pywhales.components.system.cli_wrapper import SystemCLI
+    from pywhales.components.task.cli_wrapper import TaskCLI
+    from pywhales.components.volume.cli_wrapper import VolumeCLI
+
+_GROUPS: Final = MappingProxyType(
+    {
+        "buildx": ("pywhales.components.buildx.cli_wrapper", "BuildxCLI"),
+        "checkpoint": ("pywhales.components.checkpoint.cli_wrapper", "CheckpointCLI"),
+        "compose": ("pywhales.components.compose.cli_wrapper", "ComposeCLI"),
+        "config": ("pywhales.components.config.cli_wrapper", "ConfigCLI"),
+        "container": ("pywhales.components.container.cli_wrapper", "ContainerCLI"),
+        "context": ("pywhales.components.context.cli_wrapper", "ContextCLI"),
+        "image": ("pywhales.components.image.cli_wrapper", "ImageCLI"),
+        "manifest": ("pywhales.components.manifest.cli_wrapper", "ManifestCLI"),
+        "network": ("pywhales.components.network.cli_wrapper", "NetworkCLI"),
+        "node": ("pywhales.components.node.cli_wrapper", "NodeCLI"),
+        "plugin": ("pywhales.components.plugin.cli_wrapper", "PluginCLI"),
+        "secret": ("pywhales.components.secret.cli_wrapper", "SecretCLI"),
+        "service": ("pywhales.components.service.cli_wrapper", "ServiceCLI"),
+        "stack": ("pywhales.components.stack.cli_wrapper", "StackCLI"),
+        "swarm": ("pywhales.components.swarm.cli_wrapper", "SwarmCLI"),
+        "system": ("pywhales.components.system.cli_wrapper", "SystemCLI"),
+        "task": ("pywhales.components.task.cli_wrapper", "TaskCLI"),
+        "volume": ("pywhales.components.volume.cli_wrapper", "VolumeCLI"),
+    }
+)
+"""Command group attribute names with the module and class that build them."""
+
+_ALIASES: Final = MappingProxyType(
+    {
+        "attach": ("container", "attach"),
+        "build": ("buildx", "build"),
+        "commit": ("container", "commit"),
+        "copy": ("container", "copy"),
+        "create": ("container", "create"),
+        "diff": ("container", "diff"),
+        "events": ("system", "events"),
+        "execute": ("container", "execute"),
+        "export": ("container", "export"),
+        "history": ("image", "history"),
+        "images": ("image", "list"),
+        "import_": ("image", "import_"),
+        "info": ("system", "info"),
+        "kill": ("container", "kill"),
+        "load": ("image", "load"),
+        "logs": ("container", "logs"),
+        "pause": ("container", "pause"),
+        "port": ("container", "port"),
+        "ps": ("container", "list"),
+        "pull": ("image", "pull"),
+        "push": ("image", "push"),
+        "rename": ("container", "rename"),
+        "restart": ("container", "restart"),
+        "remove": ("container", "remove"),
+        "run": ("container", "run"),
+        "save": ("image", "save"),
+        "search": ("image", "search"),
+        "start": ("container", "start"),
+        "stats": ("container", "stats"),
+        "stop": ("container", "stop"),
+        "tag": ("image", "tag"),
+        "top": ("container", "top"),
+        "unpause": ("container", "unpause"),
+        "update": ("container", "update"),
+        "wait": ("container", "wait"),
+    }
+)
+"""Convenience alias names with the command group and attribute they resolve to."""
+
+_BINDING: Final = Lock()
 
 
 class ClientVersion(DockerCamelModel):
@@ -119,8 +193,10 @@ class DockerClient(DockerCLICaller):
 
     All groups and convenience aliases, such as run, ps, and build, share the
     originating client config. Creating a client does not resolve an executable
-    or contact a daemon. Commands may require a running daemon or an installed
-    CLI plugin; options are forwarded without version probes or fallback.
+    or contact a daemon, and it imports no command group: each group, and the
+    aliases that resolve into it, is imported and built the first time it is
+    read. Commands may require a running daemon or an installed CLI plugin;
+    options are forwarded without version probes or fallback.
 
     Attributes:
         client_config: Mutable settings shared by command groups and resource
@@ -169,11 +245,11 @@ class DockerClient(DockerCLICaller):
         post_exit_drain_idle_timeout: float | None = None,
         stream_stderr_retention_bytes: int | None = None,
     ) -> None:
-        """Configure command groups and aliases without invoking the CLI.
+        """Retain a shared config without building command groups or invoking the CLI.
 
         When client_config is supplied, retain it unchanged rather than applying
         the other configuration arguments. Otherwise construct a shared config
-        from these arguments.
+        from these arguments. Command groups and aliases are built on first use.
 
         Args:
             config: Client configuration directory; ``None`` leaves CLI defaults.
@@ -246,9 +322,11 @@ class DockerClient(DockerCLICaller):
             strict_interpolation_environment: Reject every reserved child-environment
                 name in stack deploy and Bake interpolation overlays, not only
                 dynamic-loader names. Defaults off.
-            max_captured_output_bytes: Positive cap on combined captured stdout and
-                stderr bytes per CLI launch, or `None` for no client cap. A tighter
-                observation response limit still applies.
+            max_captured_output_bytes: Positive cap on combined stdout and stderr
+                bytes per CLI launch, or `None` for no client cap. It bounds
+                captured output and the text collected by non-streamed container,
+                service, task and Compose `logs()`, never `stream=True` logs. A
+                tighter observation response limit still applies.
             post_exit_drain_idle_timeout: Positive finite seconds of idle pipe
                 draining after CLI exit. `None` keeps existing waits. A drain
                 stopped this way still reports the CLI's exit status.
@@ -305,63 +383,118 @@ class DockerClient(DockerCLICaller):
             )
         super().__init__(client_config)
 
-        self.buildx = BuildxCLI(self.client_config)
-        self.checkpoint = CheckpointCLI(self.client_config)
-        self.compose = ComposeCLI(self.client_config)
-        self.config = ConfigCLI(self.client_config)
-        self.container = ContainerCLI(self.client_config)
-        self.context = ContextCLI(self.client_config)
-        self.image = ImageCLI(self.client_config)
-        self.manifest = ManifestCLI(self.client_config)
-        self.network = NetworkCLI(self.client_config)
-        self.node = NodeCLI(self.client_config)
-        self.plugin = PluginCLI(self.client_config)
-        self.secret = SecretCLI(self.client_config)
-        self.service = ServiceCLI(self.client_config)
-        self.stack = StackCLI(self.client_config)
-        self.swarm = SwarmCLI(self.client_config)
-        self.system = SystemCLI(self.client_config)
-        self.task = TaskCLI(self.client_config)
-        self.volume = VolumeCLI(self.client_config)
+        if TYPE_CHECKING:
+            # Type checkers read every group and alias as an attribute, with the
+            # exact types the eager assignments gave. They never run: `__getattr__`
+            # builds each one on first use and `_GROUPS` and `_ALIASES` list them.
+            self.buildx = BuildxCLI(self.client_config)
+            self.checkpoint = CheckpointCLI(self.client_config)
+            self.compose = ComposeCLI(self.client_config)
+            self.config = ConfigCLI(self.client_config)
+            self.container = ContainerCLI(self.client_config)
+            self.context = ContextCLI(self.client_config)
+            self.image = ImageCLI(self.client_config)
+            self.manifest = ManifestCLI(self.client_config)
+            self.network = NetworkCLI(self.client_config)
+            self.node = NodeCLI(self.client_config)
+            self.plugin = PluginCLI(self.client_config)
+            self.secret = SecretCLI(self.client_config)
+            self.service = ServiceCLI(self.client_config)
+            self.stack = StackCLI(self.client_config)
+            self.swarm = SwarmCLI(self.client_config)
+            self.system = SystemCLI(self.client_config)
+            self.task = TaskCLI(self.client_config)
+            self.volume = VolumeCLI(self.client_config)
 
-        # aliases
-        self.attach = self.container.attach
-        self.build = self.buildx.build
-        self.commit = self.container.commit
-        self.copy = self.container.copy
-        self.create = self.container.create
-        self.diff = self.container.diff
-        self.events = self.system.events
-        self.execute = self.container.execute
-        self.export = self.container.export
-        self.history = self.image.history
-        self.images = self.image.list
-        self.import_ = self.image.import_
-        self.info = self.system.info
-        # self.inspect -> too hard to implement
-        self.kill = self.container.kill
-        self.load = self.image.load
-        self.logs = self.container.logs
-        self.pause = self.container.pause
-        self.port = self.container.port
-        self.ps = self.container.list
-        self.pull = self.image.pull
-        self.push = self.image.push
-        self.rename = self.container.rename
-        self.restart = self.container.restart
-        self.remove = self.container.remove
-        # self.rmi -> doesn't make much sense since it would be docker.remove_image
-        self.run = self.container.run
-        self.save = self.image.save
-        self.search = self.image.search
-        self.start = self.container.start
-        self.stats = self.container.stats
-        self.stop = self.container.stop
-        self.tag = self.image.tag
-        self.top = self.container.top
-        self.unpause = self.container.unpause
-        self.update = self.container.update
-        self.wait = self.container.wait
+            # aliases
+            self.attach = self.container.attach
+            self.build = self.buildx.build
+            self.commit = self.container.commit
+            self.copy = self.container.copy
+            self.create = self.container.create
+            self.diff = self.container.diff
+            self.events = self.system.events
+            self.execute = self.container.execute
+            self.export = self.container.export
+            self.history = self.image.history
+            self.images = self.image.list
+            self.import_ = self.image.import_
+            self.info = self.system.info
+            # self.inspect -> too hard to implement
+            self.kill = self.container.kill
+            self.load = self.image.load
+            self.logs = self.container.logs
+            self.pause = self.container.pause
+            self.port = self.container.port
+            self.ps = self.container.list
+            self.pull = self.image.pull
+            self.push = self.image.push
+            self.rename = self.container.rename
+            self.restart = self.container.restart
+            self.remove = self.container.remove
+            # self.rmi -> doesn't make much sense since it would be docker.remove_image
+            self.run = self.container.run
+            self.save = self.image.save
+            self.search = self.image.search
+            self.start = self.container.start
+            self.stats = self.container.stats
+            self.stop = self.container.stop
+            self.tag = self.image.tag
+            self.top = self.container.top
+            self.unpause = self.container.unpause
+            self.update = self.container.update
+            self.wait = self.container.wait
+
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> object:
+            """Build the command group, or bind the alias, that ``name`` selects.
+
+            Python calls this only when the attribute is not set yet. A group's
+            module is imported outside the binding lock, one lazy import at a
+            time, and the group is created once per client with this client's
+            config, even when threads race on its first use. An alias resolves
+            through its group, so it builds that group first. Both are then kept
+            on the instance and never rebuilt, so an alias keeps the bound method
+            it first resolved: replacing a group's method later leaves it
+            unchanged, and reading it during a replacement keeps the replacement.
+
+            Args:
+                name: Attribute being read.
+
+            Returns:
+                The command group or the bound method the alias stands for.
+
+            Raises:
+                AttributeError: If ``name`` is neither a command group nor an
+                    alias, such as the removed ``trust`` group.
+            """
+            if (group := _GROUPS.get(name)) is not None:
+                module, class_name = group
+                factory = getattr(import_lazily(module), class_name)
+                with _BINDING:
+                    bound = self.__dict__.get(name)
+                    if bound is None:
+                        bound = self.__dict__[name] = factory(self.client_config)
+                return bound
+            if (alias := _ALIASES.get(name)) is not None:
+                target = getattr(getattr(self, alias[0]), alias[1])
+                with _BINDING:
+                    return self.__dict__.setdefault(name, target)
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}",
+                name=name,
+                obj=self,
+            )
+
+    @override
+    def __dir__(self) -> list[str]:
+        """List the instance attributes with every command group and alias.
+
+        Returns:
+            Sorted names, including the groups and aliases not built yet.
+        """
+        return sorted({*super().__dir__(), *_GROUPS, *_ALIASES})
 
     def version(self) -> Version:
         """Fetch client and daemon version metadata through the CLI.
