@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.4.3
+
+### Behavior Changes And Fixes
+
+- `DockerClient(max_captured_output_bytes=...)` now also caps the text that
+  non-streamed `container.logs()`, `service.logs()`, `task.logs()` and
+  `compose.logs()` collect. Those calls had no byte bound, and
+  `stream_buffer_bytes` limits only the queue and one record, so a chatty or
+  followed log, or one long unterminated line, could grow without limit. The
+  stream readers now count the combined raw stdout and stderr bytes against the
+  cap as they read, with the cap snapshotted per launch. The read that passes it
+  by one byte kills and reaps the local CLI and raises `ObservationLimitError`
+  with reason `response`, the cap as its limit and the cap plus one as
+  `measured`, once; output of exactly the cap still succeeds. Inside
+  `observation()` the smaller of the cap and `max_response_bytes` applies, these
+  bytes never charge `max_total_response_bytes`, and telemetry records one
+  `limit` completion with stop reason `response`. Without a cap nothing changes,
+  `stream=True` logs are never capped, and decoding stays strict UTF-8.
+- `import pywhales` loads 2 modules where it loaded 99: no command-group
+  wrapper, resource model or `pywhales.inventory`. Public names import their
+  module on first access, the shared `docker` client is built on first read,
+  once even when threads race and without looking up the executable, and
+  `DockerClient()` builds no command group. It imports and creates each of its
+  18 groups, and each alias into one, on first use, once per client and bound to
+  that client's own config. Names, overloads and the typed surface are
+  unchanged, and unknown names such as the removed `trust` group still raise
+  `AttributeError`. After `import pywhales`, only `docker_client` and `enums`
+  resolve as submodule attributes, so `pywhales.inventory` and
+  `pywhales.exceptions` need their own import, and an alias keeps the bound
+  method it first resolved.
+- Every command-group wrapper module now imports cleanly as the first
+  `pywhales` import. The image wrapper takes `ContainerConfig` from
+  `container.models` and reaches `ContainerCLI` through the container wrapper
+  module instead of from-importing it, which only worked because the package
+  preloaded groups in a fixed order. Code that patches
+  `pywhales.components.image.cli_wrapper.ContainerCLI` must patch
+  `pywhales.components.container.cli_wrapper.ContainerCLI`. The package runs its
+  deferred imports one at a time, so threads that first use different groups
+  can't hit an import deadlock.
+- `pywhales._observation` no longer imports `pywhales.inventory` when it is
+  imported, so `CancelToken` and `observation` load without it. `observation()`
+  still intersects its policy with any enclosing scope exactly as before.
+  `typing.get_type_hints()` on `ObservationState` now raises `NameError`,
+  because its `policy` annotation names a type only type checkers import.
+
+### Documentation
+
+- Updated the consumer skill for the collected-log cap and lazy package
+  loading. It no longer says `stream_buffer_bytes` bounds log text collected
+  into a string.
+
 ## 1.4.2
 
 ### New Features
