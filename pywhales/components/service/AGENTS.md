@@ -45,9 +45,11 @@ Service `create` (`envs`) and `update` (`env_add`) use the [runtime environment 
 
 ## Log Streams
 
-- `ServiceCLI.logs(stream=True)` returns owned `ProcessStream` records `(source, bytes)`;
-  collected logs stay `str`. Use its context manager or close early under the runtime ownership rules.
-- `TaskCLI.logs()` has the same overloads and ownership but no service inspection: it launches
+- `ServiceCLI.logs(stream=True)` returns owned `ProcessStream` records `(source, bytes)`, never capped by the client;
+  collected logs stay `str` and count raw stdout plus stderr bytes against `max_captured_output_bytes`, or an active scope's
+  tighter `max_response_bytes`, raising `ObservationLimitError` (reason `response`) once after the launch is killed and reaped.
+  Use its context manager or close early under the runtime ownership rules.
+- `TaskCLI.logs()` has the same overloads, ownership and cap but no service inspection: it launches
   `docker service logs <task>` once, because Docker accepts a task ID there. Validation of `timeout` still comes first.
 - There is no `Service.logs()` handle API. Keep inspection and timeout forwarding as the parent documents.
 

@@ -51,7 +51,7 @@ deletion choice, not a default cleanup setting.
 | `client.compose.up(...)` | `None`; it doesn't return containers or captured logs |
 | `build/create/down/pull/start/stop/up(..., stream_logs=True)` | Typed, owned `ProcessStream` yielding `(source, bytes)`, or `None` for an explicit empty service list |
 | `client.compose.ps()` | `list[Container]` for the selected project |
-| `client.compose.logs(...)` | `str`; `stream=True` returns a typed `ProcessStream` yielding `(source, bytes)` |
+| `client.compose.logs(...)` | `str`, bounded by the client's `max_captured_output_bytes` when set; `stream=True` returns a typed `ProcessStream` yielding `(source, bytes)` |
 | `client.compose.execute(service, command, tty=False)` | `str`; detached or TTY execution returns `None` |
 | `client.compose.run(service, command, tty=False)` | `str`; `detach=True` returns `Container`, `stream=True` returns a typed `ProcessStream` yielding `(source, bytes)` |
 

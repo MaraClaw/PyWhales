@@ -52,9 +52,13 @@
 - `start()` streaming requires `attach=True` and a single container; attaching multiple
   containers is invalid. Unattached calls return `None`; attached, nonstreamed calls return `str`.
 - Attached `run()`, non-detached `execute()`, and `start(attach=True)` explicitly pass `workload_status=True` in captured and streamed modes, including handle/root aliases. With `strict_workload_errors=True` on the originating client, nonzero exits raise exact `DockerException`; detached/unattached launches and the image/inspect preflights keep stderr-based specialization. Never mark the preflight or infer workload status from argv; shared exception paths live in [the runtime guide](../../AGENTS.md#configuration-and-policy).
-- Logs use the originating client's general `stream_buffer_bytes` at the shared stream boundary,
-  including when collecting text. Keep the owned transport closed on collection/decoding failure.
-  `follow=True` without `stream=True` can block until the container stops.
+- Streamed logs use the originating client's general `stream_buffer_bytes` at the shared stream boundary and are
+  never capped by `max_captured_output_bytes`. Collected text (`stream=False`) goes through the same boundary with
+  `cap_output=True`: raw stdout plus stderr bytes count against the client cap, or an active scope's tighter
+  `max_response_bytes`, and overflow kills and reaps the launch and raises `ObservationLimitError` (reason `response`)
+  once, so `stream_buffer_bytes` isn't the bound on collected text. With no cap, collected logs stay unbounded and
+  outside response accounting. Keep the owned transport closed on collection/decoding failure.
+  `follow=True` without `stream=True` can block until the container stops or the cap trips.
   `Container.logs()` still returns `str`.
 
 ## Local Deadlines
