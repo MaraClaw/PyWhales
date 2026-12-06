@@ -25,16 +25,25 @@ from unittest.mock import Mock, patch
 
 import pytest
 import pytz
+from pytest_mock import MockerFixture
 
 import pywhales
 from pywhales import Container, DockerClient, DockerException
 from pywhales.client_config import ParsingError
+from pywhales.components.compose import cli_wrapper as compose_cli
 from pywhales.components.compose.models import ComposeConfig, ComposeEvent
 from pywhales.components.container.models import ContainerState
 from pywhales.components.top import ComposeTopResult, TopParseError
 from pywhales.exceptions import NoSuchImage
 from pywhales.test_utils import get_all_jsons, random_name
 from pywhales.utils import PROJECT_ROOT, stream_stdout_and_stderr
+from tests.pywhales.components.log_cap_fakes import (
+    LOG_CAP_CASES,
+    STREAM_CASE,
+    LogCapCase,
+    assert_capped_logs,
+    capped_logs_client,
+)
 
 
 @patch("pywhales.components.compose.cli_wrapper.run")
@@ -1399,6 +1408,25 @@ def test_eager_compose_logs_preserve_text_when_child_exits(source: str) -> None:
         assert output == "first\nlast"
         assert raw._process.returncode == 0
         assert all(not thread.is_alive() for thread in raw._threads)
+
+
+@pytest.mark.parametrize("case", LOG_CAP_CASES, ids=lambda case: case.name)
+def test_eager_compose_logs_honor_the_client_output_cap(
+    case: LogCapCase, tmp_path: Path, mocker: MockerFixture
+) -> None:
+    client = capped_logs_client(case, tmp_path)
+    start = mocker.spy(compose_cli, "stream_stdout_and_stderr")
+
+    assert_capped_logs(
+        case, start, lambda: client.compose.logs("web", follow=case.follow)
+    )
+
+
+def test_streaming_compose_logs_ignore_the_client_output_cap(tmp_path: Path) -> None:
+    client = capped_logs_client(STREAM_CASE, tmp_path)
+
+    with client.compose.logs("web", stream=True) as output:
+        assert list(output) == [("stdout", b"abcdefghij\n")]
 
 
 @pytest.mark.parametrize("source", ["stdout", "stderr"])

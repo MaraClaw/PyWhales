@@ -1,15 +1,28 @@
 """Task logs launched through a recording fake CLI, without a daemon."""
 
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from pytest_mock import MockerFixture
 
 from pywhales import DockerClient
+from pywhales.components.task import cli_wrapper as task_cli
 from pywhales.components.task.cli_wrapper import Task
 from pywhales.exceptions import DockerException, DockerTimeout
+from pywhales.utils import stream_stdout_and_stderr
 from tests.pywhales.components.argv_fakes import Rule, calls, make_fake_cli
+from tests.pywhales.components.log_cap_fakes import (
+    KILLED,
+    LOG_CAP_CASES,
+    STREAM_CASE,
+    LogCapCase,
+    assert_capped_logs,
+    capped_logs_client,
+)
 
 TASK_ID = "abcde" * 5
 
@@ -87,6 +100,88 @@ def test_stream_returns_an_owned_stream_of_labelled_records(
         records = list(stream)
     assert set(records) == {("stdout", b"out line\n"), ("stderr", b"err line\n")}
     assert calls(log) == [["service", "logs", TASK_ID]]
+
+
+@pytest.mark.parametrize("source", ["stdout", "stderr"])
+@pytest.mark.parametrize("follow", [False, True])
+def test_eager_task_logs_release_child_when_decoding_fails(
+    source: str, follow: bool
+) -> None:
+    client = DockerClient(client_call=[sys.executable])
+    with (
+        stream_stdout_and_stderr(
+            [
+                sys.executable,
+                "-c",
+                "import sys; print('ready', flush=True); sys.stdin.buffer.read(1); "
+                f"sys.{source}.buffer.write(b'\\xff\\n'); sys.{source}.buffer.flush(); "
+                "sys.stdin.buffer.read(1)",
+            ],
+            pipe_stdin=True,
+        ) as raw,
+        patch(
+            "pywhales.components.task.cli_wrapper.stream_stdout_and_stderr",
+            return_value=raw,
+        ) as start,
+    ):
+        assert raw._queue.get(timeout=3) == ("stdout", b"ready\n")
+        assert raw.stdin is not None
+        raw.stdin.write(b"x")
+        raw.stdin.flush()
+
+        with pytest.raises(UnicodeDecodeError):
+            client.task.logs(TASK_ID, follow=follow)
+
+        assert raw._process.returncode == KILLED
+        assert all(not thread.is_alive() for thread in raw._threads)
+        assert all(
+            pipe.closed
+            for pipe in (raw.stdin, raw._process.stdout, raw._process.stderr)
+            if pipe is not None
+        )
+        assert ("--follow" in start.call_args.args[0]) is follow
+
+
+@pytest.mark.parametrize("source", ["stdout", "stderr"])
+def test_eager_task_logs_preserve_text_when_child_exits(source: str) -> None:
+    client = DockerClient(client_call=[sys.executable])
+    with (
+        stream_stdout_and_stderr(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.{source}.buffer.write(b'first\\nlast')",
+            ]
+        ) as raw,
+        patch(
+            "pywhales.components.task.cli_wrapper.stream_stdout_and_stderr",
+            return_value=raw,
+        ),
+    ):
+        output = client.task.logs(TASK_ID)
+
+        assert output == "first\nlast"
+        assert raw._process.returncode == 0
+        assert all(not thread.is_alive() for thread in raw._threads)
+
+
+@pytest.mark.parametrize("case", LOG_CAP_CASES, ids=lambda case: case.name)
+def test_eager_task_logs_honor_the_client_output_cap(
+    case: LogCapCase, tmp_path: Path, mocker: MockerFixture
+) -> None:
+    client = capped_logs_client(case, tmp_path)
+    start = mocker.spy(task_cli, "stream_stdout_and_stderr")
+
+    assert_capped_logs(
+        case, start, lambda: client.task.logs(TASK_ID, follow=case.follow)
+    )
+
+
+def test_streaming_task_logs_ignore_the_client_output_cap(tmp_path: Path) -> None:
+    client = capped_logs_client(STREAM_CASE, tmp_path)
+
+    with client.task.logs(TASK_ID, stream=True) as output:
+        assert list(output) == [("stdout", b"abcdefghij\n")]
 
 
 @pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf"), True])

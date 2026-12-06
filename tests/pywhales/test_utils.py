@@ -291,6 +291,73 @@ def test_explicit_unbounded_buffer_does_not_fall_back_to_client_budget() -> None
     _assert_process_released(stream)
 
 
+def test_stream_output_cap_is_live_for_new_launches_but_frozen_after_start() -> None:
+    config = ClientConfig(client_call=[sys.executable], max_captured_output_bytes=4)
+    command = [
+        *config.docker_cmd,
+        "-c",
+        "input(); print('long-record', flush=True); input()",
+    ]
+    stream = stream_stdout_and_stderr(command, pipe_stdin=True, cap_output=True)
+    config.max_captured_output_bytes = None
+    try:
+        assert stream.stdin is not None
+        stream.stdin.write(b"go\n")
+        stream.stdin.flush()
+        with pytest.raises(ObservationLimitError) as failure:
+            next(stream)
+        assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+            "response",
+            4,
+            5,
+        )
+        _assert_process_released(stream)
+        with stream_stdout_and_stderr(
+            command, pipe_stdin=True, cap_output=True
+        ) as fresh:
+            assert fresh.stdin is not None
+            fresh.stdin.write(b"go\n")
+            fresh.stdin.flush()
+            assert next(fresh) == ("stdout", b"long-record\n")
+        _assert_process_released(fresh)
+    finally:
+        stream.close()
+
+
+def test_stream_ignores_the_client_output_cap_unless_asked() -> None:
+    config = ClientConfig(client_call=[sys.executable], max_captured_output_bytes=4)
+
+    stream = stream_stdout_and_stderr(
+        [*config.docker_cmd, "-c", "print('long-record')"]
+    )
+
+    assert list(stream) == [("stdout", b"long-record\n")]
+    _assert_process_released(stream)
+
+
+@pytest.mark.parametrize(
+    ("cap", "length", "expected"),
+    [(64, 200, ObservationLimitError), (1024, 40, StreamBufferLimitError)],
+    ids=["cap-and-buffer-exceeded", "buffer-exceeded"],
+)
+def test_stream_output_cap_outranks_the_buffer_budget_only_when_exceeded(
+    cap: int, length: int, expected: type[Exception]
+) -> None:
+    config = ClientConfig(
+        client_call=[sys.executable],
+        stream_buffer_bytes=16,
+        max_captured_output_bytes=cap,
+    )
+
+    stream = stream_stdout_and_stderr(
+        [*config.docker_cmd, "-c", f"print('x' * {length})"], cap_output=True
+    )
+
+    with pytest.raises(expected):
+        list(stream)
+    _assert_process_released(stream)
+
+
 def test_buildx_mapped_stream_applies_client_budget_without_wrapper_override() -> None:
     config = ClientConfig(client_call=[sys.executable], stream_buffer_bytes=3)
 

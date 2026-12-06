@@ -182,8 +182,10 @@ class ClientConfig:
         strict_interpolation_environment: Reject every reserved child-environment
             name, not only dynamic-loader names, in stack deploy and Bake
             interpolation overlays. Defaults to false.
-        max_captured_output_bytes: Positive cap on combined captured stdout and
-            stderr bytes per launch, or ``None`` for no client cap. A tighter
+        max_captured_output_bytes: Positive cap on combined stdout and stderr
+            bytes per launch, or ``None`` for no client cap. It bounds captured
+            output and the text collected by non-streamed container, service,
+            task and Compose ``logs()``, never ``stream=True`` logs. A tighter
             observation response limit still applies.
         post_exit_drain_idle_timeout: Positive finite seconds to wait for pipe
             progress after natural CLI exit, or ``None`` to keep existing waits.

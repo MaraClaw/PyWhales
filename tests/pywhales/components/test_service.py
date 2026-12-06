@@ -11,9 +11,11 @@ from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import pytest
+from pytest_mock import MockerFixture
 
 from pywhales import DockerClient, Service
 from pywhales.client_config import ClientConfig, ParsingError
+from pywhales.components.service import cli_wrapper as service_cli
 from pywhales.components.service.models import ServiceInspectResult
 from pywhales.exceptions import (
     DockerException,
@@ -28,6 +30,13 @@ from tests.pywhales.components.hydration_fakes import (
     FakeCli,
     fake_daemon,
     identity_of,
+)
+from tests.pywhales.components.log_cap_fakes import (
+    LOG_CAP_CASES,
+    STREAM_CASE,
+    LogCapCase,
+    assert_capped_logs,
+    capped_logs_client,
 )
 
 
@@ -221,6 +230,29 @@ def test_eager_service_logs_preserve_text_result() -> None:
     ):
         assert client.service.logs("named") == "hello\nworld\n"
         assert stream._process.poll() == 0
+
+
+@pytest.mark.parametrize("case", LOG_CAP_CASES, ids=lambda case: case.name)
+def test_eager_service_logs_honor_the_client_output_cap(
+    case: LogCapCase, tmp_path: Path, mocker: MockerFixture
+) -> None:
+    client = capped_logs_client(case, tmp_path)
+    mocker.patch.object(client.service, "inspect")
+    start = mocker.spy(service_cli, "stream_stdout_and_stderr")
+
+    assert_capped_logs(
+        case, start, lambda: client.service.logs("named", follow=case.follow)
+    )
+
+
+def test_streaming_service_logs_ignore_the_client_output_cap(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    client = capped_logs_client(STREAM_CASE, tmp_path)
+    mocker.patch.object(client.service, "inspect")
+
+    with client.service.logs("named", stream=True) as output:
+        assert list(output) == [("stdout", b"abcdefghij\n")]
 
 
 @pytest.mark.parametrize("json_file", get_all_jsons("services"))

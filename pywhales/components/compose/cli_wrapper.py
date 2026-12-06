@@ -1165,9 +1165,12 @@ class ComposeCLI(DockerCLICaller):
         """Collect or stream output from service containers.
 
         The local logs CLI starts during the call. Blocking collection joins
-        decoded stdout and stderr records in arrival order. When streaming,
-        exhaust the owned stream or close it on early exit; a bare loop break
-        does not close it. Closing affects the local CLI, not running services.
+        decoded stdout and stderr records in arrival order and honors the
+        client's `max_captured_output_bytes`, counted over the raw stdout and
+        stderr bytes as they are read. When streaming, exhaust the owned stream
+        or close it on early exit; a bare loop break does not close it, and a
+        stream is never capped. Closing affects the local CLI, not running
+        services.
 
         Args:
             services: Services to view. An empty sequence selects all services,
@@ -1199,6 +1202,10 @@ class ComposeCLI(DockerCLICaller):
             DockerTimeout: The local logs CLI exceeds its deadline and is killed
                 and reaped.
             DockerException: The local logs CLI exits unsuccessfully.
+            ObservationLimitError: With `stream=False` and
+                `max_captured_output_bytes` set, the output passed it or the
+                smaller `max_response_bytes` of an enclosing observation. The
+                local logs CLI is killed and reaped.
         """
         validate_timeout(timeout)
         services = to_list(services)
@@ -1213,7 +1220,9 @@ class ComposeCLI(DockerCLICaller):
         full_cmd.add_simple_arg("--index", index)
         full_cmd += to_list(services)
 
-        iterator = stream_stdout_and_stderr(full_cmd, timeout=timeout)
+        iterator = stream_stdout_and_stderr(
+            full_cmd, timeout=timeout, cap_output=not stream
+        )
         if stream:
             return iterator
         else:

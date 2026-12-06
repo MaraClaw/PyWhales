@@ -905,9 +905,11 @@ class ServiceCLI(DockerCLICaller):
         Service inspection runs first, outside the logs deadline. The logs CLI
         starts before this call returns, including in streaming mode. Collection
         blocks until the CLI exits and its pipes drain; follow=True can wait indefinitely
-        even when stream=False. Closing a stream only cancels the local CLI,
-        not the service. Exhaust the stream, use it as a context manager, or call
-        close() when stopping early; a bare loop break does not release it.
+        even when stream=False. Collected text honors the client's
+        `max_captured_output_bytes`, counted over the raw stdout and stderr bytes as
+        they are read; a stream is never capped. Closing a stream only cancels the
+        local CLI, not the service. Exhaust the stream, use it as a context manager,
+        or call close() when stopping early; a bare loop break does not release it.
 
         Args:
             service: Service name, ID, or handle to read logs from.
@@ -940,6 +942,10 @@ class ServiceCLI(DockerCLICaller):
                 collection or stream consumption/clean context exit.
             BufferError: If a record or retained stderr history exceeds the
                 configured stream buffer budget.
+            ObservationLimitError: With stream=False and
+                max_captured_output_bytes set, the output passed it or the smaller
+                max_response_bytes of an enclosing observation. The local logs CLI
+                is killed and reaped.
         """
         validate_timeout(timeout)
         validate_operands(str(service))
@@ -960,7 +966,9 @@ class ServiceCLI(DockerCLICaller):
             truncate=truncate,
         )
 
-        iterator = stream_stdout_and_stderr(full_cmd, timeout=timeout)
+        iterator = stream_stdout_and_stderr(
+            full_cmd, timeout=timeout, cap_output=not stream
+        )
         if stream:
             return iterator
         else:
