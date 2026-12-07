@@ -30,9 +30,24 @@
   `ObservationLimitError` with reason `response`, the limit and the limit plus
   one, once; output of exactly the cap succeeds, and `max_total_response_bytes`
   is never charged. A load that prints more than a configured cap now raises
-  where it used to return its tags. Without a cap nothing changes, and
-  `save()` is never capped. A path load also closes its stream when decoding
-  the output fails, instead of leaving the child to the reclaimer.
+  where it used to return its tags. Without a cap nothing changes. A path load
+  also closes its stream when decoding the output fails, instead of leaving the
+  child to the reclaimer.
+- `DockerClient(max_captured_output_bytes=...)` now also caps the stderr that a
+  failed lazy `image.save()` reads for its exception. A descendant of the failed
+  CLI that kept writing stderr made that read grow without limit. With a cap the
+  read stops one byte past the smaller of the cap and `max_response_bytes`, in
+  the blocking read and the nonblocking drain alike, and never asks the pipe for
+  more than 64 KiB at a time. That byte kills the CLI, including its process
+  group where it has one, and raises `ObservationLimitError` with reason
+  `response`, the limit and the limit plus one, before `NoSuchImage` or
+  `DockerException` can be chosen; stderr that fits
+  keeps both. Telemetry records one `limit` completion with stop reason
+  `response` and `stderr_bytes` of the limit plus one. A failed save whose
+  stderr passes a configured cap now raises that where it used to raise the
+  CLI's own error. The archive bytes `save()` yields are never capped, nothing
+  changes without a cap, and `max_total_archive_stderr_bytes` still bounds that
+  stderr by its own allowance.
 - `import pywhales` loads 2 modules where it loaded 99: no command-group
   wrapper, resource model or `pywhales.inventory`. Public names import their
   module on first access, the shared `docker` client is built on first read,
@@ -62,10 +77,14 @@
 
 ### Documentation
 
-- Updated the consumer skill for the collected-log and image-load output caps
-  and lazy package loading. It no longer says `stream_buffer_bytes` bounds log
-  text collected into a string, or that retained load stdout needs its own
-  limit.
+- Updated the consumer skill for the collected-log, image-load and failed-save
+  output caps and lazy package loading. It no longer says `stream_buffer_bytes`
+  bounds log text collected into a string, that retained load stdout needs its
+  own limit, or that `save()` is never capped.
+- Corrected the telemetry guide, which still described schema 8. It now covers
+  schema 11: `stop_reason` and its closed values, the `owner_demand_full`
+  admission outcome, `limit` for stream buffer errors, and
+  `BoundedExporter.stop_reason_counts`.
 
 ## 1.4.2
 
