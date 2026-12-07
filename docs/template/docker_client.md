@@ -113,15 +113,19 @@ environment transport is unchanged.
 `DockerClient(max_captured_output_bytes=1_048_576)` caps the combined stdout and
 stderr that one captured CLI launch may produce outside an `observation()` scope.
 It also caps the text that non-streamed `logs()` collects for containers, services,
-tasks and Compose projects, counted over the raw bytes as they are read, so one
-unterminated line can't outgrow it. The default `None` leaves both unbounded. When
-a launch exceeds the cap, PyWhales kills and reaps the local CLI without waiting to
-drain it and raises `ObservationLimitError` with reason `response` and the cap as
-its limit; telemetry records one `limit` completion with stop reason `response`.
+tasks and Compose projects and the output that `image.load()` reads, counted over the
+raw bytes as they are read, so one unterminated line can't outgrow it. A path load
+counts stdout and stderr; byte input counts stdout, because its stderr is inherited or
+bounded by `max_total_archive_stderr_bytes`. The default `None` leaves all of it
+unbounded. When a launch exceeds the cap, PyWhales kills and reaps the local CLI
+without waiting to drain it and raises `ObservationLimitError` with reason
+`response` and the cap as its limit; telemetry records one `limit` completion with
+stop reason `response`.
 Inside an observation scope, the smaller of the cap and the policy's
-`max_response_bytes` applies; without a cap, collected logs stay outside that scope
-limit. The cap doesn't limit `stream=True` logs, other streams or archives, bound
-memory beyond the collected output, or stop work the daemon already started.
+`max_response_bytes` applies; without a cap, collected logs and load output stay outside
+that scope limit. The cap doesn't limit `stream=True` logs, other streams, archive
+payloads, bound memory beyond the collected output, or stop work the daemon already
+started.
 
 ## Sub-commands
 

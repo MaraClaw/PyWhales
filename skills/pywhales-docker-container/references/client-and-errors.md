@@ -168,9 +168,10 @@ happens, depends on the call. See
 `DockerClient(max_captured_output_bytes=...)` caps the combined captured stdout
 and stderr of each local CLI launch that runs outside an `observation()` scope.
 It also caps the text that non-streamed `logs()` collects for containers,
-services, tasks and Compose projects. The default `None` keeps today's
-behavior. A supplied value must be a positive integer, never a bool; anything
-else raises a value-free `ValueError` at construction.
+services, tasks and Compose projects, and the output `image.load()` reads. The
+default `None` keeps today's behavior. A supplied value must be a positive
+integer, never a bool; anything else raises a value-free `ValueError` at
+construction.
 
 ```python
 from pywhales import DockerClient
@@ -190,9 +191,9 @@ launches. Inside an `observation()` scope the smaller of this cap and the scope'
 records one `limit` completion with stop reason `response`, as described in
 [Telemetry and admission](telemetry-and-admission.md).
 
-This bounds captured output and collected log text only. `logs(stream=True)`,
-other streams and archive reads keep their own buffers and observation limits,
-and it isn't a total-memory cap.
+This bounds captured output, collected log text and image load output only.
+`logs(stream=True)`, other streams and archive payloads keep their own buffers
+and observation limits, and it isn't a total-memory cap.
 
 Collected logs count the raw bytes as they are read, so one unterminated line
 can't outgrow the cap, and `logs(follow=True)` stops at the cap instead of waiting
@@ -202,6 +203,13 @@ unbounded even inside a scope that sets `max_response_bytes`, so cap the client
 or use `stream=True` and stop reading when you have enough. `stream_buffer_bytes`
 doesn't bound collected text either; see
 [Bound stream buffering](containers-and-output.md#bound-stream-buffering).
+
+`image.load()` follows the same rules. A path load counts stdout and stderr; a
+byte or iterator load counts stdout only, in the default and in the diagnostic
+reader mode, because its stderr is inherited or has its own
+`max_total_archive_stderr_bytes`. The limit is fixed when the load launches,
+before any input is read. `save()` is never capped. See
+[Bound archive uploads](registry-and-archives.md#bound-archive-uploads).
 
 ## Bound Post-Exit Draining
 

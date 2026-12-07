@@ -307,9 +307,10 @@ Look for `completion_services: tuple[str, ...] = ()` on `capture_compose`, and
 - `max_captured_output_bytes: int | None = None` on `DockerClient` and as a
   `ClientConfig` field, and `strict_interpolation_environment: bool = False` on both.
   A signature proves the keyword exists, not behavior: the cap applies to
-  captured output outside `observation()` and to the text non-streamed `logs()`
-  collect, overflowing with `ObservationLimitError` reason `response`, and the
-  strict flag affects only `stack.deploy()` and `buildx.bake()` overlays. See
+  captured output outside `observation()`, to the text non-streamed `logs()`
+  collect and to the output `image.load()` reads, overflowing with
+  `ObservationLimitError` reason `response`, and the strict flag affects only
+  `stack.deploy()` and `buildx.bake()` overlays. See
   [Cap captured output](client-and-errors.md#cap-captured-output).
 - `post_exit_drain_idle_timeout: float | None = None` and
   `stream_stderr_retention_bytes: int | None = None` on `DockerClient`, as the
