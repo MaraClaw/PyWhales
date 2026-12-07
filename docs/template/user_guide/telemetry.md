@@ -27,9 +27,9 @@ from that client retain the policy through ordinary list composition, shallow
 copy, and deep copy. A supplied `client_config` takes precedence over constructor
 settings, including `telemetry_observer`.
 
-## Version 8 schema and confidentiality
+## Schema and confidentiality
 
-The vocabulary is closed. `schema_version` is `8` for every record kind; execution
+The vocabulary is closed. `schema_version` is `11` for every record kind; execution
 `phase` is `launch`,
 `completion`, or `refusal`; `family` is `captured`, `stream`, `archive_load`, or
 `archive_save`. Family describes the shared execution path, not an operation
@@ -41,11 +41,13 @@ family. `image.save()`'s archive path returns a lazy generator; if it's
 discarded unconsumed, its body never runs and no launch or completion record is
 emitted at all. Completion `outcome` is exactly one of `success`, `failure`,
 `timeout`, `closed`, `cancelled`, or `limit`. `cancelled` is an
-`ObservationCancelled` and `limit` is an `ObservationLimitError` raised after the
-launch record, including a `max_total_stream_bytes` overflow and an operating
-system `native_argv` refusal. Both are scopes stopped on purpose, so dashboards
-can chart them apart from `failure`. `ObservationTimeout` and `DockerTimeout`
-remain `timeout`, and `KeyboardInterrupt` remains `failure`.
+`ObservationCancelled`, and `limit` is an `ObservationLimitError` or a
+`StreamBufferLimitError` raised after the launch record, including a
+`max_total_stream_bytes` overflow, an operating system `native_argv` refusal and
+a stream record or retained stderr history over `buffer_bytes`. These are bounds
+or scopes stopped on purpose, so dashboards can chart them apart from `failure`.
+`ObservationTimeout` and `DockerTimeout` remain `timeout`, and
+`KeyboardInterrupt` and a builtin `BufferError` remain `failure`.
 Each launch attempt has an opaque random `attempt_id`, shared with its completion;
 it carries no command, endpoint, credential, PID, or remote-operation meaning.
 
@@ -59,11 +61,13 @@ leak its own data from its callback or sink; PyWhales doesn't sanitize their cod
 Observed `AdmissionOwner` requests emit exactly one `AdmissionDecisionRecord`
 when activated, with phase `admission`, an opaque `admission_id`, nonnegative
 activation-to-decision `duration_seconds`, and a closed outcome: `granted`,
-`busy`, `queue_full`, `pending_demand_full`, `owner_pending_demand_full`, `closed`,
-`queue_timeout`, `cancelled`, or `failed`. `pending_demand_full` means the class's
-queued-demand limit refused the request; `owner_pending_demand_full` means the
-shared owner limit refused it, and `queue_full` refers to its request-count limit. None
-retains or invokes the refused work. Decisions include no queue names, endpoint
+`busy`, `queue_full`, `pending_demand_full`, `owner_pending_demand_full`,
+`owner_demand_full`, `closed`, `queue_timeout`, `cancelled`, or `failed`.
+`pending_demand_full` means the class's queued-demand limit refused the request;
+`owner_pending_demand_full` means the shared owner limit refused it,
+`owner_demand_full` means the owner's active declared-demand limit refused it, and
+`queue_full` refers to its request-count limit. None retains or invokes the
+refused work. Decisions include no queue names, endpoint
 aliases, demand values, callables or exception text. Callbacks run outside owner
 and stream locks; ordinary observer errors do not change the admission result.
 An unobserved owner creates no telemetry IDs or telemetry clock reads.
@@ -71,18 +75,22 @@ An unobserved owner creates no telemetry IDs or telemetry clock reads.
 A grant describes acquisition, not subsequent operation success. Launch and
 refusal records can correlate to the innermost observed admission ID; completion
 records correlate through their launch attempt ID. Dormant cancellation emits
-no decision. Schema 8 extends the admission outcome vocabulary; consumers of
-schema 7 must update their closed-outcome handling before accepting schema 8.
+no decision. Schemas 8 through 11 added admission outcomes, the completion and
+refusal `stop_reason`, and the `limit` outcome for stream buffer errors.
+Consumers of an older schema must update their closed handling before accepting
+schema 11.
 
 Launch is emitted immediately before an attempted local spawn, after shared
 preflight validation. It does not prove that spawn succeeded. A spawn failure has
 a failure completion with unavailable byte counts, except an operating system
 argument-size refusal inside an observation, which completes as `limit`.
-An observation cancellation, deadline or argv/environment limit rejected by the
-launch preflight emits exactly one `RefusalRecord` with outcome `cancelled`,
+An observation cancellation, deadline or limit (such as argv, environment, launch
+attempts or concurrent children) rejected by the launch preflight emits exactly
+one `RefusalRecord` with outcome `cancelled`,
 `timeout` or `limit`, instead of a launch/completion pair. It has an opaque
-`attempt_id` and optional innermost observed `admission_id`, but no duration,
-byte counts or return code. Launch records carry the same optional admission ID;
+`attempt_id`, an optional innermost observed `admission_id` and a `stop_reason`
+(below), but no duration, byte counts or return code. Launch records carry the
+same optional admission ID;
 completion records join their launch by attempt ID. Earlier argument validation
 and environment resolution failures do not emit a refusal. No observer means no
 telemetry IDs or clock reads. Lazy saves use the observer and observation active
@@ -102,10 +110,26 @@ Completion also includes `return_code`, the native status of the reaped local
 process, independent of `outcome`, or `None` when unavailable (including failed
 spawn). It does not describe daemon-side work.
 
+Completion and refusal records also have a keyword-only `stop_reason`, a closed
+`StopReason` from `pywhales.telemetry` that names the boundary behind a
+`timeout`, `cancelled` or `limit` outcome. It is `None` for success, closure and
+ordinary failure. A command deadline is `command_timeout`, an observation
+deadline `scope_timeout` and a set cancel token `cancelled`. An
+`ObservationLimitError` reports its reason when the vocabulary lists it (`nul`,
+`argv`, `environment`, `native_argv`, `native_environment`,
+`native_limit_unknown`, `native_string`, `native_total`, `response`,
+`total_response`, `total_stream`, `total_stdin`, `total_io`, `total_references`,
+`total_launch_attempts` or `concurrent_children`) and `other_limit` otherwise. A
+`StreamBufferLimitError` is `buffer_output_record` or `buffer_stderr_history`,
+by its category. The field never carries exception text or a limit value.
+
 Counts measure raw bytes captured or read from each local pipe, before decoding,
 newline removal, or application transforms. They include read bytes discarded by
 a stream close or a response, stream, or buffer limit, plus any bytes a background watchdog
 thread drains in a single final pass after killing an expired or closed child.
+A failed lazy `image.save()` also counts the stderr it reads after the CLI exited;
+under a client output cap that read stops one byte past the cap, or past the
+scope's smaller `max_response_bytes`, which an overflow reports as `stderr_bytes`.
 They can be partial on timeout, failure, or early closure and do not assert how
 much the child or remote workload wrote. A pipe that was read but produced no
 bytes reports `0`; inherited/uncaptured output or an unavailable capture reports
@@ -129,11 +153,11 @@ or explicitly close it when stopping early; a bare loop `break` leaves ownership
 with the caller and doesn't promise a completion record.
 
 Natural exhaustion with zero exit status is `success`. Natural nonzero exit,
-spawn failure, reader error, or a recorded output-size (`buffer_bytes`) error is
-`failure`. A recorded local or observation deadline is `timeout`. An observation
-cancel token is `cancelled`, and an exceeded `max_total_stream_bytes` is `limit`.
-Explicit closure before natural completion is `closed`, even when close wins a
-race against a pending natural nonzero exit.
+spawn failure, or a reader error is `failure`. A recorded local or observation
+deadline is `timeout`. An observation cancel token is `cancelled`, and an
+exceeded `max_total_stream_bytes` or a recorded output-size (`buffer_bytes`)
+error is `limit`. Explicit closure before natural completion is `closed`, even
+when close wins a race against a pending natural nonzero exit.
 
 One rule picks the outcome, at terminal delivery and in `close()` alike: it
 reports the error the stream delivers, which is a local deadline first, then a
@@ -161,6 +185,10 @@ The application must choose a positive integer `capacity` and the explicit
 record is discarded and `dropped` increases. Launch and completion records can
 be dropped independently, so exported pairs are not guaranteed. `queued` counts
 pending records; `export_errors` counts sink failures discarded without retry.
+`stop_reason_counts` returns a detached immutable mapping with every
+`StopReason`, zeros included. A completion or refusal offer with a `stop_reason`
+is counted before an overflow or shutdown drop, so dropped records still count,
+and exporting never recounts.
 
 ```python
 from pywhales import DockerClient
