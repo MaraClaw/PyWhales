@@ -208,7 +208,8 @@ after local CLI cleanup, without sending bytes beyond the budget. Uploads retain
 their launch-time accounts after scope exit. Output is accounted separately:
 direct archive stdout reads use `max_total_stream_bytes`, not the captured-response
 total. A client `max_captured_output_bytes` also bounds the output a load reads,
-stdout for byte input and stdout plus stderr for a path, and overflow raises
+stdout for byte input and stdout plus stderr for a path, and the stderr of a
+failed lazy save, never its archive bytes. Overflow raises
 `ObservationLimitError` with `reason="response"` (see
 [Cap captured output](client-and-errors.md#cap-captured-output)). Path-based
 `load("alpine.tar")` lets the CLI read the file itself, so it doesn't charge an
@@ -267,7 +268,8 @@ preserves its existing `NoSuchImage` classification and raw stderr. Overflow win
 before truncated stderr can select a Docker exception. Direct-archive stderr
 uses this separate allowance, including post-reap diagnostics, rather than
 stream or aggregate IO budgets. Unset allowances keep legacy inherited load
-stderr and post-exit save classification outside those totals. Archive payloads
+stderr and post-exit save classification outside those totals, though a client
+`max_captured_output_bytes` still bounds that save stderr. Archive payloads
 need their own limits. This allowance doesn't bound load stdout, which spends the
 stream and IO budgets above and, when set, the client's
 `max_captured_output_bytes`; it isn't a total-memory cap.
