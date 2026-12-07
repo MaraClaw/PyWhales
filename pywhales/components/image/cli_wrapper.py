@@ -1935,7 +1935,12 @@ class ImageCLI(DockerCLICaller):
         selected deadline (explicit `timeout`, otherwise the configured default)
         reaps the CLI while consumption is paused and is reported on resumption.
         Archive bytes have no progress-stream buffer budget; no daemon rollback
-        is guaranteed.
+        is guaranteed. The client's `max_captured_output_bytes` never limits them.
+        It limits the stderr read after a failed save: the first byte past it, or
+        past the active observation's lower `max_response_bytes`, raises
+        `ObservationLimitError` with reason `response` instead of the
+        `DockerException`. An observation with `max_total_archive_stderr_bytes`
+        bounds that stderr by its allowance instead.
 
         A lazy archive applies the observation active at its first iteration,
         not at this call: that launch checks cancellation and the argv and
@@ -1977,7 +1982,8 @@ class ImageCLI(DockerCLICaller):
             ObservationTimeout: The launch-time observation deadline passed first.
             ObservationCancelled: The launch-time observation token was set.
             ObservationLimitError: The observation active at first iteration
-                rejects the argv or environment, before the CLI starts.
+                rejects the argv or environment, before the CLI starts, or the
+                stderr of a failed save exceeds the client's output cap.
         """
         validate_timeout(timeout)
         image_list = [images] if isinstance(images, (str, Image)) else list(images)
@@ -2028,7 +2034,8 @@ class ImageCLI(DockerCLICaller):
             ObservationTimeout: The observation deadline captured at first
                 iteration passed before the archive was delivered.
             ObservationCancelled: A token of that observation was set.
-            ObservationLimitError: That observation rejects the argv or environment.
+            ObservationLimitError: That observation rejects the argv or environment,
+                or the stderr of a failed save exceeds the client's output cap.
         """
         policy, selected_timeout, command, environment, observation, reservation = (
             _prepare_archive_launch(full_cmd, timeout, "archive_save")
@@ -2067,7 +2074,9 @@ class ImageCLI(DockerCLICaller):
                     stderr = owner.diagnostics() if owner.concurrent else b""
                     if exit_code != 0:
                         if not owner.concurrent:
-                            stderr = owner.failure_stderr()
+                            stderr = owner.failure_stderr(
+                                policy.collected_output_limit(observation)
+                            )
                         if "No such image" in stderr.decode():
                             raise NoSuchImage(
                                 command,

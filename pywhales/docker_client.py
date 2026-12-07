@@ -325,9 +325,10 @@ class DockerClient(DockerCLICaller):
             max_captured_output_bytes: Positive cap on combined stdout and stderr
                 bytes per CLI launch, or `None` for no client cap. It bounds
                 captured output, the text collected by non-streamed container,
-                service, task and Compose `logs()`, and the output `image.load()`
-                reads, never `stream=True` logs. A tighter observation response
-                limit still applies.
+                service, task and Compose `logs()`, the output `image.load()`
+                reads and the stderr a failed `image.save()` reads, never
+                `stream=True` logs or archive payloads. A tighter observation
+                response limit still applies.
             post_exit_drain_idle_timeout: Positive finite seconds of idle pipe
                 draining after CLI exit. `None` keeps existing waits. A drain
                 stopped this way still reports the CLI's exit status.

@@ -481,12 +481,14 @@ def _archive_client(
     monkeypatch: pytest.MonkeyPatch,
     *,
     idle: float | None = None,
+    cap: int | None = None,
 ) -> DockerClient:
     """Return a client whose archive CLI runs ``code`` with the grandchild's pipes."""
     monkeypatch.setattr(cli_wrapper, "Popen", partial(Popen, pass_fds=grandchild.fds))
     client = DockerClient(
         client_call=[sys.executable, "-c", code, *grandchild.argv],
         post_exit_drain_idle_timeout=idle,
+        max_captured_output_bytes=cap,
     )
     monkeypatch.setattr(client.image, "inspect", lambda images: [])
     return client
@@ -767,6 +769,32 @@ def test_save_failure_stderr_read_is_bounded_while_only_stderr_stays_open(
         # Then it didn't block past the bound, and kept the stderr it could read.
         assert failure.value.return_code == 3
         assert failure.value.stderr == "boom\n"
+        grandchild.started()
+        grandchild.assert_gone()
+
+
+@pytest.mark.parametrize("idle", [None, _IDLE], ids=["blocking", "nonblocking"])
+def test_save_failure_stderr_overflow_does_not_wait_for_a_descendant_holding_stderr(
+    idle: float | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given a failing save over the client's output cap whose grandchild keeps
+        # stderr open, so no EOF is coming.
+        tail = "os.write(1, b'archive')\nos.write(2, b'e' * 65)\nos._exit(3)\n"
+        client = _archive_client(
+            _stderr_holder(tail), grandchild, monkeypatch, idle=idle, cap=64
+        )
+
+        # When the failure path reads one byte past the cap.
+        with pytest.raises(ObservationLimitError) as overflow:
+            _within(lambda: list(client.image.save("sample")))
+
+        # Then it stopped there and the group that held stderr is gone.
+        assert (overflow.value.reason, overflow.value.limit) == ("response", 64)
         grandchild.started()
         grandchild.assert_gone()
 
@@ -1171,9 +1199,9 @@ def test_wake_capable_scope_without_the_idle_bound_cancels_a_failure_stderr_read
     failure_stderr = ArchiveDeadline.failure_stderr
     wait_ready = _archive_deadline.wait_ready
 
-    def entering(owner: ArchiveDeadline) -> bytes:
+    def entering(owner: ArchiveDeadline, limit: int | None = None) -> bytes:
         entered.set()
-        return failure_stderr(owner)
+        return failure_stderr(owner, limit)
 
     def record(
         fd: int,

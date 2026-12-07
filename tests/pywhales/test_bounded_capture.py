@@ -2131,7 +2131,7 @@ def test_archive_owner_cuts_every_read_by_the_bytes_already_counted() -> None:
     assert_released(process)
 
 
-def test_archive_save_is_never_capped_by_the_client_cap() -> None:
+def test_archive_save_payload_is_never_capped_by_the_client_cap() -> None:
     client = DockerClient(
         client_call=[sys.executable, "-c", "import os; os.write(1, b'x' * 100)"],
         max_captured_output_bytes=5,
@@ -2139,6 +2139,134 @@ def test_archive_save_is_never_capped_by_the_client_cap() -> None:
 
     with patch.object(client.image, "inspect", return_value=[]):
         assert b"".join(client.image.save("sample")) == b"x" * 100
+
+
+SAVE_READS = ["plain", "timeout", "event-token", "idle", "cancel-token"]
+
+
+def failing_save_client(
+    stderr: bytes, cap: int | None, *, idle: float | None = None
+) -> DockerClient:
+    code = f"import os; os.write(1, b'archive'); os.write(2, {stderr!r}); os._exit(3)"
+    return DockerClient(
+        client_call=[sys.executable, "-c", code],
+        max_captured_output_bytes=cap,
+        post_exit_drain_idle_timeout=idle,
+    )
+
+
+def enter_save_read(stack: ExitStack, variant: str) -> float | None:
+    """Enter the scope that picks how a failed save's stderr is read."""
+    if variant == "event-token":
+        stack.enter_context(observation(policy(), cancel=Event()))
+    elif variant == "cancel-token":
+        stack.enter_context(observation(policy(), cancel=CancelToken()))
+    return 30 if variant == "timeout" else None
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("variant", SAVE_READS)
+@pytest.mark.parametrize(("size", "fits"), [(64, True), (65, False), (5000, False)])
+def test_failed_archive_save_stderr_passes_the_client_cap_by_exactly_one_byte(
+    variant: str, size: int, fits: bool, children: list[subprocess.Popen[bytes]]
+) -> None:
+    idle = 5.0 if variant == "idle" else None
+    client = failing_save_client(b"e" * size, 64, idle=idle)
+
+    with ExitStack() as stack, patch.object(client.image, "inspect", return_value=[]):
+        timeout = enter_save_read(stack, variant)
+        if fits:
+            with pytest.raises(DockerException) as failed:
+                list(client.image.save("sample", timeout=timeout))
+            assert (failed.value.return_code, failed.value.stderr) == (3, "e" * size)
+        else:
+            with pytest.raises(ObservationLimitError) as overflow:
+                list(client.image.save("sample", timeout=timeout))
+            assert (
+                overflow.value.reason,
+                overflow.value.limit,
+                overflow.value.measured,
+            ) == ("response", 64, 65)
+
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("idle", [None, 5.0], ids=["blocking", "nonblocking"])
+def test_failed_archive_save_stderr_reads_are_not_sized_by_a_huge_cap(
+    idle: float | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sizes: list[int] = []
+    read = os.read
+
+    def sized(fd: int, size: int) -> bytes:
+        sizes.append(size)
+        return read(fd, size)
+
+    client = failing_save_client(b"boom\n", 2**62, idle=idle)
+    monkeypatch.setattr(os, "read", sized)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        pytest.raises(DockerException) as failed,
+    ):
+        list(client.image.save("sample"))
+
+    assert failed.value.stderr == "boom\n"
+    assert max(sizes) <= 65536
+
+
+def test_failed_archive_save_without_a_client_cap_keeps_the_whole_stderr() -> None:
+    client = failing_save_client(b"e" * 5000, None)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(policy(8)),
+        pytest.raises(DockerException) as failed,
+    ):
+        list(client.image.save("sample"))
+
+    assert failed.value.stderr == "e" * 5000
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize(
+    ("cap", "scope_limit", "effective"), [(64, 8, 8), (5, 1024, 5)]
+)
+def test_failed_archive_save_stderr_stops_at_the_tighter_of_the_cap_and_the_scope_limit(
+    cap: int, scope_limit: int, effective: int
+) -> None:
+    client = failing_save_client(b"e" * 5000, cap)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(policy(scope_limit)),
+        pytest.raises(ObservationLimitError) as overflow,
+    ):
+        list(client.image.save("sample"))
+
+    assert (overflow.value.reason, overflow.value.limit, overflow.value.measured) == (
+        "response",
+        effective,
+        effective + 1,
+    )
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize(
+    ("excess", "error"), [(0, NoSuchImage), (1, ObservationLimitError)]
+)
+def test_failed_archive_save_reports_no_such_image_only_within_the_client_cap(
+    excess: int, error: type[Exception]
+) -> None:
+    message = b"Error response from daemon: No such image: sample"
+    client = failing_save_client(message, len(message) - excess)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        pytest.raises(error),
+    ):
+        list(client.image.save("sample"))
 
 
 @pytest.mark.usefixtures("owned_threads_end")
@@ -2347,6 +2475,20 @@ def test_archive_diagnostics_exact_eof_or_one_detection_byte_after_exit(
     assert owner.stderr == b"e" * 4
     assert not owner.thread.is_alive() and all(not t.is_alive() for t in owner._readers)
     assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_failed_archive_save_diagnostic_allowance_replaces_the_client_cap() -> None:
+    client = failing_save_client(b"e" * 100, 8)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(diagnostic_policy(1024)),
+        pytest.raises(DockerException) as failed,
+    ):
+        list(client.image.save("sample"))
+
+    assert (failed.value.return_code, failed.value.stderr) == (3, "e" * 100)
 
 
 @pytest.mark.usefixtures("owned_threads_end")
