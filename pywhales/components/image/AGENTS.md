@@ -111,13 +111,22 @@
   allowed by the diagnostic allowance, and bytes still buffered in the pipes stay readable. Only waiting counts. With enabled
   diagnostics the watcher abandons once every open drain waits, so a paused save consumer is never idle, and a stdin write is
   never bounded. The command deadline still ends at natural exit; a scope stop or cancellation wins over the bound.
-- A legacy lazy save that fails reads its stderr through `ArchiveDeadline.failure_stderr()`. It uses nonblocking reads when
+- A legacy lazy save that fails reads its stderr through `ArchiveDeadline.failure_stderr(limit)`. It uses nonblocking reads when
   the idle bound or push cancellation applies, so a descendant holding stderr can't hold the error back after a stop.
-  Otherwise it keeps the original blocking read.
+  Otherwise it reads blocking, to EOF or to the limit. `limit` is `policy.collected_output_limit(observation)`: with a client
+  cap the smaller of the cap and an active scope's `max_response_bytes`, and without a cap `None`, which keeps the whole stderr.
+  Each read asks for `min(64 KiB, limit + 1 - taken)`, and the first excess byte kills the launch, including its process group
+  where it has one, so a descendant in that group ends too, and raises `ObservationLimitError("response", limit, limit + 1)`
+  directly: the leader already exited, so `_exceed()` and the watchdog aren't involved and `stderr_bytes` is exactly `limit + 1`.
+  The overflow wins over `NoSuchImage` and `DockerException`; stderr that fits keeps both. With `max_total_archive_stderr_bytes`
+  the diagnostic reader replaces this read, and the allowance bounds stderr instead. The watchdog's final drain after a kill
+  isn't capped: it reads what the pipes held when the kill landed, about one pipe capacity each in measurements, and only a
+  writer the kill missed could add to that: one that escaped the group or, when stdin is a terminal and the launch has no group
+  of its own, any descendant of the CLI. The drain races such a writer, so that figure is a measurement, not a guarantee.
 - A scope whose tokens are all `CancelToken`s adds no 50 ms `CANCEL_CHECK` timer to archive waits: the watcher and each caller
   wait sign up for the tokens only for the length of the wait, setting one only signals, and the owner stops through its usual
   path. One plain `Event` among the tokens keeps the polling for the whole owner. Windows keeps its pipe slices.
-- Direct byte-input loads and lazy saves share enclosing `max_total_io_bytes` accounts with captured/stream output and managed stdin, including copied contexts and after scope exit. Charge output reads and accepted upload writes atomically; exact EOF succeeds, output may read one detection byte, and source limits win ties. Legacy cleanup drains and post-exit stderr accounting stay outside the total, preserving `NoSuchImage`; enabled diagnostic stderr uses its separate allowance below. Filename payloads and direct caller stdin writes are excluded; see [the runtime guide](../../AGENTS.md#observation-and-subprocesses).
+- Direct byte-input loads and lazy saves share enclosing `max_total_io_bytes` accounts with captured/stream output and managed stdin, including copied contexts and after scope exit. Charge output reads and accepted upload writes atomically; exact EOF succeeds, output may read one detection byte, and source limits win ties. Legacy cleanup drains and post-exit stderr accounting stay outside the total, preserving `NoSuchImage` unless a client cap overflows; enabled diagnostic stderr uses its separate allowance below. Filename payloads and direct caller stdin writes are excluded; see [the runtime guide](../../AGENTS.md#observation-and-subprocesses).
 - `InspectionPolicy.max_total_archive_stderr_bytes` opts direct byte/iterator load and lazy save into independent diagnostic readers. Load captures stderr and drains stdout concurrently with upload; save drains stderr while stdout consumption is paused. Nested/copied accounts charge actual stderr reads, including post-reap, separately from stream/aggregate I/O budgets. A positive exact integer is required, never bool; `None` preserves legacy behavior unless an outer scope supplies a bound. Lazy save selects the allowance at first iteration and retains it after scope exit.
 - Exact diagnostic EOF succeeds; one shared detection byte triggers `ObservationLimitError("total_archive_stderr")`, with no later diagnostic read or retention of that byte. Cleanup reaps the local child, closes pipes and joins workers. Overflow precedes classifying truncated stderr; below the bound load keeps raw stderr on `DockerException`, and save preserves `NoSuchImage` and its raw stderr. Telemetry uses `limit`/`other_limit`, with no new schema field or reason. This doesn't interrupt caller iterator code, roll back daemon work, or impose a payload/total-memory cap; filename paths keep their existing execution families and budgets.
 - With a client `max_captured_output_bytes`, `load()` bounds the output it reads. A path load passes `cap_output=True` to
@@ -127,7 +136,7 @@
   stdout only, in the legacy and the diagnostic (concurrent) readers alike; stderr stays inherited or under its own allowance.
   Both forms stop one byte past the smaller of the cap and an active scope's `max_response_bytes` with `ObservationLimitError`
   (reason `response`) after the CLI is killed and reaped, charge no total-response account, and without a cap change nothing, even
-  inside a scope. `save()` is never capped: its payload goes to the caller, not into memory.
+  inside a scope. A lazy `save()` never caps its payload, which goes to the caller, not into memory; only the stderr of a failed save is bounded (above).
 - Path-based `load()` uses the general stream budget, not the pull/push override.
   Direct archive load/save subprocesses snapshot `raw_diagnostics` before launch for failure rendering;
   preserve archive payloads, exception classes, and raw attributes. Don't promise archive memory bounds.
@@ -161,6 +170,7 @@
   no pipe or Event timer, with a plain token keeping the bounded check.
 - `test_bounded_capture.py` also covers aggregate I/O exact fits, detection bytes, partial uploads, retained scopes, source precedence, uncharged drains/stderr and contention across four execution families. `test_telemetry_stop_runtime.py` covers command/scope deadline reasons for both direct archive families.
 - The load output cap sits beside the detection-byte cases in `test_bounded_capture.py`: exact fit and one byte over with no deadline, a deadline, a response-only scope and diagnostic readers, the smaller of cap and scope limit, response-wins ties, the launch-time snapshot, and an owner test whose child waits on stdin between two reads. `components/test_image.py` has the path-load cases and the decode release; `test_telemetry_archive_lifecycle.py` the `limit`/`response` completion.
+- The failed-save stderr cap is in `test_bounded_capture.py` too: exact fit, one byte over and far over across the plain, deadline, plain-`Event` scope, idle-bound and `CancelToken` scope read paths, a huge cap that must not size a read, the smaller of cap and scope limit, no cap, and `NoSuchImage` only while stderr fits. `test_telemetry_archive_waits.py` has the descendant that keeps stderr open, and `test_telemetry_archive_lifecycle.py` the `limit`/`response` completion with `stderr_bytes` of `limit + 1`.
 - Diagnostic allowance cases in `tests/pywhales/test_inventory_types.py`, `test_observation.py`, `test_bounded_capture.py`, `test_telemetry_archive_lifecycle.py`, and `components/test_image.py` cover validation, nested/copied atomic reads, exact EOF/post-reap overflow, noisy upload/paused-save progress, retained scopes, raw failures and worker cleanup. `test_telemetry_stop_reasons.py` keeps `total_archive_stderr` mapped to `other_limit`.
 - Copy forwarding uses `test_copy_from_pull` and `test_copy_to_pull`; archive integration includes `test_save_load`
   and `test_save_iterator_bytes`. Read fixtures before choosing daemon-free selections.
