@@ -182,9 +182,14 @@ The per-command reference limit bounds each inspect batch; aggregate reference
 accounting counts all requested occurrences, including duplicates, in one
 inventory/bulk-reload call. The response limit counts combined raw stdout/stderr bytes per
 invocation. A client built with `DockerClient(max_captured_output_bytes=...)`
-also caps captured output outside a scope; inside one, the smaller of that cap
-and `max_response_bytes` applies, and both overflows raise `ObservationLimitError`
-with reason `response` (the cap or the scope limit as its limit). The existing
+also caps captured output outside a scope, the text non-streamed `logs()`
+collect, the output `image.load()` reads and the stderr a failed `image.save()`
+reads; inside a scope, the smaller of that
+cap and `max_response_bytes`
+applies, and both overflows raise `ObservationLimitError` with reason `response`
+(the cap or the scope limit as its limit). Collected logs, load output and a
+failed save's stderr never charge `max_total_response_bytes`, and without a
+client cap they stay outside the scope's response limits. The existing
 `total_response`, `total_stream` and `total_io` precedence is unchanged. See
 [Cap captured output](client-and-errors.md#cap-captured-output). Exceeding a limit raises `ObservationLimitError`; an expired
 deadline raises `ObservationTimeout`; a set `cancel` event raises

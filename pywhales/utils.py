@@ -943,6 +943,7 @@ def _start_process(
     timeout: float | None = None,
     buffer_bytes: int | BufferDefault | None = DEFAULT_BUFFER,
     workload_status: bool = False,
+    cap_output: bool = False,
 ) -> ProcessStream:
     """Launch a process immediately with owned readers and a deadline watchdog.
 
@@ -958,6 +959,10 @@ def _start_process(
         buffer_bytes: Positive byte budget. Omission inherits the current client
             budget; explicit ``None`` is unbounded even if the client has a limit.
         workload_status: Mark a launch whose exit status belongs to the workload.
+        cap_output: Limit the combined raw stdout and stderr bytes the readers
+            pull to the launch's snapshotted ``max_captured_output_bytes``, or to
+            the smaller of that cap and an active observation's
+            ``max_response_bytes``. Without a client cap, nothing is limited.
 
     Returns:
         An already-running owned stream of ``(source, bytes)`` records. Its
@@ -1000,6 +1005,8 @@ def _start_process(
         subprocess_env = resolve_environment(
             policy.environment, env, frozen=policy.frozen_environment
         )
+
+    response_limit = policy.collected_output_limit(observation) if cap_output else None
 
     telemetry = ExecutionTelemetry(policy.telemetry_observer, "stream")
     args: list[str] | None = None
@@ -1046,6 +1053,7 @@ def _start_process(
             reservation=reservation,
             post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
             stream_stderr_retention_bytes=policy.stream_stderr_retention_bytes,
+            response_limit=response_limit,
         )
     except BaseException as error:
         if process is not None:
@@ -1065,6 +1073,7 @@ def stream_stdout_and_stderr(
     timeout: float | None = None,
     buffer_bytes: int | BufferDefault | None = DEFAULT_BUFFER,
     workload_status: bool = False,
+    cap_output: bool = False,
 ) -> ProcessStream:
     """Launch a subprocess and return its owned stdout/stderr record stream.
 
@@ -1083,11 +1092,22 @@ def stream_stdout_and_stderr(
     scope ends first, the local CLI is killed and reaped and iteration raises
     ``ObservationTimeout`` or ``ObservationCancelled``; a per-call ``timeout``
     that is strictly earlier than the scope deadline still raises
-    ``DockerTimeout``. Response-byte accounting does not cover stream payloads,
-    but the scope's ``max_total_stream_bytes`` does: stdout and stderr bytes are
-    charged as the pipe readers pull them, and the first read that overflows any
-    enclosing account kills and reaps the local CLI, then raises
-    ``ObservationLimitError`` with reason ``total_stream`` once.
+    ``DockerTimeout``. Response-byte accounting does not cover stream payloads
+    unless ``cap_output`` is set, but the scope's ``max_total_stream_bytes`` does:
+    stdout and stderr bytes are charged as the pipe readers pull them, and the
+    first read that overflows any enclosing account kills and reaps the local
+    CLI, then raises ``ObservationLimitError`` with reason ``total_stream`` once.
+
+    A caller that collects the whole stream into one value sets ``cap_output``.
+    With a client ``max_captured_output_bytes`` snapshotted at launch, the readers
+    count the combined raw stdout and stderr bytes against it before any record
+    is assembled, so one unterminated record can't outgrow it. Inside an
+    observation the smaller of that cap and its ``max_response_bytes`` applies,
+    and the scope's total response accounts aren't charged. The first read past
+    the limit by one byte kills and reaps the local CLI and raises
+    ``ObservationLimitError`` with reason ``response``, the limit and the limit
+    plus one, once. Without a cap nothing changes. A same-read tie goes to the
+    response limit over the scope's stream and aggregate I/O budgets.
 
     Args:
         full_cmd: Executable and arguments; an originating policy carrier is
@@ -1105,6 +1125,9 @@ def stream_stdout_and_stderr(
             than one total-memory cap. Producers wait for queue capacity without
             dropping output; oversized records or stderr history fail iteration.
         workload_status: Mark a launch whose exit status belongs to the workload.
+        cap_output: Apply the launch's ``max_captured_output_bytes`` snapshot, and
+            an active observation's tighter ``max_response_bytes``, to the combined
+            stdout and stderr bytes read. Defaults to no response limit.
 
     Returns:
         An owned ProcessStream yielding ``(source, payload)`` pairs labelled
@@ -1117,8 +1140,8 @@ def stream_stdout_and_stderr(
             booleans are rejected.
         OSError: If process launch fails. Later read errors, BufferError,
             DockerException, DockerTimeout, ObservationTimeout,
-            ObservationCancelled, and a ``total_stream`` ObservationLimitError
-            are delivered by the stream.
+            ObservationCancelled, and a ``total_stream`` or, with ``cap_output``,
+            ``response`` ObservationLimitError are delivered by the stream.
         ObservationCancelled: Before launch if an active observation was cancelled.
         ObservationTimeout: Before launch if an active observation has expired.
         ObservationLimitError: Before launch if an active observation rejects the
@@ -1132,6 +1155,7 @@ def stream_stdout_and_stderr(
         timeout=timeout,
         buffer_bytes=buffer_bytes,
         workload_status=workload_status,
+        cap_output=cap_output,
     )
 
 

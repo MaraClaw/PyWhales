@@ -569,6 +569,98 @@ def test_stream_budget_wins_a_same_read_tie_with_the_aggregate() -> None:
     assert_reaped(stream)
 
 
+def capped_stream(
+    cap: int | None, code: str, *, pipe_stdin: bool = False
+) -> ProcessStream:
+    config = ClientConfig(client_call=[sys.executable], max_captured_output_bytes=cap)
+    return stream_stdout_and_stderr(
+        [*config.docker_cmd, "-c", code], pipe_stdin=pipe_stdin, cap_output=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("cap", "scope_limit", "effective"), [(8, 5, 5), (5, 1024, 5), (1024, 8, 8)]
+)
+def test_capped_stream_stops_one_byte_past_the_tighter_of_the_cap_and_the_scope_limit(
+    cap: int, scope_limit: int, effective: int
+) -> None:
+    policy = replace(
+        BASE, max_response_bytes=scope_limit, max_total_stream_bytes=10_000
+    )
+    with observation(policy) as state:
+        stream = capped_stream(cap, STALLED_FLOOD)
+    with stream, pytest.raises(ObservationLimitError) as failure:
+        list(stream)
+
+    assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+        "response",
+        effective,
+        effective + 1,
+    )
+    assert_reaped(stream)
+    # The 100-byte burst is read only up to the first excess byte.
+    assert [account.consumed for account in state.stream_accounts] == [effective + 1]
+
+
+def test_capped_stream_cuts_every_read_by_the_bytes_already_counted() -> None:
+    gated = (
+        "import os, sys; os.write(1, b'abc\\n'); "
+        "sys.stdin.buffer.read(1); os.write(1, b'x' * 100)"
+    )
+    with observation(replace(BASE, max_total_stream_bytes=10_000)) as state:
+        stream = capped_stream(8, gated, pipe_stdin=True)
+    with stream:
+        assert next(stream) == ("stdout", b"abc\n")
+        assert stream.stdin is not None
+        stream.stdin.write(b"go\n")
+        stream.stdin.flush()
+        with pytest.raises(ObservationLimitError) as failure:
+            next(stream)
+
+    assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+        "response",
+        8,
+        9,
+    )
+    assert_reaped(stream)
+    # The second read asks for the 5 bytes the cap still allows, not for 9.
+    assert [account.consumed for account in state.stream_accounts] == [9]
+
+
+@pytest.mark.parametrize(
+    "bounds", [{"max_total_stream_bytes": 5}, {"max_total_io_bytes": 5}]
+)
+def test_capped_stream_response_limit_wins_a_same_read_tie_with_scope_budgets(
+    bounds: dict[str, int],
+) -> None:
+    with observation(replace(BASE, **bounds)) as state:
+        stream = capped_stream(5, STALLED_FLOOD)
+    with stream, pytest.raises(ObservationLimitError) as failure:
+        list(stream)
+
+    assert (failure.value.reason, failure.value.limit) == ("response", 5)
+    assert_reaped(stream)
+    assert [
+        account.consumed for account in (*state.stream_accounts, *state.io_accounts)
+    ] == [6]
+
+
+def test_capped_stream_is_never_charged_to_the_total_response_budget() -> None:
+    with observation(replace(BASE, max_total_response_bytes=1)) as state:
+        stream = capped_stream(1024, "print('x'*20)")
+        with stream:
+            assert list(stream) == [("stdout", b"x" * 20 + b"\n")]
+
+    assert state.response_accounts[0].consumed == 0
+
+
+def test_stream_without_a_client_cap_stays_outside_the_scope_response_limit() -> None:
+    with observation(replace(BASE, max_response_bytes=5)):
+        stream = capped_stream(None, "print('x'*20)")
+        with stream:
+            assert list(stream) == [("stdout", b"x" * 20 + b"\n")]
+
+
 @pytest.mark.parametrize(("outer", "inner", "effective"), [(100, 5, 5), (10, 100, 10)])
 def test_nested_aggregate_scopes_charge_every_enclosing_account_and_never_widen(
     outer: int, inner: int, effective: int

@@ -366,7 +366,7 @@ root exports none of them.
 | `docker.execute(container, [...])` | `str` containing stdout |
 | `docker.execute(container, [...], detach=True)` | `None` |
 | `docker.execute(container, [...], stream=True)` | Owned `ProcessStream` yielding `(source, bytes)` |
-| `docker.logs(container)` | `str` assembled from stdout/stderr log chunks |
+| `docker.logs(container)` | `str` assembled from stdout/stderr log chunks, bounded by the client's `max_captured_output_bytes` when set |
 | `docker.logs(container, stream=True)` | Owned `ProcessStream` yielding `(source, bytes)` |
 | `docker.start(container)` | `None` |
 | `docker.start(container, attach=True)` | `str` containing captured stdout |
@@ -480,7 +480,11 @@ after an ambiguous timeout.
 ## Bound Stream Buffering
 
 Set `DockerClient(stream_buffer_bytes=1_048_576)` to bound buffered output at
-shared process-stream boundaries, including logs collected into text. The
+shared process-stream boundaries, including while logs are collected into text.
+The bound covers queued records, one unfinished record and stderr history, not
+the text a collecting call assembles: cap that with
+`DockerClient(max_captured_output_bytes=...)`, which also applies to non-streamed
+logs (see [Cap captured output](client-and-errors.md#cap-captured-output)). The
 default `None` is unbounded; a bound must be a positive integer, not a boolean.
 This is a client option, not a `run(..., buffer_bytes=...)` argument.
 

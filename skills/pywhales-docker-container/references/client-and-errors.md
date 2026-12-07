@@ -12,6 +12,13 @@ version` or `docker buildx version` only when that plugin is needed. A successfu
 Python import or client construction doesn't test any of these prerequisites;
 CLI lookup is deferred until a command needs it.
 
+Importing is cheap, too. `import pywhales` loads no command group, resource model
+or inventory code: a public name imports its module on first access, `docker` is
+built on first read, and a client builds each command group, or an alias into one
+such as `run`, the first time it uses it. Modules that aren't public names, such
+as `pywhales.inventory` or `pywhales.exceptions`, need their own `import`
+statement, and an alias keeps the bound method it first resolved.
+
 ## Choose a Client
 
 ```python
@@ -160,7 +167,10 @@ happens, depends on the call. See
 
 `DockerClient(max_captured_output_bytes=...)` caps the combined captured stdout
 and stderr of each local CLI launch that runs outside an `observation()` scope.
-The default `None` keeps today's behavior. A supplied value must be a positive
+It also caps the text that non-streamed `logs()` collects for containers,
+services, tasks and Compose projects, the output `image.load()` reads, and the
+stderr a failed `image.save()` reads. The default `None` keeps today's behavior.
+A supplied value must be a positive
 integer, never a bool; anything else raises a value-free `ValueError` at
 construction.
 
@@ -182,8 +192,33 @@ launches. Inside an `observation()` scope the smaller of this cap and the scope'
 records one `limit` completion with stop reason `response`, as described in
 [Telemetry and admission](telemetry-and-admission.md).
 
-This bounds captured output only. Streams and archive reads keep their own
-buffers and observation limits, and it isn't a total-memory cap.
+This bounds captured output, collected log text, image load output and a failed
+save's stderr only. `logs(stream=True)`, other streams and archive payloads keep
+their own buffers and observation limits, and it isn't a total-memory cap.
+
+Collected logs count the raw bytes as they are read, so one unterminated line
+can't outgrow the cap, and `logs(follow=True)` stops at the cap instead of waiting
+for the container to exit. Inside an `observation()` scope these bytes never
+charge `max_total_response_bytes`. Without a client cap, collected logs stay
+unbounded even inside a scope that sets `max_response_bytes`, so cap the client
+or use `stream=True` and stop reading when you have enough. `stream_buffer_bytes`
+doesn't bound collected text either; see
+[Bound stream buffering](containers-and-output.md#bound-stream-buffering).
+
+`image.load()` follows the same rules. A path load counts stdout and stderr; a
+byte or iterator load counts stdout only, in the default and in the diagnostic
+reader mode, because its stderr is inherited or has its own
+`max_total_archive_stderr_bytes`. The limit is fixed when the load launches,
+before any input is read. See
+[Bound archive uploads](registry-and-archives.md#bound-archive-uploads).
+
+`image.save()` never caps the archive bytes it yields. When the save CLI fails,
+the stderr read for the exception stops one byte past the cap, or past the
+scope's smaller `max_response_bytes`: the CLI is killed, including its process
+group where it has one, and `ObservationLimitError` with reason `response`
+replaces `DockerException` and `NoSuchImage`. Stderr that fits keeps both. An
+observation with `max_total_archive_stderr_bytes` bounds that stderr by
+its allowance instead, and without a cap nothing changes.
 
 ## Bound Post-Exit Draining
 

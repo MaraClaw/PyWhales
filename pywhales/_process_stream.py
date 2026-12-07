@@ -75,6 +75,7 @@ class _ProcessCore:
         reservation: _ChildReservation | None = None,
         post_exit_drain_idle_timeout: float | None = None,
         stream_stderr_retention_bytes: int | None = None,
+        response_limit: int | None = None,
     ) -> None:
         """Take ownership of a launched process and start readers and a watchdog.
 
@@ -105,6 +106,12 @@ class _ProcessCore:
                 this and ``buffer_bytes``, are kept for exception ``stderr``; each
                 record is classified as it arrives, so the raised type is the one
                 the full history gives.
+            response_limit: Positive byte limit on the combined raw stdout and
+                stderr this launch may read, or ``None`` for no limit. The read that
+                passes it, by one detection byte, stops the stream like a scope
+                stop and delivers ``ObservationLimitError("response", limit,
+                limit + 1)`` once, before any record holding that byte is
+                assembled.
         """
         self._process = process
         self._reservation = reservation
@@ -126,6 +133,8 @@ class _ProcessCore:
             ObservationCancelled | ObservationTimeout | ObservationLimitError | None
         ) = None
         self._read_bytes = {"stdout": 0, "stderr": 0}
+        self._response_limit = response_limit
+        self._response_read = 0
         self._queue = StreamBuffer(buffer_bytes)
         self._released = Event()
         self._closed = False
@@ -425,8 +434,9 @@ class _ProcessCore:
     def _read(self, pipe: IO[bytes]) -> tuple[bytes, ObservationLimitError | None]:
         """Read one chunk of a nonblocking pipe; the queue lock must be held.
 
-        The read is cut so a stream budget flags its overflow at the first excess
-        byte, and the scope's aggregate accounts allow and charge it in one step.
+        The read is cut so the response limit and a stream budget flag their
+        overflow at the first excess byte, and the scope's aggregate accounts
+        allow and charge it in one step.
 
         Returns:
             The raw bytes, empty at end of file, and the ``total_io`` error this
@@ -436,11 +446,14 @@ class _ProcessCore:
             ObservationLimitError: An aggregate account was already overflowed;
                 nothing was read.
         """
+        request = 65536
+        if self._response_limit is not None:
+            request = min(request, self._response_limit - self._response_read + 1)
         scope = self._observation
         if scope is None:
-            return os.read(pipe.fileno(), 65536), None
+            return os.read(pipe.fileno(), request), None
         return scope.read_io(
-            scope.stream_allowance(65536), partial(os.read, pipe.fileno())
+            scope.stream_allowance(request), partial(os.read, pipe.fileno())
         )
 
     def _charge_stream(
@@ -450,8 +463,9 @@ class _ProcessCore:
 
         An overflow is recorded as the scope error and stops the stream like any
         scope stop, so the watchdog kills and reaps the child and delivery raises
-        it once. Nothing is raised on the reader thread. A stream budget overflow
-        wins over the same read's aggregate one.
+        it once. Nothing is raised on the reader thread. The response limit counts
+        both pipes, with or without a scope. Its overflow wins over the same
+        read's stream budget one, and both win over the aggregate one.
 
         Args:
             size: Raw bytes the pipe read returned; zero at end of file.
@@ -461,13 +475,19 @@ class _ProcessCore:
             Whether the charge overflowed and stopped the stream.
         """
         scope = self._observation
-        if scope is None:
+        limit = self._response_limit
+        if scope is None and limit is None:
             return False
         if size:
-            try:
-                scope.charge_stream(size)
-            except ObservationLimitError as error:
-                overflow = error
+            if scope is not None:
+                try:
+                    scope.charge_stream(size)
+                except ObservationLimitError as error:
+                    overflow = error
+            if limit is not None:
+                self._response_read += size
+                if self._response_read > limit:
+                    overflow = ObservationLimitError("response", limit, limit + 1)
         if overflow is None:
             return False
         self._scope_error = overflow.with_traceback(None)
@@ -879,6 +899,13 @@ class ProcessStream(Iterator[tuple[str, bytes]]):
     stream budget wins a same-read tie, and a read never starts on an account
     another operation already overflowed.
 
+    A launch given a response limit also counts the raw bytes of both pipes
+    against it, scope or not. The read that passes it by one detection byte
+    stops the stream the same way and iteration raises
+    ``ObservationLimitError`` (reason ``response``, limit, limit + 1) once, even
+    when the bytes are a single unterminated record; the limit wins a same-read
+    tie with a stream or aggregate budget.
+
     Attributes:
         stdin: Writable child input pipe when launch requested one; otherwise
             ``None``. Cleanup closes this pipe along with the owned process.
@@ -898,6 +925,7 @@ class ProcessStream(Iterator[tuple[str, bytes]]):
         reservation: _ChildReservation | None = None,
         post_exit_drain_idle_timeout: float | None = None,
         stream_stderr_retention_bytes: int | None = None,
+        response_limit: int | None = None,
     ) -> None:
         """Take ownership of a launched process and start readers and a watchdog.
 
@@ -928,6 +956,10 @@ class ProcessStream(Iterator[tuple[str, bytes]]):
                 this and ``buffer_bytes``, are kept for exception ``stderr``; each
                 record is classified as it arrives, so the raised type is the one
                 the full history gives.
+            response_limit: Positive byte limit on the combined raw stdout and
+                stderr this launch may read, or ``None`` for no limit. Passing it by
+                one detection byte stops the stream and raises
+                ``ObservationLimitError("response", limit, limit + 1)`` once.
         """
         self._core = _ProcessCore(
             process,
@@ -941,6 +973,7 @@ class ProcessStream(Iterator[tuple[str, bytes]]):
             reservation=reservation,
             post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
             stream_stderr_retention_bytes=stream_stderr_retention_bytes,
+            response_limit=response_limit,
         )
         self.stdin = self._core.stdin
         watch(self, self._core)
@@ -992,7 +1025,8 @@ class ProcessStream(Iterator[tuple[str, bytes]]):
             ObservationCancelled: If the launch-time observation was cancelled.
             ObservationTimeout: If the launch-time observation deadline expired.
             ObservationLimitError: If the launch-time observation's stream budget
-                was exceeded, with reason ``total_stream``.
+                was exceeded, with reason ``total_stream``, or the launch's
+                response limit was, with reason ``response``.
             StreamBufferLimitError: If a record or retained stderr exceeded its
                 byte limit.
             OSError: If a pipe read failed.

@@ -24,12 +24,14 @@ from typing import Literal, assert_never, override
 from unittest.mock import ANY, MagicMock, Mock, patch
 
 import pytest
+from pytest_mock import MockerFixture
 
 from pywhales import DockerClient, Image, docker
 from pywhales._archive_deadline import ArchiveDeadline
 from pywhales._execution_policy import get_execution_policy
 from pywhales._observation import ObservationState, get_observation, observation
 from pywhales.client_config import ClientConfig, Command, ParsingError
+from pywhales.components.image import cli_wrapper as image_cli
 from pywhales.components.image.cli_wrapper import ImageCLI
 from pywhales.components.image.models import ImageInspectResult
 from pywhales.components.image.streams import MultiImageStream
@@ -41,6 +43,7 @@ from pywhales.exceptions import (
     NoSuchNetwork,
     NoSuchVolume,
     ObservationCancelled,
+    ObservationLimitError,
     StreamBufferLimitError,
 )
 from pywhales.inventory import InspectionPolicy
@@ -51,6 +54,7 @@ from tests.pywhales.components.hydration_fakes import (
     fake_daemon,
     identity_of,
 )
+from tests.pywhales.components.log_cap_fakes import KILLED
 from tests.pywhales.components.repr_fakes import assert_handle_reprs
 from tests.pywhales.process_groups import stdin_from
 
@@ -492,6 +496,72 @@ def test_path_image_load_uses_general_budget_instead_of_image_override(
         assert client.image.load("unused-archive.tar", quiet=True) == ["sample"]
 
 
+@pytest.mark.parametrize(
+    ("cap", "code", "tags"),
+    [
+        pytest.param(21, "print('Loaded image: sample')", ["sample"], id="exact-cap"),
+        pytest.param(
+            21,
+            "import sys; print('Loaded image: a'); print('warn', file=sys.stderr)",
+            ["a"],
+            id="exact-cap-across-streams",
+        ),
+        pytest.param(
+            None, "print('Loaded image: a'); print('x' * 200_000)", ["a"], id="no-cap"
+        ),
+    ],
+)
+def test_path_image_load_collects_output_within_the_client_cap(
+    cap: int | None, code: str, tags: list[str]
+) -> None:
+    client = DockerClient(
+        client_call=[sys.executable, "-c", code], max_captured_output_bytes=cap
+    )
+
+    assert client.image.load("unused-archive.tar", quiet=True) == tags
+
+
+@pytest.mark.parametrize("descriptor", [1, 2], ids=["stdout", "stderr"])
+def test_path_image_load_stops_one_byte_past_the_client_cap(
+    descriptor: int, mocker: MockerFixture
+) -> None:
+    start = mocker.spy(image_cli, "stream_stdout_and_stderr")
+    code = (
+        f"import os, threading; os.write({descriptor}, b'Loaded image: sample\\n'); "
+        "threading.Event().wait()"
+    )
+    client = DockerClient(
+        client_call=[sys.executable, "-c", code], max_captured_output_bytes=20
+    )
+
+    with pytest.raises(ObservationLimitError) as failure:
+        client.image.load("unused-archive.tar", quiet=True, timeout=30)
+
+    assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+        "response",
+        20,
+        21,
+    )
+    stream = start.spy_return
+    _assert_image_process_released(stream)
+    assert stream._process.returncode == KILLED
+
+
+def test_path_image_load_releases_the_child_when_decoding_fails(
+    mocker: MockerFixture,
+) -> None:
+    start = mocker.spy(image_cli, "stream_stdout_and_stderr")
+    code = "import os, time; os.write(1, b'\\xff\\n'); time.sleep(30)"
+    client = DockerClient(client_call=[sys.executable, "-c", code])
+
+    with pytest.raises(UnicodeDecodeError):
+        client.image.load("unused-archive.tar", quiet=True, timeout=60)
+
+    stream = start.spy_return
+    _assert_image_process_released(stream)
+    assert stream._process.returncode == KILLED
+
+
 @pytest.mark.parametrize("chunked", [False, True], ids=["bytes", "iterator"])
 def test_archive_direct_load_uses_each_client_environment(
     chunked: bool, monkeypatch: pytest.MonkeyPatch
@@ -870,11 +940,11 @@ def test_archive_path_load_forwards_timeout_to_stream(
     client.client_config._client_call_with_path = ["docker-test"]
     with patch(
         "pywhales.components.image.cli_wrapper.stream_stdout_and_stderr",
-        return_value=iter(()),
+        return_value=contextlib.nullcontext(iter(())),
     ) as stream:
         assert client.image.load(tmp_path / "archive.tar", timeout=timeout) == []
     stream.assert_called_once()
-    assert stream.call_args.kwargs == {"timeout": timeout}
+    assert stream.call_args.kwargs == {"timeout": timeout, "cap_output": True}
 
 
 @pytest.mark.parametrize("operation", list(_ARCHIVE_CALLS))
@@ -2664,7 +2734,7 @@ def test_exists(ctr_client: DockerClient) -> None:
     assert not ctr_client.image.exists("dudurghurozgiozpfezjigfoeioengizeonig")
 
 
-@patch("pywhales.components.image.cli_wrapper.ContainerCLI")
+@patch("pywhales.components.container.cli_wrapper.ContainerCLI")
 def test_copy_from_default_pull(container_mock: Mock) -> None:
     container_cli_mock = MagicMock()
     container_mock.return_value = container_cli_mock
@@ -2678,7 +2748,7 @@ def test_copy_from_default_pull(container_mock: Mock) -> None:
     container_cli_mock.create.assert_called_with(test_image_name, pull="missing")
 
 
-@patch("pywhales.components.image.cli_wrapper.ContainerCLI")
+@patch("pywhales.components.container.cli_wrapper.ContainerCLI")
 def test_copy_from_pull(container_mock: Mock) -> None:
     container_cli_mock = MagicMock()
     container_mock.return_value = container_cli_mock
@@ -2698,7 +2768,7 @@ def test_copy_from_pull(container_mock: Mock) -> None:
     container_cli_mock.create.assert_called_with(test_image_name, pull=test_pull_flag)
 
 
-@patch("pywhales.components.image.cli_wrapper.ContainerCLI")
+@patch("pywhales.components.container.cli_wrapper.ContainerCLI")
 def test_copy_to_default_pull(container_mock: Mock) -> None:
     container_cli_mock = MagicMock()
     container_mock.return_value = container_cli_mock
@@ -2712,7 +2782,7 @@ def test_copy_to_default_pull(container_mock: Mock) -> None:
     container_cli_mock.create.assert_called_with(test_image_name, pull="missing")
 
 
-@patch("pywhales.components.image.cli_wrapper.ContainerCLI")
+@patch("pywhales.components.container.cli_wrapper.ContainerCLI")
 def test_copy_to_pull(container_mock: Mock) -> None:
     container_cli_mock = MagicMock()
     container_mock.return_value = container_cli_mock
@@ -2787,7 +2857,9 @@ def test_image_copy_invalid_timeout_rejected_before_inspection_and_create(
     client = _copy_client(default_timeout=3)
     handle = Image(client.client_config, "sha256:base", is_immutable_id=True)
     with (
-        patch("pywhales.components.image.cli_wrapper.ContainerCLI") as container_cli,
+        patch(
+            "pywhales.components.container.cli_wrapper.ContainerCLI"
+        ) as container_cli,
         patch.object(ImageCLI, "inspect") as inspect,
         pytest.raises(ValueError, match="timeout"),
     ):
@@ -2810,7 +2882,9 @@ def test_image_copy_forwards_timeout_to_container_copy_and_keeps_pull(
 ) -> None:
     client = _copy_client(default_timeout=3)
     handle = Image(client.client_config, "sha256:base", is_immutable_id=True)
-    with patch("pywhales.components.image.cli_wrapper.ContainerCLI") as container_cli:
+    with patch(
+        "pywhales.components.container.cli_wrapper.ContainerCLI"
+    ) as container_cli:
         created = container_cli.return_value.create
         tmp_container = created.return_value.__enter__.return_value
         if via_handle:

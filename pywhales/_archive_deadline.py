@@ -71,8 +71,9 @@ class ArchiveDeadline:
     the transfer through the same path a cancellation takes, so ``check()``
     raises ``ObservationLimitError`` once the child is reaped. The watchdog's
     drain after a kill and ``record_read()`` only count bytes for telemetry:
-    neither charges, so a stderr-selected ``DockerException`` still wins. A
-    budget alone adds no timer to a wait.
+    neither charges a scope account, so a stderr-selected ``DockerException``
+    still wins unless a limit passed to ``failure_stderr()`` overflows. A budget
+    alone adds no timer to a wait.
 
     The snapshot's stdin accounts are charged by ``write()`` for the bytes each
     pipe write accepted, so partial writes count and competing uploads never pass
@@ -90,6 +91,16 @@ class ArchiveDeadline:
     account afterwards. The watchdog's drains and the post-exit stderr
     ``record_read`` stay outside it, and the readiness waits hold no account lock.
     A scope with only that budget is retained, with a reaper, but adds no timer.
+
+    A response limit, set only for a load that collects its stdout, counts the
+    bytes ``read()`` and the concurrent stdout reader take, with or without a
+    scope, and charges no response account. Each read is cut to one byte past
+    what the limit still allows, so the first excess byte is the only one read
+    beyond it. That byte stops the transfer with reason ``response`` through the
+    same path as a stream overflow and wins a same-read tie with a stream or
+    aggregate overflow. Diagnostic stderr and the watchdog's drains stay
+    uncounted. A failed save's stderr read takes its own limit through
+    ``failure_stderr()``, not through this one.
 
     An archive stderr allowance enables independent output readers for uploads
     and a diagnostic reader for saves. Per-pipe locks protect readiness waits;
@@ -121,6 +132,7 @@ class ArchiveDeadline:
         observation: ObservationState | None = None,
         reservation: _ChildReservation | None = None,
         post_exit_drain_idle_timeout: float | None = None,
+        response_limit: int | None = None,
     ) -> None:
         """Start the owner's workers for a launched archive child.
 
@@ -135,6 +147,9 @@ class ArchiveDeadline:
                 may wait without data after the CLI exited on its own, or
                 ``None`` to wait untimed. Expiry ends the drain at EOF without
                 an error and keeps the exit status.
+            response_limit: Positive byte limit on the stdout the caller collects,
+                or ``None`` for none. The first byte past it stops the transfer
+                with an ``ObservationLimitError`` of reason ``response``.
         """
         from pywhales._observation import needs_cancel_poll
 
@@ -158,6 +173,8 @@ class ArchiveDeadline:
         self._stop: _Stop | None = None
         self._stop_lock = Lock()
         self._limit: ObservationLimitError | None = None
+        self._response_limit = response_limit
+        self._response_read = 0
         self.expired = False
         self.stdout: bytes | None = None
         self.stderr: bytes | None = None
@@ -379,14 +396,19 @@ class ArchiveDeadline:
         self.check()
         return bytes(self._diagnostics)
 
-    def failure_stderr(self) -> bytes:
-        """Read what stderr holds for a failed legacy save, uncharged.
+    def failure_stderr(self, limit: int | None = None) -> bytes:
+        """Read what stderr holds for a failed legacy save, uncharged to the scope.
 
-        Without the idle bound or wake-capable tokens this is one blocking read to
+        Without the idle bound or wake-capable tokens this is a blocking read to
         EOF. With either, the pipe is drained nonblockingly, so a descendant that
         keeps stderr open cannot hold the failure back past the bound, and a token
         ends the wait at once; an abandoned drain returns the bytes that were
-        readable.
+        readable. A ``limit`` ends either read at its first excess byte, so a
+        descendant that keeps writing can't grow the result or hold the read.
+
+        Args:
+            limit: Positive byte limit on the stderr collected, or ``None`` for
+                none.
 
         Returns:
             The stderr bytes read.
@@ -394,35 +416,72 @@ class ArchiveDeadline:
         Raises:
             ObservationTimeout: The scope's deadline passed while draining.
             ObservationCancelled: A token of the scope was set while draining.
+            ObservationLimitError: More than ``limit`` bytes were readable, with
+                reason ``response``. The launch is killed first, including its
+                process group where it has one, so a descendant in that group
+                that keeps stderr open ends with it.
         """
         pipe = self.process.stderr
         assert pipe is not None
+        stderr = bytearray()
         if self._idle is None and not self._push_cancel:
             with self.lock:
                 os.set_blocking(pipe.fileno(), True)
-                stderr = pipe.read()
-                self.record_read(pipe, stderr)
-            return stderr
+                while self._read_stderr(pipe, stderr, limit):
+                    pass
+            return bytes(stderr)
         self._finished = False  # A post-exit drain still owns the launch.
-        stderr = bytearray()
         while True:
             self.check()
             settle = False
             with self.lock:
                 try:
-                    chunk = self._read(pipe, _CHUNK_BYTES)
+                    more = self._read_stderr(pipe, stderr, limit)
                 except BlockingIOError:
                     if self._abandoned.is_set():
                         self._finished = True
                         return bytes(stderr)
                     settle = not self._wait(pipe, writable=False)
                 else:
-                    if not chunk:
+                    if not more:
                         self._finished = True
                         return bytes(stderr)
-                    stderr += chunk
             if settle:
                 self.released.wait()
+
+    def _read_stderr(
+        self, pipe: IO[bytes], stderr: bytearray, limit: int | None
+    ) -> bool:
+        """Append one read of a failed save's stderr to ``stderr``; lock held.
+
+        The read asks for at most a chunk, and for no more than one byte past the
+        limit, so a large limit allocates nothing it doesn't read and the first
+        excess byte is the only one taken beyond it. The leader already exited and
+        the caller stops reading, so the watchdog has nothing to stop. The launch
+        is killed, including its process group where it has one, to end a
+        descendant that keeps writing, and ``close()`` reaps.
+
+        Args:
+            pipe: The child's stderr pipe.
+            stderr: Bytes read so far, extended in place.
+            limit: Positive byte limit on ``stderr``, or ``None`` for none.
+
+        Returns:
+            Whether the read took bytes, so ``False`` means EOF.
+
+        Raises:
+            BlockingIOError: Nothing is readable.
+            ObservationLimitError: ``stderr`` passed ``limit``.
+        """
+        size = _CHUNK_BYTES
+        if limit is not None:
+            size = min(size, limit + 1 - len(stderr))
+        chunk = self._read(pipe, size)
+        stderr += chunk
+        if limit is not None and len(stderr) > limit:
+            kill_launch(self.process)
+            raise ObservationLimitError("response", limit, limit + 1)
+        return bool(chunk)
 
     def _read_concurrent(self, pipe: IO[bytes], size: int) -> bytes:
         """Read with independent pipe ownership and no account lock during waits."""
@@ -776,11 +835,11 @@ class ArchiveDeadline:
     def _read_charged(
         self, pipe: IO[bytes], size: int
     ) -> tuple[bytes, ObservationLimitError | None]:
-        """Read once for the caller thread, allowed by the scope's budgets; lock held.
+        """Read once for the caller thread under its limits and budgets; lock held.
 
-        The read is cut so a stream budget flags its overflow at the first excess
-        byte, and the aggregate accounts allow and charge it in the same locked
-        step. Watchdog drains never come through here.
+        The read is cut so the response limit and a stream budget flag their
+        overflow at the first excess byte, and the aggregate accounts allow and
+        charge it in the same locked step. Watchdog drains never come through here.
 
         Returns:
             The bytes and the ``total_io`` error this read caused, if any.
@@ -789,6 +848,8 @@ class ArchiveDeadline:
             BlockingIOError: Nothing is readable; no account was charged.
             ObservationLimitError: An aggregate account was already overflowed.
         """
+        if self._response_limit is not None:
+            size = min(size, self._response_limit - self._response_read + 1)
         scope = self._scope
         if scope is None:
             return self._read(pipe, size), None
@@ -810,10 +871,10 @@ class ArchiveDeadline:
             DockerTimeout: The command deadline expired and the child was reaped.
             ObservationTimeout: The observation deadline passed first.
             ObservationCancelled: An observation token was set.
-            ObservationLimitError: A caller-thread read overflowed a stream
-                account (reason ``total_stream``), or a write found a stdin
-                account exhausted (reason ``total_stdin``), and the child was
-                reaped.
+            ObservationLimitError: A caller-thread read overflowed the response
+                limit (reason ``response``) or a stream account (reason
+                ``total_stream``), or a write found a stdin account exhausted
+                (reason ``total_stdin``), and the child was reaped.
         """
         released = self.released.is_set()
         if self.expired:
@@ -863,20 +924,28 @@ class ArchiveDeadline:
         kill_launch(self.process)
 
     def _charge(self, chunk: bytes, overflow: ObservationLimitError | None) -> bool:
-        """Charge a caller-thread read to the stream accounts; the lock is held.
+        """Charge a caller-thread read to the response limit and stream accounts.
 
-        A stream overflow wins over the aggregate ``overflow`` the same read caused.
+        The lock is held. The response limit counts every read, with or without a
+        scope. Its overflow wins over the same read's stream overflow, and both
+        win over the aggregate ``overflow`` that read caused.
 
         Returns:
             Whether the read overflowed and the chunk must be discarded.
         """
-        scope = self._scope
-        if scope is None or not chunk:
+        if not chunk:
             return False
-        try:
-            scope.charge_stream(len(chunk))
-        except ObservationLimitError as error:
-            overflow = error
+        scope = self._scope
+        if scope is not None:
+            try:
+                scope.charge_stream(len(chunk))
+            except ObservationLimitError as error:
+                overflow = error
+        limit = self._response_limit
+        if limit is not None:
+            self._response_read += len(chunk)
+            if self._response_read > limit:
+                overflow = ObservationLimitError("response", limit, limit + 1)
         if overflow is None:
             return False
         self._exceed(overflow)

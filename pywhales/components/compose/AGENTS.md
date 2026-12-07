@@ -98,8 +98,11 @@ Build progress overrides and Compose globals follow [the package guide](../../AG
 
 - Logs retain collected text or an owned `(source, bytes)` stream. Events retain
   `MappedProcessStream[ComposeEvent]`, parsing stdout JSON only and owning the underlying transport.
-- General `stream_buffer_bytes` is selected at the shared stream boundary, including for collected logs.
-  Don't stringify away the originating policy carrier or add wrapper-specific budget defaults.
+- General `stream_buffer_bytes` is selected at the shared stream boundary for streamed logs; it doesn't bound collected text.
+  Collected logs (`stream=False`) pass `cap_output=True`, so the client's `max_captured_output_bytes`, or an active scope's
+  tighter `max_response_bytes`, limits the raw stdout plus stderr bytes: overflow kills and reaps the launch and raises
+  `ObservationLimitError` (reason `response`) once. Streamed logs are never capped, and with no cap collected logs stay
+  unbounded. Don't stringify away the originating policy carrier or add wrapper-specific budget defaults.
 
 ## Top And Watch
 

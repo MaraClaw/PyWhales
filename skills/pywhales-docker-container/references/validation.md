@@ -26,9 +26,10 @@ Select only the methods needed by the task. `signature` establishes supported
 keywords and help text explains intent. Match these checks to the output and
 lifecycle guidance in the relevant reference rather than copying an example
 from another Docker library. Client construction and introspection don't
-establish daemon or plugin availability.
+establish daemon or plugin availability, and reading a command group such as
+`docker.compose` imports it for the first time.
 
-The guidance describes source APIs for project version 1.4.2.
+The guidance describes source APIs for project version 1.4.3.
 An installed version string alone isn't proof of support. Check the client's
 captured-output cap, post-exit drain idle bound, stream stderr retention and
 strict interpolation environment,
@@ -305,8 +306,10 @@ Look for `completion_services: tuple[str, ...] = ()` on `capture_compose`, and
   (import the latter from `pywhales.client_config`, not the package root).
 - `max_captured_output_bytes: int | None = None` on `DockerClient` and as a
   `ClientConfig` field, and `strict_interpolation_environment: bool = False` on both.
-  A signature proves the keyword exists, not behavior: the cap applies only to
-  captured output outside `observation()`, overflowing with
+  A signature proves the keyword exists, not behavior: the cap applies to
+  captured output outside `observation()`, to the text non-streamed `logs()`
+  collect, to the output `image.load()` reads and to the stderr a failed
+  `image.save()` reads, overflowing with
   `ObservationLimitError` reason `response`, and the strict flag affects only
   `stack.deploy()` and `buildx.bake()` overlays. See
   [Cap captured output](client-and-errors.md#cap-captured-output).

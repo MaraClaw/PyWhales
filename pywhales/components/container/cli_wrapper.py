@@ -551,6 +551,9 @@ class Container(ReloadableObjectFromJson[ContainerInspectResult]):
         Raises:
             DockerTimeout: The local logs CLI exceeds its deadline and is killed
                 and reaped; the container is not stopped.
+            ObservationLimitError: With `max_captured_output_bytes` set, the
+                output passed it or the smaller `max_response_bytes` of an
+                enclosing observation; the local logs CLI is killed and reaped.
         """
         return ContainerCLI(self.client_config).logs(
             self,
@@ -1835,6 +1838,11 @@ class ContainerCLI(DockerCLICaller):
         its context manager or `close()` on early exit; a bare loop break does not
         release it. Cleanup and timeout affect only the local CLI, not the container.
 
+        Collected text honors the client's `max_captured_output_bytes`: the raw
+        stdout and stderr bytes are counted together as they are read, so one
+        unterminated record can't outgrow the cap, and a tighter observation
+        response limit applies too. A stream is never capped.
+
         Args:
             container: The container to get the logs of
             details: Show extra details provided to logs
@@ -1870,6 +1878,10 @@ class ContainerCLI(DockerCLICaller):
             DockerTimeout: The local logs CLI exceeds its deadline and is killed
                 and reaped without stopping the container.
             DockerException: The logs CLI exits unsuccessfully.
+            ObservationLimitError: With `stream=False` and
+                `max_captured_output_bytes` set, the output passed it or the
+                smaller `max_response_bytes` of an enclosing observation. The
+                local logs CLI is killed and reaped; the container keeps running.
         """
 
         validate_timeout(timeout)
@@ -1886,7 +1898,9 @@ class ContainerCLI(DockerCLICaller):
         full_cmd.add_flag("--follow", follow)
         full_cmd.append(container)
 
-        iterator = stream_stdout_and_stderr(full_cmd, timeout=timeout)
+        iterator = stream_stdout_and_stderr(
+            full_cmd, timeout=timeout, cap_output=not stream
+        )
 
         if stream:
             return iterator

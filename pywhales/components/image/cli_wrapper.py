@@ -26,6 +26,7 @@ from typing import (
 from pydantic import JsonValue
 
 import pywhales.components.buildx.cli_wrapper
+import pywhales.components.container.cli_wrapper
 from pywhales._archive_deadline import ArchiveDeadline
 from pywhales._environment import finalize_environment, resolve_environment
 from pywhales._execution_policy import (
@@ -45,11 +46,7 @@ from pywhales.client_config import (
 from pywhales.components._cleanup import resource_cleanup
 from pywhales.components._hydration import hydrate_handles, release_pins
 from pywhales.components._json_output import JsonOutputParser
-from pywhales.components.container.cli_wrapper import (
-    ContainerCLI,
-    ContainerConfig,
-    ContainerPullPolicy,
-)
+from pywhales.components.container.models import ContainerConfig
 from pywhales.components.image.models import (
     ImageGraphDriver,
     ImageHistoryLayer,
@@ -247,13 +244,25 @@ def _own_archive(
     observation: ObservationState | None,
     reservation: _ChildReservation | None,
     post_exit_drain_idle_timeout: float | None,
+    response_limit: int | None = None,
 ) -> ArchiveDeadline:
     """Start the archive watchdog, passing the scope along only when observed.
 
-    The post-exit idle bound is forwarded only when set, so an owner without it
-    is built exactly as before.
+    The post-exit idle bound and the response limit are forwarded only when set,
+    so an owner without them is built exactly as before.
     """
     try:
+        if response_limit is not None:
+            return ArchiveDeadline(
+                process,
+                command,
+                deadline,
+                raw=raw,
+                observation=observation,
+                reservation=reservation,
+                post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
+                response_limit=response_limit,
+            )
         if post_exit_drain_idle_timeout is not None:
             return ArchiveDeadline(
                 process,
@@ -530,7 +539,7 @@ class Image(ReloadableObjectFromJson[ImageInspectResult]):
         self,
         path_in_image: ValidPath,
         destination: ValidPath,
-        pull: ContainerPullPolicy = "missing",
+        pull: pywhales.components.container.cli_wrapper.ContainerPullPolicy = "missing",
         *,
         timeout: float | None = None,
     ) -> None:
@@ -559,7 +568,7 @@ class Image(ReloadableObjectFromJson[ImageInspectResult]):
         local_path: ValidPath,
         path_in_image: ValidPath,
         new_tag: str | None = None,
-        pull: ContainerPullPolicy = "missing",
+        pull: pywhales.components.container.cli_wrapper.ContainerPullPolicy = "missing",
         *,
         timeout: float | None = None,
     ) -> Image:
@@ -881,6 +890,15 @@ class ImageCLI(DockerCLICaller):
         output has arrived for that long: the CLI's exit status is reported and
         the launch is killed, including its process group where it has one.
 
+        With a client `max_captured_output_bytes`, the output the load reads is
+        bounded: a path load counts the raw stdout and stderr bytes, and byte
+        input counts stdout, whose stderr is inherited or bounded by
+        `max_total_archive_stderr_bytes`. Inside `observation()` the smaller of
+        the cap and `max_response_bytes` applies, and nothing is charged to
+        `max_total_response_bytes`. The first byte past the limit kills and reaps
+        the local CLI and raises `ObservationLimitError` with reason `response`.
+        Without a cap nothing changes, even inside an observation.
+
         Args:
             input: Archive path, complete archive bytes, or an iterator of archive
                 byte chunks. Loading adds images and tags to the selected daemon.
@@ -906,7 +924,10 @@ class ImageCLI(DockerCLICaller):
             ObservationTimeout: An active observation deadline passed first.
             ObservationCancelled: An active observation token was set.
             ObservationLimitError: An active observation rejects the argv or
-                environment, before any CLI starts.
+                environment, before any CLI starts. With
+                `max_captured_output_bytes` set, also when the output passes it or
+                the smaller `max_response_bytes` of an enclosing observation; the
+                local CLI is killed and reaped.
         """
         validate_timeout(timeout)
         full_cmd = Command([*self.docker_cmd, "image", "load"])
@@ -921,12 +942,15 @@ class ImageCLI(DockerCLICaller):
 
         if isinstance(input, (str, Path)):
             all_tags = []
-            for _, stream_bytes in stream_stdout_and_stderr(full_cmd, timeout=timeout):
-                decoded = stream_bytes.decode()[:-1]
-                if not quiet:
-                    print(decoded)
-                if "Loaded image" in decoded:
-                    all_tags.append(decoded.split(" ")[-1])
+            with stream_stdout_and_stderr(
+                full_cmd, timeout=timeout, cap_output=True
+            ) as records:
+                for _, stream_bytes in records:
+                    decoded = stream_bytes.decode()[:-1]
+                    if not quiet:
+                        print(decoded)
+                    if "Loaded image" in decoded:
+                        all_tags.append(decoded.split(" ")[-1])
             return all_tags
 
         input_chunks = (input,) if isinstance(input, bytes) else input
@@ -973,6 +997,7 @@ class ImageCLI(DockerCLICaller):
                     observation=observation,
                     reservation=reservation,
                     post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
+                    response_limit=policy.collected_output_limit(observation),
                 )
                 try:
                     for buffer_bytes in input:
@@ -1910,7 +1935,12 @@ class ImageCLI(DockerCLICaller):
         selected deadline (explicit `timeout`, otherwise the configured default)
         reaps the CLI while consumption is paused and is reported on resumption.
         Archive bytes have no progress-stream buffer budget; no daemon rollback
-        is guaranteed.
+        is guaranteed. The client's `max_captured_output_bytes` never limits them.
+        It limits the stderr read after a failed save: the first byte past it, or
+        past the active observation's lower `max_response_bytes`, raises
+        `ObservationLimitError` with reason `response` instead of the
+        `DockerException`. An observation with `max_total_archive_stderr_bytes`
+        bounds that stderr by its allowance instead.
 
         A lazy archive applies the observation active at its first iteration,
         not at this call: that launch checks cancellation and the argv and
@@ -1952,7 +1982,8 @@ class ImageCLI(DockerCLICaller):
             ObservationTimeout: The launch-time observation deadline passed first.
             ObservationCancelled: The launch-time observation token was set.
             ObservationLimitError: The observation active at first iteration
-                rejects the argv or environment, before the CLI starts.
+                rejects the argv or environment, before the CLI starts, or the
+                stderr of a failed save exceeds the client's output cap.
         """
         validate_timeout(timeout)
         image_list = [images] if isinstance(images, (str, Image)) else list(images)
@@ -2003,7 +2034,8 @@ class ImageCLI(DockerCLICaller):
             ObservationTimeout: The observation deadline captured at first
                 iteration passed before the archive was delivered.
             ObservationCancelled: A token of that observation was set.
-            ObservationLimitError: That observation rejects the argv or environment.
+            ObservationLimitError: That observation rejects the argv or environment,
+                or the stderr of a failed save exceeds the client's output cap.
         """
         policy, selected_timeout, command, environment, observation, reservation = (
             _prepare_archive_launch(full_cmd, timeout, "archive_save")
@@ -2042,7 +2074,9 @@ class ImageCLI(DockerCLICaller):
                     stderr = owner.diagnostics() if owner.concurrent else b""
                     if exit_code != 0:
                         if not owner.concurrent:
-                            stderr = owner.failure_stderr()
+                            stderr = owner.failure_stderr(
+                                policy.collected_output_limit(observation)
+                            )
                         if "No such image" in stderr.decode():
                             raise NoSuchImage(
                                 command,
@@ -2166,7 +2200,7 @@ class ImageCLI(DockerCLICaller):
         image: ValidImage,
         path_in_image: ValidPath,
         destination: ValidPath,
-        pull: ContainerPullPolicy = "missing",
+        pull: pywhales.components.container.cli_wrapper.ContainerPullPolicy = "missing",
         *,
         timeout: float | None = None,
     ) -> None:
@@ -2198,7 +2232,9 @@ class ImageCLI(DockerCLICaller):
         validate_timeout(timeout)
         with (
             execution_timeout(self.client_config, timeout),
-            ContainerCLI(self.client_config).create(image, pull=pull) as tmp_container,
+            pywhales.components.container.cli_wrapper.ContainerCLI(
+                self.client_config
+            ).create(image, pull=pull) as tmp_container,
         ):
             tmp_container.copy_from(path_in_image, destination, timeout=timeout)
 
@@ -2208,7 +2244,7 @@ class ImageCLI(DockerCLICaller):
         local_path: ValidPath,
         path_in_image: ValidPath,
         new_tag: str | None = None,
-        pull: ContainerPullPolicy = "missing",
+        pull: pywhales.components.container.cli_wrapper.ContainerPullPolicy = "missing",
         *,
         timeout: float | None = None,
     ) -> Image:
@@ -2244,9 +2280,9 @@ class ImageCLI(DockerCLICaller):
         validate_timeout(timeout)
         with (
             execution_timeout(self.client_config, timeout),
-            ContainerCLI(self.client_config).create(
-                base_image, pull=pull
-            ) as tmp_container,
+            pywhales.components.container.cli_wrapper.ContainerCLI(
+                self.client_config
+            ).create(base_image, pull=pull) as tmp_container,
         ):
             tmp_container.copy_to(local_path, path_in_image, timeout=timeout)
             return tmp_container.commit(tag=new_tag)

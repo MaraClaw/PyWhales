@@ -1,15 +1,15 @@
 # PyWhales Agent Guide
 
-**Verified:** 2026-11-25 against source version 1.4.0 for the client output cap, interpolation environment checks, operand and CSV quoting helpers, JSON decode classification, side-effect-free reprs, Swarm task hydration, volume copy mounts and image save chunks; 2026-11-20 against 1.3.2 for GPU classification, count and selection checks, and the Swarm service and Compose GPU preflights; 2026-11-18 against 1.3.1 for daemon GPU support; 2026-11-14 against 1.3.0 for Docker CLI 29.9.3, Buildx v0.39.0 and Compose v5.7.1 command coverage; 2026-11-10 against 1.2.1 for inherited environment selection and archive stderr allowances; the four completed 1.2.0 proposals were checked 2026-11-08, and other guidance 2026-11-01.
+**Verified:** 2026-12-07 against source version 1.4.3 for the image load and failed-save output caps; 2026-12-06 against 1.4.3 for non-streamed log caps and lazy package imports; 2026-11-25 against 1.4.0 for the client output cap, interpolation environment checks, operand and CSV quoting helpers, JSON decode classification, side-effect-free reprs, Swarm task hydration, volume copy mounts and image save chunks; 2026-11-20 against 1.3.2 for GPU classification, count and selection checks, and the Swarm service and Compose GPU preflights; 2026-11-18 against 1.3.1 for daemon GPU support; 2026-11-14 against 1.3.0 for Docker CLI 29.9.3, Buildx v0.39.0 and Compose v5.7.1 command coverage; 2026-11-10 against 1.2.1 for inherited environment selection and archive stderr allowances; the four completed 1.2.0 proposals were checked 2026-11-08, and other guidance 2026-11-01.
 
 ## Overview
 
 PyWhales is a typed Python wrapper around the external Docker CLI, not a Docker HTTP SDK.
 Python >=3.14.10 and Pydantic 2 are required; `.python-version` pins 3.14.10.
-The public API exports `DockerClient`, resource classes, a shared `docker` client, and the inventory and observation entry points from `pywhales/__init__.py`.
-`DockerClient` wires 18 command groups to one `ClientConfig` and exposes convenience aliases such as `run`, `ps`, `build`, `events`, `port`, `history`, and `search`. Command coverage targets Docker CLI 29.9.3; the removed `trust` group isn't wrapped.
+The public API exports `DockerClient`, resource classes, a shared `docker` client, and the inventory and observation entry points from `pywhales/__init__.py`. Each name loads on first access: `import pywhales` loads no command group, resource model or inventory code, and `docker` is built on first read.
+`DockerClient` shares one `ClientConfig` across 18 command groups and exposes convenience aliases such as `run`, `ps`, `build`, `events`, `port`, `history`, and `search`; it imports and builds each group the first time the client or one of its aliases uses it. Command coverage targets Docker CLI 29.9.3; the removed `trust` group isn't wrapped.
 Importing the package or constructing a client doesn't check CLI, daemon, or plugin availability.
-`DockerClient(max_captured_output_bytes=...)` caps combined captured stdout and stderr per launch outside `observation()`; the default `None` keeps it unbounded, and overflow raises `ObservationLimitError` (reason `response`); see the runtime guide.
+`DockerClient(max_captured_output_bytes=...)` caps combined captured stdout and stderr per launch outside `observation()`, the raw bytes behind non-streamed container, service, task and Compose `logs()`, the output `image.load()` reads (stdout and stderr for a path, stdout for byte input), and the stderr a failed lazy `image.save()` reads (never its archive bytes); the default `None` keeps it unbounded, `stream=True` logs stay uncapped, and overflow raises `ObservationLimitError` (reason `response`); see the runtime guide.
 `DockerClient(strict_interpolation_environment=True)` makes `stack.deploy()` and `buildx.bake()` reject the full reserved name set, not only `LD_*`/`DYLD_*`, in interpolation overlays.
 Identifier operands starting with `-` raise `ValueError` before lookup through the shared `validate_operands` helper; CSV-style option values are quoted by `format_csv_fields_for_cli`. Resource `repr()` never launches a command. See the [runtime guide](pywhales/AGENTS.md) and [components guide](pywhales/components/AGENTS.md).
 `DockerClient(inherited_environment_names=...)` selects exact ambient names before explicit overlays. `None` preserves `inherit_environment` behavior; an empty collection inherits nothing. This doesn't confine executable lookup, configuration files, or credential helpers; see the runtime guide.
@@ -35,7 +35,8 @@ Bounded observation sits on top of the command groups:
 
 | Path | Start here for |
 | --- | --- |
-| `pywhales/docker_client.py` | Public client, command-group wiring, top-level aliases |
+| `pywhales/__init__.py`, `pywhales/_lazy.py` | Lazy public names, the shared `docker` client, serialized deferred imports |
+| `pywhales/docker_client.py` | Public client, lazy command-group binding, top-level aliases |
 | `pywhales/client_config.py` | Shared client options, command assembly, reloadable resource bases |
 | `pywhales/_execution_policy.py` | Originating-config carrier and per-launch execution policy |
 | `pywhales/_inspect_validation.py` | Context, plugin, and task batch-response validation |
@@ -70,7 +71,7 @@ Bounded observation sits on top of the command groups:
 
 | Symbol | File | Role |
 | --- | --- | --- |
-| `DockerClient` | `pywhales/docker_client.py` | Public facade and shared-config command-group wiring |
+| `DockerClient` | `pywhales/docker_client.py` | Public facade; builds command groups and aliases on first use over one shared config |
 | `ClientConfig` | `pywhales/client_config.py` | Dataclass holding CLI, connection, Compose, and execution settings |
 | `Command` | `pywhales/client_config.py` | Argument-list builder with option/flag helpers |
 | `ReloadableObject` | `pywhales/client_config.py` | Resource identity and refreshed inspection data |

@@ -92,9 +92,12 @@ and a close without a selected stop have `None`. Launch and admission decision
 records have no stop-reason field. This adds attribution without changing the
 existing outcome categories or launch/refusal correlation.
 
-A client-level `max_captured_output_bytes` overflow outside an observation scope
-raises `ObservationLimitError` with reason `response` and records one `limit`
-completion with stop reason `response`. It adds no stop reason or schema field.
+A client-level `max_captured_output_bytes` overflow, in a captured launch outside
+an observation scope, while non-streamed `logs()` collect text, while
+`image.load()` reads its output or while a failed `image.save()` reads its
+stderr, raises `ObservationLimitError` with reason `response` and records one
+`limit` completion with stop reason `response`; a failed save's `stderr_bytes` is
+the limit plus the one detection byte. It adds no stop reason or schema field.
 See [Cap captured output](client-and-errors.md#cap-captured-output).
 
 Archive diagnostic overflow raises `ObservationLimitError` with reason
@@ -106,7 +109,9 @@ for concurrent output draining, error precedence and cleanup.
 
 A post-exit drain that `post_exit_drain_idle_timeout` ends isn't a stop. The
 launch completes with the CLI's own result, `"success"` or `"failure"`, and
-`stop_reason` `None`; it never reports `"timeout"` or `"limit"`. See
+`stop_reason` `None`; the idle expiry itself never reports `"timeout"` or
+`"limit"` (a client output cap that the drained stderr overflows still does, as
+above). See
 [Bound post-exit draining](client-and-errors.md#bound-post-exit-draining). With
 `stream_stderr_retention_bytes` set, an owned stream keeps only the newest
 stderr bytes, so its stderr history can't hit the buffer limit: no

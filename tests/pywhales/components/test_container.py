@@ -20,6 +20,7 @@ from pytest_mock import MockerFixture
 import pywhales
 from pywhales import DockerClient, Image, docker
 from pywhales.client_config import ClientConfig, ParsingError
+from pywhales.components.container import cli_wrapper as container_cli
 from pywhales.components.container.cli_wrapper import ContainerStats
 from pywhales.components.container.models import (
     ContainerInspectResult,
@@ -39,6 +40,13 @@ from tests.pywhales.components.hydration_fakes import (
     FakeCli,
     fake_daemon,
     identity_of,
+)
+from tests.pywhales.components.log_cap_fakes import (
+    LOG_CAP_CASES,
+    STREAM_CASE,
+    LogCapCase,
+    assert_capped_logs,
+    capped_logs_client,
 )
 from tests.pywhales.components.repr_fakes import assert_handle_reprs
 
@@ -1026,6 +1034,29 @@ def test_eager_container_logs_preserve_text_when_child_exits(source: str) -> Non
         assert output == "first\nlast"
         assert raw._process.returncode == 0
         assert all(not thread.is_alive() for thread in raw._threads)
+
+
+@pytest.mark.parametrize("case", LOG_CAP_CASES, ids=lambda case: case.name)
+def test_eager_container_logs_honor_the_client_output_cap(
+    case: LogCapCase, tmp_path: Path, mocker: MockerFixture
+) -> None:
+    client = capped_logs_client(case, tmp_path)
+    mocker.patch.object(client.container, "inspect")
+    start = mocker.spy(container_cli, "stream_stdout_and_stderr")
+
+    assert_capped_logs(
+        case, start, lambda: client.container.logs("workload", follow=case.follow)
+    )
+
+
+def test_streaming_container_logs_ignore_the_client_output_cap(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    client = capped_logs_client(STREAM_CASE, tmp_path)
+    mocker.patch.object(client.container, "inspect")
+
+    with client.container.logs("workload", stream=True) as output:
+        assert list(output) == [("stdout", b"abcdefghij\n")]
 
 
 @pytest.mark.parametrize("source", ["stdout", "stderr"])

@@ -8,14 +8,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Event, Lock
 from types import TracebackType
-from typing import Self, override
+from typing import TYPE_CHECKING, Self, override
 
 from pywhales.exceptions import (
     ObservationCancelled,
     ObservationLimitError,
     ObservationTimeout,
 )
-from pywhales.inventory import InspectionPolicy
+
+if TYPE_CHECKING:
+    from pywhales.inventory import InspectionPolicy
 
 
 class CancelToken(Event):
@@ -525,6 +527,9 @@ def observation(
     child_limit = policy.max_concurrent_children
     archive_stderr_limit = policy.max_total_archive_stderr_bytes
     if parent is not None:
+        # An enclosing scope exists, so its policy already loaded this module.
+        from pywhales.inventory import InspectionPolicy
+
         policy = InspectionPolicy(
             max_references=min(parent.policy.max_references, policy.max_references),
             max_argv_bytes=min(parent.policy.max_argv_bytes, policy.max_argv_bytes),

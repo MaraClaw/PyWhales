@@ -28,9 +28,13 @@ from pywhales.telemetry import (
 from pywhales.utils import MappedProcessStream, stream_stdout_and_stderr
 
 
-def command(records: list[TelemetryRecord], code: str) -> list[object]:
+def command(
+    records: list[TelemetryRecord], code: str, cap: int | None = None
+) -> list[object]:
     config = ClientConfig(
-        client_call=[sys.executable], telemetry_observer=records.append
+        client_call=[sys.executable],
+        telemetry_observer=records.append,
+        max_captured_output_bytes=cap,
     )
     return [*config.docker_cmd, "-c", code]
 
@@ -676,6 +680,44 @@ def test_reader_buffer_overflow_never_outranks_an_earlier_stop(
             next(stream)
 
         assert completion(records).stop_reason == reason
+    finally:
+        stream.close()
+
+
+@pytest.mark.parametrize(
+    ("writes", "counted"),
+    [
+        ("os.write(1,b'secret'); os.write(2,b'xyz')", (6, 3)),
+        ("os.write(1,b'secret' * 20)", (9, 0)),
+    ],
+    ids=["across-streams", "one-oversized-read"],
+)
+def test_response_limit_overflow_completes_as_limit_with_response_reason(
+    writes: str, counted: tuple[int, int]
+) -> None:
+    records: list[TelemetryRecord] = []
+    stream = stream_stdout_and_stderr(
+        command(records, f"import os; {writes}; input()", cap=8),
+        pipe_stdin=True,
+        cap_output=True,
+    )
+    try:
+        with pytest.raises(ObservationLimitError) as failure:
+            list(stream)
+        stream.close()
+
+        assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+            "response",
+            8,
+            9,
+        )
+        assert "secret" not in str(failure.value) + repr(failure.value)
+        completed = completion(records)
+        assert (completed.outcome, completed.stop_reason) == ("limit", "response")
+        assert (completed.stdout_bytes, completed.stderr_bytes) == counted
+        assert completed.return_code == stream._process.returncode
+        assert list(stream) == []
+        assert completion(records) is completed
     finally:
         stream.close()
 
