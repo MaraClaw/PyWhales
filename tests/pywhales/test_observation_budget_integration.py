@@ -569,9 +569,13 @@ def test_stream_budget_wins_a_same_read_tie_with_the_aggregate() -> None:
     assert_reaped(stream)
 
 
-def capped_stream(cap: int | None, code: str) -> ProcessStream:
+def capped_stream(
+    cap: int | None, code: str, *, pipe_stdin: bool = False
+) -> ProcessStream:
     config = ClientConfig(client_call=[sys.executable], max_captured_output_bytes=cap)
-    return stream_stdout_and_stderr([*config.docker_cmd, "-c", code], cap_output=True)
+    return stream_stdout_and_stderr(
+        [*config.docker_cmd, "-c", code], pipe_stdin=pipe_stdin, cap_output=True
+    )
 
 
 @pytest.mark.parametrize(
@@ -596,6 +600,31 @@ def test_capped_stream_stops_one_byte_past_the_tighter_of_the_cap_and_the_scope_
     assert_reaped(stream)
     # The 100-byte burst is read only up to the first excess byte.
     assert [account.consumed for account in state.stream_accounts] == [effective + 1]
+
+
+def test_capped_stream_cuts_every_read_by_the_bytes_already_counted() -> None:
+    gated = (
+        "import os, sys; os.write(1, b'abc\\n'); "
+        "sys.stdin.buffer.read(1); os.write(1, b'x' * 100)"
+    )
+    with observation(replace(BASE, max_total_stream_bytes=10_000)) as state:
+        stream = capped_stream(8, gated, pipe_stdin=True)
+    with stream:
+        assert next(stream) == ("stdout", b"abc\n")
+        assert stream.stdin is not None
+        stream.stdin.write(b"go\n")
+        stream.stdin.flush()
+        with pytest.raises(ObservationLimitError) as failure:
+            next(stream)
+
+    assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+        "response",
+        8,
+        9,
+    )
+    assert_reaped(stream)
+    # The second read asks for the 5 bytes the cap still allows, not for 9.
+    assert [account.consumed for account in state.stream_accounts] == [9]
 
 
 @pytest.mark.parametrize(

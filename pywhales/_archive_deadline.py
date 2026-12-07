@@ -91,6 +91,14 @@ class ArchiveDeadline:
     ``record_read`` stay outside it, and the readiness waits hold no account lock.
     A scope with only that budget is retained, with a reaper, but adds no timer.
 
+    A response limit, set only for a load that collects its stdout, counts the
+    bytes ``read()`` and the concurrent stdout reader take, with or without a
+    scope, and charges no response account. Each read is cut to one byte past
+    what the limit still allows, so the first excess byte is the only one read
+    beyond it. That byte stops the transfer with reason ``response`` through the
+    same path as a stream overflow and wins a same-read tie with a stream or
+    aggregate overflow. Diagnostic stderr and the watchdog's drains stay uncounted.
+
     An archive stderr allowance enables independent output readers for uploads
     and a diagnostic reader for saves. Per-pipe locks protect readiness waits;
     the accounting lock covers only nonblocking operations. The enabled watcher
@@ -121,6 +129,7 @@ class ArchiveDeadline:
         observation: ObservationState | None = None,
         reservation: _ChildReservation | None = None,
         post_exit_drain_idle_timeout: float | None = None,
+        response_limit: int | None = None,
     ) -> None:
         """Start the owner's workers for a launched archive child.
 
@@ -135,6 +144,9 @@ class ArchiveDeadline:
                 may wait without data after the CLI exited on its own, or
                 ``None`` to wait untimed. Expiry ends the drain at EOF without
                 an error and keeps the exit status.
+            response_limit: Positive byte limit on the stdout the caller collects,
+                or ``None`` for none. The first byte past it stops the transfer
+                with an ``ObservationLimitError`` of reason ``response``.
         """
         from pywhales._observation import needs_cancel_poll
 
@@ -158,6 +170,8 @@ class ArchiveDeadline:
         self._stop: _Stop | None = None
         self._stop_lock = Lock()
         self._limit: ObservationLimitError | None = None
+        self._response_limit = response_limit
+        self._response_read = 0
         self.expired = False
         self.stdout: bytes | None = None
         self.stderr: bytes | None = None
@@ -776,11 +790,11 @@ class ArchiveDeadline:
     def _read_charged(
         self, pipe: IO[bytes], size: int
     ) -> tuple[bytes, ObservationLimitError | None]:
-        """Read once for the caller thread, allowed by the scope's budgets; lock held.
+        """Read once for the caller thread under its limits and budgets; lock held.
 
-        The read is cut so a stream budget flags its overflow at the first excess
-        byte, and the aggregate accounts allow and charge it in the same locked
-        step. Watchdog drains never come through here.
+        The read is cut so the response limit and a stream budget flag their
+        overflow at the first excess byte, and the aggregate accounts allow and
+        charge it in the same locked step. Watchdog drains never come through here.
 
         Returns:
             The bytes and the ``total_io`` error this read caused, if any.
@@ -789,6 +803,8 @@ class ArchiveDeadline:
             BlockingIOError: Nothing is readable; no account was charged.
             ObservationLimitError: An aggregate account was already overflowed.
         """
+        if self._response_limit is not None:
+            size = min(size, self._response_limit - self._response_read + 1)
         scope = self._scope
         if scope is None:
             return self._read(pipe, size), None
@@ -810,10 +826,10 @@ class ArchiveDeadline:
             DockerTimeout: The command deadline expired and the child was reaped.
             ObservationTimeout: The observation deadline passed first.
             ObservationCancelled: An observation token was set.
-            ObservationLimitError: A caller-thread read overflowed a stream
-                account (reason ``total_stream``), or a write found a stdin
-                account exhausted (reason ``total_stdin``), and the child was
-                reaped.
+            ObservationLimitError: A caller-thread read overflowed the response
+                limit (reason ``response``) or a stream account (reason
+                ``total_stream``), or a write found a stdin account exhausted
+                (reason ``total_stdin``), and the child was reaped.
         """
         released = self.released.is_set()
         if self.expired:
@@ -863,20 +879,28 @@ class ArchiveDeadline:
         kill_launch(self.process)
 
     def _charge(self, chunk: bytes, overflow: ObservationLimitError | None) -> bool:
-        """Charge a caller-thread read to the stream accounts; the lock is held.
+        """Charge a caller-thread read to the response limit and stream accounts.
 
-        A stream overflow wins over the aggregate ``overflow`` the same read caused.
+        The lock is held. The response limit counts every read, with or without a
+        scope. Its overflow wins over the same read's stream overflow, and both
+        win over the aggregate ``overflow`` that read caused.
 
         Returns:
             Whether the read overflowed and the chunk must be discarded.
         """
-        scope = self._scope
-        if scope is None or not chunk:
+        if not chunk:
             return False
-        try:
-            scope.charge_stream(len(chunk))
-        except ObservationLimitError as error:
-            overflow = error
+        scope = self._scope
+        if scope is not None:
+            try:
+                scope.charge_stream(len(chunk))
+            except ObservationLimitError as error:
+                overflow = error
+        limit = self._response_limit
+        if limit is not None:
+            self._response_read += len(chunk)
+            if self._response_read > limit:
+                overflow = ObservationLimitError("response", limit, limit + 1)
         if overflow is None:
             return False
         self._exceed(overflow)

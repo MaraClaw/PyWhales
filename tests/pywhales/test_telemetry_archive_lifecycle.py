@@ -2,6 +2,7 @@ import errno
 import sys
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
 from subprocess import Popen
@@ -705,6 +706,48 @@ def test_load_stream_budget_charges_only_the_output_read(
     assert completed.outcome == ("success" if fits else "limit")
     assert completed.stdin_bytes == 4096
     assert state.stream_accounts[0].consumed == 21
+
+
+@pytest.mark.parametrize("diagnostics", [None, 64])
+@pytest.mark.parametrize(("cap", "fits"), [(21, True), (20, False)])
+def test_load_client_cap_reports_the_response_limit(
+    cap: int, fits: bool, diagnostics: int | None
+) -> None:
+    records: list[TelemetryRecord] = []
+    code = (
+        "import sys; sys.stdin.buffer.read(); "
+        "sys.stdout.write('Loaded image: sample\\n')"
+    )
+    client = DockerClient(
+        client_call=[sys.executable, "-c", code],
+        telemetry_observer=records.append,
+        max_captured_output_bytes=cap,
+    )
+    scope = (
+        nullcontext()
+        if diagnostics is None
+        else observation(scope_policy(diagnostics=diagnostics))
+    )
+    with scope:
+        if fits:
+            assert client.image.load(b"x" * 4096) == ["sample"]
+        else:
+            with pytest.raises(ObservationLimitError) as failure:
+                client.image.load(b"x" * 4096)
+            assert (
+                failure.value.reason,
+                failure.value.limit,
+                failure.value.measured,
+            ) == ("response", 20, 21)
+
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert len(records) == 2
+    assert (completed.family, completed.outcome, completed.stop_reason) == (
+        "archive_load",
+        "success" if fits else "limit",
+        None if fits else "response",
+    )
 
 
 @pytest.mark.parametrize("operation", ["save", "load"])

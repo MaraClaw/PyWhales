@@ -1006,9 +1006,7 @@ def _start_process(
             policy.environment, env, frozen=policy.frozen_environment
         )
 
-    response_limit = policy.max_captured_output_bytes if cap_output else None
-    if response_limit is not None and observation is not None:
-        response_limit = min(response_limit, observation.policy.max_response_bytes)
+    response_limit = policy.collected_output_limit(observation) if cap_output else None
 
     telemetry = ExecutionTelemetry(policy.telemetry_observer, "stream")
     args: list[str] | None = None

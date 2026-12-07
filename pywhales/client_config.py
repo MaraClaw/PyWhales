@@ -184,9 +184,10 @@ class ClientConfig:
             interpolation overlays. Defaults to false.
         max_captured_output_bytes: Positive cap on combined stdout and stderr
             bytes per launch, or ``None`` for no client cap. It bounds captured
-            output and the text collected by non-streamed container, service,
-            task and Compose ``logs()``, never ``stream=True`` logs. A tighter
-            observation response limit still applies.
+            output, the text collected by non-streamed container, service, task
+            and Compose ``logs()``, and the output ``image.load()`` reads, never
+            ``stream=True`` logs. A tighter observation response limit still
+            applies.
         post_exit_drain_idle_timeout: Positive finite seconds to wait for pipe
             progress after natural CLI exit, or ``None`` to keep existing waits.
         stream_stderr_retention_bytes: Positive byte cap on retained stderr

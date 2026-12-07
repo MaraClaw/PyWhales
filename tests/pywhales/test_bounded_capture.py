@@ -51,6 +51,7 @@ from pywhales.exceptions import (
 from pywhales.inventory import InspectionPolicy, InventoryRequest, capture_inventory
 from pywhales.telemetry import CompletionRecord, LaunchRecord, TelemetryRecord
 from pywhales.utils import run, stream_stdout_and_stderr
+from tests.pywhales.components.log_cap_fakes import KILLED
 from tests.pywhales.process_groups import Grandchild, holder, stdin_from
 
 
@@ -1951,6 +1952,193 @@ def test_archive_stream_budget_wins_a_same_read_tie_with_the_aggregate(
 
     assert (failure.value.reason, failure.value.limit) == ("total_stream", 5)
     assert state.stream_accounts[0].consumed == state.io_accounts[0].consumed == 6
+
+
+LOAD_SAMPLE = "import sys; sys.stdin.buffer.read(); print('Loaded image: sample')"
+LOAD_SAMPLE_AND_LINGER = (
+    "import sys, time; sys.stdin.buffer.read(); "
+    "print('Loaded image: sample', flush=True); time.sleep(5)"
+)
+FLOOD_AND_LINGER = "import os, time; os.write(1, b'x' * 100); time.sleep(5)"
+GATED_BURST = (
+    "import os, sys; os.write(1, b'abc\\n'); "
+    "sys.stdin.buffer.read(1); os.write(1, b'x' * 100)"
+)
+
+
+def load_client(code: str, cap: int | None) -> DockerClient:
+    return DockerClient(
+        client_call=[sys.executable, "-c", code], max_captured_output_bytes=cap
+    )
+
+
+def enter_load_scope(stack: ExitStack, mode: str) -> None:
+    if mode == "scoped":
+        stack.enter_context(observation(policy()))
+    elif mode == "diagnostic":
+        stack.enter_context(observation(diagnostic_policy(64)))
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("mode", ["no-deadline", "unobserved", "scoped", "diagnostic"])
+@pytest.mark.parametrize(("cap", "fits"), [(21, True), (20, False)])
+def test_archive_load_output_passes_the_client_cap_by_exactly_one_byte(
+    mode: str, cap: int, fits: bool, children: list[subprocess.Popen[bytes]]
+) -> None:
+    client = load_client(LOAD_SAMPLE if fits else LOAD_SAMPLE_AND_LINGER, cap)
+    timeout = None if mode == "no-deadline" else 10
+
+    with ExitStack() as stack:
+        enter_load_scope(stack, mode)
+        if fits:
+            assert client.image.load(b"archive", timeout=timeout) == ["sample"]
+        else:
+            with pytest.raises(ObservationLimitError) as failure:
+                client.image.load(b"archive", timeout=timeout)
+            assert (
+                failure.value.reason,
+                failure.value.limit,
+                failure.value.measured,
+            ) == ("response", cap, cap + 1)
+
+    assert_released(children[0])
+    assert children[0].returncode == (0 if fits else KILLED)
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("binding", [False, True], ids=["response-only", "binding"])
+@pytest.mark.parametrize(
+    ("cap", "scope_limit", "effective"), [(64, 8, 8), (5, 1024, 5)]
+)
+def test_archive_load_stops_at_the_tighter_of_the_client_cap_and_the_scope_limit(
+    cap: int,
+    scope_limit: int,
+    effective: int,
+    binding: bool,
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = load_client(LOAD_SAMPLE_AND_LINGER, cap)
+    scope = policy(response=scope_limit)
+    if binding:
+        scope = replace(scope, max_total_stream_bytes=10_000)
+
+    with observation(scope), pytest.raises(ObservationLimitError) as failure:
+        client.image.load(b"archive", timeout=10)
+
+    assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+        "response",
+        effective,
+        effective + 1,
+    )
+    assert_released(children[0])
+    assert children[0].returncode == KILLED
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_archive_load_cap_is_snapshotted_before_any_input_is_pulled(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = load_client(LOAD_SAMPLE_AND_LINGER, 20)
+
+    def chunks() -> Iterator[bytes]:
+        client.client_config.max_captured_output_bytes = None
+        yield b"archive"
+
+    with pytest.raises(ObservationLimitError) as failure:
+        client.image.load(chunks(), timeout=10)
+
+    assert (failure.value.limit, failure.value.measured) == (20, 21)
+    assert_released(children[0])
+
+
+def test_archive_load_without_a_client_cap_stays_outside_the_scope_limit() -> None:
+    client = load_client(LOAD_SAMPLE, None)
+
+    with observation(policy(response=5)):
+        assert client.image.load(b"archive") == ["sample"]
+
+
+def test_archive_load_under_the_client_cap_never_charges_total_response() -> None:
+    client = load_client(LOAD_SAMPLE, 1024)
+
+    with observation(replace(policy(), max_total_response_bytes=1)) as state:
+        assert client.image.load(b"archive") == ["sample"]
+
+    assert state.response_accounts[0].consumed == 0
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("diagnostics", [None, 4])
+@pytest.mark.parametrize(
+    "bounds", [{"max_total_stream_bytes": 5}, {"max_total_io_bytes": 5}]
+)
+def test_archive_load_response_limit_wins_a_same_read_tie_with_scope_budgets(
+    bounds: dict[str, int], diagnostics: int | None
+) -> None:
+    client = load_client(FLOOD_AND_LINGER, 5)
+    scope = replace(policy(), max_total_archive_stderr_bytes=diagnostics, **bounds)
+
+    with observation(scope) as state, pytest.raises(ObservationLimitError) as failure:
+        client.image.load(b"", timeout=10)
+
+    assert (failure.value.reason, failure.value.limit) == ("response", 5)
+    assert [
+        account.consumed for account in (*state.stream_accounts, *state.io_accounts)
+    ] == [6]
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("diagnostics", [None, 4])
+def test_archive_load_reads_one_byte_past_the_client_cap_and_no_more(
+    diagnostics: int | None,
+) -> None:
+    client = load_client(FLOOD_AND_LINGER, 5)
+    scope = replace(
+        policy(),
+        max_total_stream_bytes=10_000,
+        max_total_archive_stderr_bytes=diagnostics,
+    )
+
+    with observation(scope) as state, pytest.raises(ObservationLimitError):
+        client.image.load(b"", timeout=10)
+
+    assert [account.consumed for account in state.stream_accounts] == [6]
+
+
+def test_archive_owner_cuts_every_read_by_the_bytes_already_counted() -> None:
+    command = [sys.executable, "-c", GATED_BURST]
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
+        owner = ArchiveDeadline(process, command, None, raw=False, response_limit=8)
+        try:
+            assert owner.read(process.stdout) == b"abc\n"
+            owner.write(process.stdin, b"go")
+            process.stdin.close()
+            with pytest.raises(ObservationLimitError) as failure:
+                owner.read(process.stdout)
+        finally:
+            owner.close()
+
+    assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+        "response",
+        8,
+        9,
+    )
+    # The second read asks for the 5 bytes the cap still allows, not for 9.
+    assert owner.stdout_bytes == 9
+    assert_released(process)
+
+
+def test_archive_save_is_never_capped_by_the_client_cap() -> None:
+    client = DockerClient(
+        client_call=[sys.executable, "-c", "import os; os.write(1, b'x' * 100)"],
+        max_captured_output_bytes=5,
+    )
+
+    with patch.object(client.image, "inspect", return_value=[]):
+        assert b"".join(client.image.save("sample")) == b"x" * 100
 
 
 @pytest.mark.usefixtures("owned_threads_end")

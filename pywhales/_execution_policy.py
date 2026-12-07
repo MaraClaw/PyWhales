@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from types import MappingProxyType
-from typing import Final, Protocol, Self
+from typing import TYPE_CHECKING, Final, Protocol, Self
 
 from pywhales._environment import (
     EnvironmentFailure,
@@ -19,6 +19,9 @@ from pywhales._environment import (
     resolve_environment,
 )
 from pywhales.telemetry import TelemetryObserver
+
+if TYPE_CHECKING:
+    from pywhales._observation import ObservationState
 
 
 class ExecutionPolicySource(Protocol):
@@ -120,6 +123,26 @@ class ExecutionPolicy:
     max_captured_output_bytes: int | None = None
     post_exit_drain_idle_timeout: float | None = None
     stream_stderr_retention_bytes: int | None = None
+
+    def collected_output_limit(
+        self, observation: ObservationState | None
+    ) -> int | None:
+        """Return the byte limit on output a call collects into memory.
+
+        Only a client ``max_captured_output_bytes`` sets one, even inside an
+        observation, where the smaller of that cap and the scope's
+        ``max_response_bytes`` applies.
+
+        Args:
+            observation: Scope active at launch, or ``None`` when unobserved.
+
+        Returns:
+            The positive limit, or ``None`` when the call's output is unbounded.
+        """
+        limit = self.max_captured_output_bytes
+        if limit is not None and observation is not None:
+            limit = min(limit, observation.policy.max_response_bytes)
+        return limit
 
 
 class BufferDefault(Enum):

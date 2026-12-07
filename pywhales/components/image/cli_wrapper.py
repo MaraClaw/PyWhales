@@ -244,13 +244,25 @@ def _own_archive(
     observation: ObservationState | None,
     reservation: _ChildReservation | None,
     post_exit_drain_idle_timeout: float | None,
+    response_limit: int | None = None,
 ) -> ArchiveDeadline:
     """Start the archive watchdog, passing the scope along only when observed.
 
-    The post-exit idle bound is forwarded only when set, so an owner without it
-    is built exactly as before.
+    The post-exit idle bound and the response limit are forwarded only when set,
+    so an owner without them is built exactly as before.
     """
     try:
+        if response_limit is not None:
+            return ArchiveDeadline(
+                process,
+                command,
+                deadline,
+                raw=raw,
+                observation=observation,
+                reservation=reservation,
+                post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
+                response_limit=response_limit,
+            )
         if post_exit_drain_idle_timeout is not None:
             return ArchiveDeadline(
                 process,
@@ -878,6 +890,15 @@ class ImageCLI(DockerCLICaller):
         output has arrived for that long: the CLI's exit status is reported and
         the launch is killed, including its process group where it has one.
 
+        With a client `max_captured_output_bytes`, the output the load reads is
+        bounded: a path load counts the raw stdout and stderr bytes, and byte
+        input counts stdout, whose stderr is inherited or bounded by
+        `max_total_archive_stderr_bytes`. Inside `observation()` the smaller of
+        the cap and `max_response_bytes` applies, and nothing is charged to
+        `max_total_response_bytes`. The first byte past the limit kills and reaps
+        the local CLI and raises `ObservationLimitError` with reason `response`.
+        Without a cap nothing changes, even inside an observation.
+
         Args:
             input: Archive path, complete archive bytes, or an iterator of archive
                 byte chunks. Loading adds images and tags to the selected daemon.
@@ -903,7 +924,10 @@ class ImageCLI(DockerCLICaller):
             ObservationTimeout: An active observation deadline passed first.
             ObservationCancelled: An active observation token was set.
             ObservationLimitError: An active observation rejects the argv or
-                environment, before any CLI starts.
+                environment, before any CLI starts. With
+                `max_captured_output_bytes` set, also when the output passes it or
+                the smaller `max_response_bytes` of an enclosing observation; the
+                local CLI is killed and reaped.
         """
         validate_timeout(timeout)
         full_cmd = Command([*self.docker_cmd, "image", "load"])
@@ -918,12 +942,15 @@ class ImageCLI(DockerCLICaller):
 
         if isinstance(input, (str, Path)):
             all_tags = []
-            for _, stream_bytes in stream_stdout_and_stderr(full_cmd, timeout=timeout):
-                decoded = stream_bytes.decode()[:-1]
-                if not quiet:
-                    print(decoded)
-                if "Loaded image" in decoded:
-                    all_tags.append(decoded.split(" ")[-1])
+            with stream_stdout_and_stderr(
+                full_cmd, timeout=timeout, cap_output=True
+            ) as records:
+                for _, stream_bytes in records:
+                    decoded = stream_bytes.decode()[:-1]
+                    if not quiet:
+                        print(decoded)
+                    if "Loaded image" in decoded:
+                        all_tags.append(decoded.split(" ")[-1])
             return all_tags
 
         input_chunks = (input,) if isinstance(input, bytes) else input
@@ -970,6 +997,7 @@ class ImageCLI(DockerCLICaller):
                     observation=observation,
                     reservation=reservation,
                     post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
+                    response_limit=policy.collected_output_limit(observation),
                 )
                 try:
                     for buffer_bytes in input:

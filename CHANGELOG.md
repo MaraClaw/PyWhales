@@ -18,6 +18,21 @@
   bytes never charge `max_total_response_bytes`, and telemetry records one
   `limit` completion with stop reason `response`. Without a cap nothing changes,
   `stream=True` logs are never capped, and decoding stays strict UTF-8.
+- `DockerClient(max_captured_output_bytes=...)` now also caps the output
+  `image.load()` reads, which was unbounded. A path load counts the raw stdout
+  and stderr bytes through the same stream readers as `logs()`. Byte or iterator
+  input counts stdout in the direct archive owner, in the default and in the
+  diagnostic reader mode alike, because its stderr is inherited or has its own
+  `max_total_archive_stderr_bytes`. The limit is the launch snapshot, fixed
+  before any input is read, and inside `observation()` the smaller of the cap and
+  `max_response_bytes`, even for a scope that binds nothing else. The read that
+  passes it by one byte kills and reaps the local CLI and raises
+  `ObservationLimitError` with reason `response`, the limit and the limit plus
+  one, once; output of exactly the cap succeeds, and `max_total_response_bytes`
+  is never charged. A load that prints more than a configured cap now raises
+  where it used to return its tags. Without a cap nothing changes, and
+  `save()` is never capped. A path load also closes its stream when decoding
+  the output fails, instead of leaving the child to the reclaimer.
 - `import pywhales` loads 2 modules where it loaded 99: no command-group
   wrapper, resource model or `pywhales.inventory`. Public names import their
   module on first access, the shared `docker` client is built on first read,
@@ -47,9 +62,10 @@
 
 ### Documentation
 
-- Updated the consumer skill for the collected-log cap and lazy package
-  loading. It no longer says `stream_buffer_bytes` bounds log text collected
-  into a string.
+- Updated the consumer skill for the collected-log and image-load output caps
+  and lazy package loading. It no longer says `stream_buffer_bytes` bounds log
+  text collected into a string, or that retained load stdout needs its own
+  limit.
 
 ## 1.4.2
 
