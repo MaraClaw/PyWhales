@@ -7,6 +7,7 @@ newline-delimited stream the CLI prints.
 """
 
 import inspect
+import json
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -39,6 +40,16 @@ from tests.pywhales.components.argv_fakes import (
     calls,
     fake_cli_call,
     make_fake_cli,
+)
+from tests.pywhales.components.line_breaks import (
+    CONTROL_BREAK_IDS,
+    CONTROL_BREAKS,
+    JSON_BREAK_IDS,
+    JSON_BREAKS,
+    NON_LF_BREAK_IDS,
+    NON_LF_BREAKS,
+    broken_value,
+    json_line,
 )
 
 FULL_ID = "sha256:" + "ab12" * 16
@@ -1600,3 +1611,126 @@ def test_compose_run_and_execute_keep_workload_arguments_starting_with_dash(
     assert run_argv == ["compose", "run", "--no-tty", "app", "-la"]
     assert exec_argv[:2] == ["compose", "exec"]
     assert exec_argv[-2:] == ["app", "--version"]
+
+
+@pytest.mark.parametrize("char", NON_LF_BREAKS, ids=NON_LF_BREAK_IDS)
+def test_config_environment_ends_variables_at_lf_only(
+    tmp_path: Path, char: str
+) -> None:
+    client, _ = make_fake_cli(
+        tmp_path,
+        [Rule(match=("config",), stdout=f"FIRST=a{char}SECOND=b\r\nLAST=c\n")],
+    )
+
+    assert client.compose.config_environment() == {
+        "FIRST": f"a{char}SECOND=b",
+        "LAST": "c",
+    }
+
+
+@pytest.mark.parametrize("char", JSON_BREAKS, ids=JSON_BREAK_IDS)
+@pytest.mark.parametrize(
+    ("operation", "category", "field", "attribute"),
+    [
+        ("volumes", "compose_volumes", "Labels", "labels"),
+        ("stats", "compose_stats", "Name", "name"),
+    ],
+)
+def test_json_line_listings_frame_records_at_lf_only(
+    tmp_path: Path,
+    operation: Literal["volumes", "stats"],
+    category: str,
+    field: str,
+    attribute: str,
+    char: str,
+) -> None:
+    record = json.loads(get_all_jsons(category)[0].read_text())
+    stdout = json_line(record, field, char) + "\n" + _json_lines(category) + "\n"
+    client, _ = make_fake_cli(tmp_path, [Rule(match=(operation,), stdout=stdout)])
+
+    results = getattr(client.compose, operation)()
+
+    assert len(results) == 1 + len(get_all_jsons(category))
+    assert getattr(results[0], attribute) == broken_value(record, field, char)
+
+
+@pytest.mark.parametrize("char", CONTROL_BREAKS, ids=CONTROL_BREAK_IDS)
+@pytest.mark.parametrize(
+    ("operation", "category"),
+    [("volumes", "compose_volumes"), ("stats", "compose_stats")],
+)
+def test_json_line_listings_keep_control_breaks_inside_a_record(
+    tmp_path: Path,
+    operation: Literal["volumes", "stats"],
+    category: str,
+    char: str,
+) -> None:
+    line = json.dumps(json.loads(get_all_jsons(category)[0].read_text()))
+    client, _ = make_fake_cli(
+        tmp_path, [Rule(match=(operation,), stdout=f"{line}{char}{line}\n")]
+    )
+
+    with pytest.raises(ParsingError) as raised:
+        getattr(client.compose, operation)()
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+DASH_LOCAL = "-private-hosts.bak"
+
+
+@pytest.mark.parametrize("local", [DASH_LOCAL, Path(DASH_LOCAL)], ids=["str", "path"])
+def test_cp_encodes_dash_leading_local_endpoints(
+    tmp_path: Path, local: str | Path
+) -> None:
+    client, log = make_fake_cli(tmp_path)
+
+    client.compose.cp(("app", "/etc/hosts"), local)
+    client.compose.cp(local, ("app", "/-data"))
+    client.compose.cp("/abs/-hosts", ("app", "/data"))
+    client.compose.cp(("app", "/data"), "app:/-raw")
+
+    assert calls(log) == [
+        ["compose", "cp", "app:/etc/hosts", f"./{DASH_LOCAL}"],
+        ["compose", "cp", f"./{DASH_LOCAL}", "app:/-data"],
+        ["compose", "cp", "/abs/-hosts", "app:/data"],
+        ["compose", "cp", "app:/data", "app:/-raw"],
+    ]
+
+
+@pytest.mark.usefixtures("no_launch")
+@pytest.mark.parametrize("stream", ["-", Path("-")], ids=["str", "path"])
+@pytest.mark.parametrize("side", ["source", "destination"])
+def test_cp_rejects_a_standard_stream_on_either_side_before_lookup(
+    stream: str | Path, side: str
+) -> None:
+    service = ("app", "/data")
+
+    with pytest.raises(ValueError):
+        if side == "source":
+            DockerClient().compose.cp(stream, service)
+        else:
+            DockerClient().compose.cp(service, stream)
+
+
+@pytest.mark.parametrize("path", [DASH_LOCAL, Path(DASH_LOCAL)], ids=["str", "path"])
+def test_transformation_create_encodes_a_dash_leading_directory(
+    tmp_path: Path, path: str | Path
+) -> None:
+    client, log = make_fake_cli(tmp_path)
+
+    client.compose.bridge.transformations.create(path)
+
+    assert calls(log) == [
+        ["compose", "bridge", "transformations", "create", f"./{DASH_LOCAL}"]
+    ]
+
+
+@pytest.mark.usefixtures("no_launch")
+@pytest.mark.parametrize("stream", ["-", Path("-")], ids=["str", "path"])
+def test_transformation_create_rejects_a_standard_stream_before_lookup(
+    stream: str | Path,
+) -> None:
+    with pytest.raises(ValueError):
+        DockerClient().compose.bridge.transformations.create(stream)

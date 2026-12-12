@@ -46,12 +46,14 @@ from pywhales.utils import (
     ProcessStream,
     ValidPath,
     custom_parse_object_as,
+    file_operand,
     format_filters_for_cli,
     format_mapping_for_cli,
     format_port_arg,
     format_signal_arg,
     parse_ls_status_count,
     run,
+    split_lf_records,
     stream_stdout_and_stderr,
     to_list,
     validate_operands,
@@ -93,7 +95,7 @@ def _parse_config_hashes(output: str) -> dict[str, str]:
 
 def _parse_config_environment(output: str) -> dict[str, str]:
     environment: dict[str, str] = {}
-    for line in output.splitlines():
+    for line in split_lf_records(output):
         name, separator, value = line.partition("=")
         if not (name and separator):
             raise ParsingError("Unexpected compose config environment output")
@@ -119,7 +121,9 @@ def _parse_images(output: str) -> list[ComposeImage]:
 def _parse_json_lines[ModelT: BaseModel](
     model: type[ModelT], output: str
 ) -> list[ModelT]:
-    return [model.model_validate(loads_compat(line)) for line in output.splitlines()]
+    return [
+        model.model_validate(loads_compat(line)) for line in split_lf_records(output)
+    ]
 
 
 def _add_optional_bool(command: Command, name: str, value: bool | None) -> None:
@@ -768,9 +772,11 @@ class ComposeCLI(DockerCLICaller):
 
         The result includes every ambient variable the CLI inherits (see
         `inherited_environment_names`) as well as values from environment files,
-        so it can hold secrets. A value spanning several lines can't be told
-        apart from following variables: a continuation line without `=` raises
-        `ParsingError`, and one containing `=` is read as another variable.
+        so it can hold secrets. Only LF ends a variable, so U+2028, U+0085, a
+        lone CR or another line separator stays inside its value. A value
+        containing LF can't be told apart from following variables: a
+        continuation line without `=` raises `ParsingError`, and one containing
+        `=` is read as another variable.
 
         Returns:
             Variable names and values.
@@ -2676,7 +2682,9 @@ class ComposeCLI(DockerCLICaller):
         """Copy files or folders between a service container and the local filesystem.
 
         Byte iterators and the `-` stream form are not supported. The call waits
-        for the local copy CLI.
+        for the local copy CLI. A relative local path starting with `-` is
+        passed as `./<path>`, so Compose reads it as a path rather than an
+        option; other string endpoints are passed as written.
 
         Args:
             source: Local source path on the Python host, or a
@@ -2693,8 +2701,9 @@ class ComposeCLI(DockerCLICaller):
                 inherit the client default. Validated before the CLI is resolved.
 
         Raises:
-            ValueError: `timeout` is not positive and finite, or the service side of
-                an endpoint starts with `-`.
+            ValueError: `timeout` is not positive and finite, the service side of
+                an endpoint starts with `-`, or a local endpoint is `-`. Raised
+                before the CLI is resolved; the message names no operand.
             DockerTimeout: The local CLI exceeds its deadline and is killed and
                 reaped; a partial copy isn't undone.
             DockerException: The CLI fails, for example when the container is gone.
@@ -2707,16 +2716,18 @@ class ComposeCLI(DockerCLICaller):
                 if isinstance(endpoint, tuple)
             ]
         )
+        endpoints = [
+            f"{endpoint[0]}:{endpoint[1]}"
+            if isinstance(endpoint, tuple)
+            else str(file_operand(endpoint))
+            for endpoint in (source, destination)
+        ]
         full_cmd = Command([*self.docker_compose_cmd, "cp"])
         full_cmd.add_flag("--all", all)
         full_cmd.add_flag("--archive", archive)
         full_cmd.add_flag("--follow-link", follow_link)
         full_cmd.add_simple_arg("--index", index)
-        for endpoint in (source, destination):
-            if isinstance(endpoint, tuple):
-                full_cmd.append(f"{endpoint[0]}:{endpoint[1]}")
-            else:
-                full_cmd.append(str(endpoint))
+        full_cmd += endpoints
         run(full_cmd, timeout=timeout)
 
     def export(
