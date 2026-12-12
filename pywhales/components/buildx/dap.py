@@ -15,7 +15,7 @@ from types import MappingProxyType
 import pywhales.components.buildx.cli_wrapper
 from pywhales.client_config import DockerCLICaller
 from pywhales.enums import BuildxCall, BuildxProgress
-from pywhales.utils import ValidPath, run, validate_timeout
+from pywhales.utils import ValidPath, file_operand, run, validate_timeout
 
 
 class BuildxDapCLI(DockerCLICaller):
@@ -79,7 +79,9 @@ class BuildxDapCLI(DockerCLICaller):
         see `BuildxCLI.build` for their meaning.
 
         Args:
-            context_path: Local or remote build context accepted by Buildx.
+            context_path: Local or remote build context accepted by Buildx. `-`
+                is rejected, because the debug adapter owns standard input; a
+                relative path starting with `-` is passed as `./<path>`.
             add_hosts: Build-host names mapped to addresses.
             allow: Extra build entitlements; only grant them to trusted builds.
             attest: Attestation parameters, such as `{"type": "sbom"}`.
@@ -125,13 +127,14 @@ class BuildxDapCLI(DockerCLICaller):
                 it, and daemon-side build work is not cancelled.
 
         Raises:
-            ValueError: `timeout` is Boolean, nonpositive, or nonfinite, or
-                strict_env_transport rejects a build argument. Raised before
-                any launch.
+            ValueError: `timeout` is Boolean, nonpositive, or nonfinite,
+                `context_path` is `-`, or strict_env_transport rejects a build
+                argument. Raised before any launch; the message names no path.
             DockerTimeout: The local CLI exceeds its deadline.
             DockerException: The CLI exits unsuccessfully.
         """
         validate_timeout(timeout)
+        context_path = file_operand(context_path)
         full_cmd, child_env = pywhales.components.buildx.cli_wrapper._build_command(
             self.client_config,
             ("buildx", "dap", "build"),

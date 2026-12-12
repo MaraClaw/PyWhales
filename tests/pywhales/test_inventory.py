@@ -28,6 +28,14 @@ from pywhales.inventory import (
     InventoryRequest,
     capture_inventory,
 )
+from tests.pywhales.components.line_breaks import (
+    CONTROL_BREAK_IDS,
+    CONTROL_BREAKS,
+    JSON_BREAK_IDS,
+    JSON_BREAKS,
+    broken_value,
+    json_line,
+)
 
 KINDS: tuple[InventoryKind, ...] = (
     "container",
@@ -765,3 +773,26 @@ def test_public_manifest_inspect_stays_lenient() -> None:
     assert manifest_argvs(run) == [
         ["mock-docker", "manifest", "inspect", "ref", "--insecure"]
     ]
+
+
+@pytest.mark.parametrize("char", JSON_BREAKS, ids=JSON_BREAK_IDS)
+def test_builder_listing_frames_lines_at_lf_only(char: str) -> None:
+    config = ClientConfig(_client_call_with_path=["mock-docker"])
+    record = json.loads(builder_line("same"))
+    line = json_line(record, "Driver", char)
+    with run_builders(listing(line, line, builder_line("other"))):
+        snapshot = capture_inventory(
+            [request("builder", config, "same", "other")], policy=POLICY
+        )
+    assert [entry.id for entry in snapshot.records] == ["same", "other"]
+    payload = snapshot.records[0].payload
+    assert isinstance(payload, BuilderInspectResult)
+    assert payload.driver == broken_value(record, "Driver", char)
+
+
+@pytest.mark.parametrize("char", CONTROL_BREAKS, ids=CONTROL_BREAK_IDS)
+def test_builder_listing_keeps_control_breaks_inside_a_line(char: str) -> None:
+    config = ClientConfig(_client_call_with_path=["mock-docker"])
+    output = listing(builder_line("same") + char + builder_line("other"))
+    with run_builders(output), pytest.raises(ParsingError):
+        capture_inventory([request("builder", config, "same", "other")], policy=POLICY)

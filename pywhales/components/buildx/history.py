@@ -20,6 +20,7 @@ from pywhales.utils import (
     ValidPath,
     format_filters_for_cli,
     run,
+    split_lf_records,
     stream_stdout_and_stderr,
     to_list,
     validate_operands,
@@ -136,7 +137,7 @@ class BuildxHistoryCLI(DockerCLICaller):
         )
         return [
             parser.parse(_parse_record, line)
-            for line in run(full_cmd).splitlines()
+            for line in split_lf_records(run(full_cmd))
             if line.strip()
         ]
 

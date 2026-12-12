@@ -58,7 +58,9 @@ from pywhales.utils import (
     format_csv_fields_for_cli,
     format_filters_for_cli,
     format_mapping_for_cli,
+    path_operand,
     run,
+    split_lf_records,
     stream_stdout_and_stderr,
     to_list,
     to_seconds,
@@ -123,7 +125,7 @@ class Builder(ReloadableObject[BuilderInspectResult]):
         inspect_str = run(full_cmd)
         raw = self.client_config.raw_diagnostics
         parser = JsonOutputParser("builder listing", raw)
-        for line in inspect_str.splitlines():
+        for line in split_lf_records(inspect_str):
             builder_inspect_result = parser.parse(_parse_builder_line, line)
             if builder_inspect_result.name == reference:
                 return builder_inspect_result
@@ -218,7 +220,7 @@ def parse_builder_listing(
             name, or shares a name with a different line.
     """
     snapshots: dict[str, BuilderInspectResult] = {}
-    for line in dict.fromkeys(output.splitlines()):
+    for line in dict.fromkeys(split_lf_records(output)):
         try:
             snapshot = BuilderInspectResult.model_validate_json(line, strict=True)
         except ValueError as err:
@@ -978,7 +980,10 @@ class BuildxCLI(DockerCLICaller):
         builds stop. A bare loop break does not close the stream.
 
         Args:
-            context_path: Local or remote build context accepted by Buildx.
+            context_path: Local or remote build context accepted by Buildx. `-`
+                reads the context from the inherited standard input, and URL and
+                Git contexts are passed unchanged. A relative path starting with
+                `-` is passed as `./<path>`, the same in every launch branch.
             add_hosts: Build-host names mapped to addresses, such as
                 `{"build.example": "192.0.2.1"}`.
             allow: Extra build entitlements, such as `"network.host"` or
@@ -1084,6 +1089,7 @@ class BuildxCLI(DockerCLICaller):
         validate_timeout(timeout)
         if quiet and stream_logs:
             raise ValueError("quiet cannot be combined with stream_logs.")
+        context_path = path_operand(context_path)
         tags = to_list(tags)
         full_cmd, child_env = _build_command(
             self.client_config,
@@ -1470,7 +1476,7 @@ class BuildxCLI(DockerCLICaller):
         parser = JsonOutputParser("disk usage", self.client_config.raw_diagnostics)
         return [
             parser.parse(BuildxDiskUsage.model_validate_json, line)
-            for line in output.splitlines()
+            for line in split_lf_records(output)
         ]
 
     @overload
@@ -1616,8 +1622,7 @@ class BuildxCLI(DockerCLICaller):
         full_cmd += ["--format", "{{json . }}"]
         full_cmd.add_simple_arg("--timeout", to_seconds(status_timeout))
         output = run(full_cmd)
-        lines = output.splitlines()
-        lines = set(lines)
+        lines = set(split_lf_records(output))
 
         parser = JsonOutputParser("builder listing", self.client_config.raw_diagnostics)
         inspect_results = [parser.parse(_parse_builder_entry, line) for line in lines]
