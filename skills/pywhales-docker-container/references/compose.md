@@ -201,7 +201,7 @@ These methods are new in PyWhales 1.3.0. Each one takes a keyword-only local
 | --- | --- |
 | `attach(service, *, detach_keys=None, index=None, stdin=True, sig_proxy=True)` | `None`; inherits the caller's stdio and blocks until the CLI exits |
 | `commit(service, repository=None, *, author=None, changes=(), index=None, message=None, pause=True)` | `Image` |
-| `cp(source, destination, *, all=False, archive=False, follow_link=False, index=None)` | `None`; one side is a service path |
+| `cp(source, destination, *, all=False, archive=False, follow_link=False, index=None)` | `None`; one side is a service path; a dash-leading local path goes out as `./<path>`, and `-` raises `ValueError` |
 | `export(service, output, *, index=None)` | `None`; writes a tar file at `output` |
 | `images(services=None)` | `list[ComposeImage]`; no `timeout` |
 | `scale(scales, *, no_deps=False)` | `None`; `scales` is a mapping such as `{"app": 2}` |
@@ -218,7 +218,8 @@ so use it as a context manager. A `ComposeStats` snapshot carries `name`,
 `docker.compose.bridge.convert(*, output=None, templates=None,
 transformations=None, yes=False)` returns `None`.
 `bridge.transformations.list()` returns `list[ComposeTransformation]` and
-`bridge.transformations.create(path, *, from_=None)` returns `None`.
+`bridge.transformations.create(path, *, from_=None)` returns `None`; a
+dash-leading `path` goes out as `./<path>`, and `-` raises `ValueError`.
 
 Read the resolved configuration without rendering the whole model:
 
@@ -230,7 +231,9 @@ print(client.compose.config_hashes(["app"]))  # dict[str, str]
 `config_names(kind)` takes `"services"`, `"volumes"`, `"profiles"`, `"images"`,
 `"networks"`, or `"models"`. `config_hashes(services=None)` maps service names to
 hashes, `config_variables()` returns `list[ComposeVariable]`, and
-`config_environment()` returns `dict[str, str]`. `config(...)` gained the
+`config_environment()` returns `dict[str, str]`; only LF ends a variable, so a
+value holding U+2028 or a lone CR stays whole, but one containing LF can't be
+told apart. `config(...)` gained the
 keyword-only render modifiers `no_interpolate`, `no_normalize`,
 `no_path_resolution`, `no_consistency`, `no_env_resolution`,
 `lock_image_digests`, `resolve_image_digests`, `output`, and `quiet`.

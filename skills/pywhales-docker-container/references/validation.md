@@ -29,7 +29,7 @@ from another Docker library. Client construction and introspection don't
 establish daemon or plugin availability, and reading a command group such as
 `docker.compose` imports it for the first time.
 
-The guidance describes source APIs for project version 1.4.3.
+The guidance describes source APIs for project version 1.4.4.
 An installed version string alone isn't proof of support. Check the client's
 captured-output cap, post-exit drain idle bound, stream stderr retention and
 strict interpolation environment,

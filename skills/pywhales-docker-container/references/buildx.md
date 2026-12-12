@@ -18,6 +18,9 @@ image = docker.build(
 print(image)
 ```
 
+A relative context starting with `-` goes out as `./<path>`; `-` (a context read
+from standard input), URLs and Git contexts are passed unchanged.
+
 Use `load=True` when the result must be available in the local daemon. Keep a
 tag when using the `docker-container` driver so PyWhales can recover the loaded
 image. Without an explicit exporter, loading depends on the builder's driver.
@@ -228,7 +231,9 @@ for the shared raw-text rule.
 
 `buildx.dial_stdio(...)` and `buildx.dap.build(...)` inherit the caller's stdio,
 block until the CLI exits, and return `None`; neither captures output. Give them
-a `timeout` unless a blocking call is intended.
+a `timeout` unless a blocking call is intended. `dap.build()` passes a
+dash-leading context as `./<path>` but rejects `-` with `ValueError`, because the
+debugger owns stdin.
 
 `imagetools.create` adds `prefer_index`, `metadata_file`, `platforms`, and
 `progress`.
@@ -262,7 +267,9 @@ and on Windows, the plugin may keep serving in compare mode after you close it.
 
 `docker.buildx.policy.eval(source, *, file=None, platform=None, fields=None,
 print=False, ...)` and `docker.buildx.policy.test(path, *, filename=None,
-run=None, ...)` return the CLI's text as `str`.
+run=None, ...)` return the CLI's text as `str`. `policy.test()` raises
+`ValueError` before lookup for a `path` starting with `-`, because Buildx
+refuses absolute paths and `./`; use a path such as `policies/-strict`.
 
 `docker.buildx.replay.build(subject, ...)` returns a plan `dict` with
 `dry_run=True`, an owned `MappedProcessStream[str]` with `stream_logs=True`, and

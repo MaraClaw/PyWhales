@@ -593,7 +593,11 @@ quiet=False, timeout=None)` accepts a local path and a
 `(container, path_in_container)` endpoint, in either direction. Local paths refer
 to the Python host, unlike bind mounts. It returns `None` and doesn't accept
 byte iterators. `Container.copy_from()` and `copy_to()` forward the same
-copy flags and keyword-only local deadline.
+copy flags and keyword-only local deadline. A relative local path starting with
+`-` goes out as `./<path>`. A bare `-` source reads a tar from standard input,
+but a bare `-` destination raises `ValueError` before anything launches,
+because Docker would write the archive to stdout. A raw string such as
+`"web:/etc/hosts"` still names a container path.
 
 `docker.export(container, output, *, timeout=None)` writes the container
 filesystem to a local tar path and returns `None`; `Container.export()` takes
