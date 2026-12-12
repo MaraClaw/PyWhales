@@ -61,11 +61,14 @@ from pywhales.utils import (
     ValidPath,
     ValidPortMapping,
     custom_parse_object_as,
+    file_operand,
     format_cpuset,
     format_port_arg,
     format_signal_arg,
     format_time_arg,
+    path_operand,
     run,
+    split_lf_records,
     stream_stdout_and_stderr,
     to_list,
     to_seconds,
@@ -333,6 +336,8 @@ class Container(ReloadableObjectFromJson[ContainerInspectResult]):
         Args:
             container_path: Source path inside this container.
             local_path: Destination path on the Python host, not the daemon host.
+                A relative path starting with `-` is passed as `./<path>`;
+                `-` itself is rejected.
             archive: Copy all uid/gid information.
             follow_link: Always follow symlinks in the source path.
             quiet: Suppress progress output during the copy.
@@ -340,7 +345,8 @@ class Container(ReloadableObjectFromJson[ContainerInspectResult]):
                 to inherit the configured default.
 
         Raises:
-            ValueError: `timeout` is not positive and finite.
+            ValueError: `timeout` is not positive and finite, or `local_path`
+                is `-`. Nothing is launched.
             DockerTimeout: The local copy CLI exceeds its deadline.
         """
         return ContainerCLI(self.client_config).copy(
@@ -366,6 +372,8 @@ class Container(ReloadableObjectFromJson[ContainerInspectResult]):
 
         Args:
             local_path: Source path on the Python host, not the daemon host.
+                A relative path starting with `-` is passed as `./<path>`;
+                `-` reads a tar archive from the inherited standard input.
             container_path: Destination path inside this container.
             archive: Copy all uid/gid information.
             follow_link: Always follow symlinks in the source path.
@@ -1032,13 +1040,19 @@ class ContainerCLI(DockerCLICaller):
         Alias: `docker.copy(...)`
 
         Byte iterators are not supported. The call waits for the local copy CLI.
+        A relative local path starting with `-` is passed as `./<path>`, so
+        Docker reads it as a path rather than an option. A string endpoint is
+        otherwise passed as written, so `"ref:path"` still names a container.
 
         Args:
             source: Local source path on the Python host, or a
-                `(container_reference, path_in_container)` endpoint.
+                `(container_reference, path_in_container)` endpoint. `-` makes
+                Docker read a tar archive from the inherited standard input.
             destination: Local destination path on the Python host, or a
                 `(container_reference, path_in_container)` endpoint. Docker
-                requires exactly one container endpoint.
+                requires exactly one container endpoint. `-` is rejected,
+                because the archive Docker would write to standard output is
+                never returned.
             archive: Copy all uid/gid information.
             follow_link: Always follow symlinks in the source path.
             quiet: Suppress progress output during the copy.
@@ -1047,8 +1061,9 @@ class ContainerCLI(DockerCLICaller):
                 resolved or launched.
 
         Raises:
-            ValueError: `timeout` is not positive and finite.
-                An operand starts with `-`.
+            ValueError: `timeout` is not positive and finite, a container
+                reference starts with `-`, or the destination is `-`. Raised
+                before the CLI is resolved; the message names no operand.
             DockerTimeout: The local copy CLI exceeds its deadline and is killed
                 and reaped.
         """
@@ -1056,22 +1071,22 @@ class ContainerCLI(DockerCLICaller):
         for endpoint in (source, destination):
             if isinstance(endpoint, tuple):
                 validate_operands(endpoint[0])
-        full_cmd = Command([*self.docker_cmd, "container", "cp"])
-        full_cmd.add_flag("--archive", archive)
-        full_cmd.add_flag("--follow-link", follow_link)
-        full_cmd.add_flag("--quiet", quiet)
         target = destination[0] if isinstance(destination, tuple) else None
 
         if isinstance(source, tuple):
             source = f"{source[0]!s}:{source[1]}"
         else:
-            source = str(source)
+            source = str(path_operand(source))
 
         if isinstance(destination, tuple):
             destination = f"{destination[0]!s}:{destination[1]}"
         else:
-            destination = str(destination)
+            destination = str(file_operand(destination))
 
+        full_cmd = Command([*self.docker_cmd, "container", "cp"])
+        full_cmd.add_flag("--archive", archive)
+        full_cmd.add_flag("--follow-link", follow_link)
+        full_cmd.add_flag("--quiet", quiet)
         try:
             run([*full_cmd, source, destination], timeout=timeout)
         finally:
@@ -1404,14 +1419,18 @@ class ContainerCLI(DockerCLICaller):
 
         Returns:
             Filesystem paths mapped to the change codes emitted by Docker, such
-            as `A` for added, `C` for changed, or `D` for deleted.
+            as `A` for added, `C` for changed, or `D` for deleted. Docker
+            prints one path per line without escaping, and only LF ends a line
+            here, so a path containing U+2028, U+0085, a lone CR or another
+            separator stays one key. A path containing LF itself can't be told
+            apart from two changes and comes back split.
         """
         validate_operands(container)
         full_cmd = Command([*self.docker_cmd, "diff", container])
 
         result_dict = {}
         result = run(full_cmd)
-        for line in result.splitlines():
+        for line in split_lf_records(result):
             result_dict[line[2:]] = line[0]
         return result_dict
 

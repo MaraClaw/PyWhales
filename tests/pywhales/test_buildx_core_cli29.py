@@ -8,13 +8,15 @@ import io
 import json
 import shutil
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
+from types import MappingProxyType
 from unittest.mock import Mock, patch
 
 import pytest
 
+import pywhales.components.buildx.cli_wrapper as buildx_cli
 from pywhales import DockerClient
 from pywhales.client_config import ClientConfig, ParsingError
 from pywhales.components.buildx.cli_wrapper import Builder
@@ -31,6 +33,14 @@ from tests.pywhales.components.argv_fakes import (
     fake_cli_call,
     make_fake_cli,
     records,
+)
+from tests.pywhales.components.line_breaks import (
+    CONTROL_BREAK_IDS,
+    CONTROL_BREAKS,
+    JSON_BREAK_IDS,
+    JSON_BREAKS,
+    broken_value,
+    json_line,
 )
 
 _BUILDER_LINE = json.dumps({"Name": "selected", "Driver": "docker"})
@@ -1079,3 +1089,174 @@ def test_buildx_rejects_dash_operands_before_lookup(
 
     assert DASH_OPERAND not in str(rejected.value)
     assert DASH_OPERAND not in repr(rejected.value.args)
+
+
+@pytest.mark.parametrize("char", JSON_BREAKS, ids=JSON_BREAK_IDS)
+def test_disk_usage_frames_records_at_lf_only(tmp_path: Path, char: str) -> None:
+    record = json.loads(get_all_jsons("buildx_du")[0].read_text())
+    stdout = json_line(record, "Description", char) + "\n" + _usage_lines()
+    client, _ = make_fake_cli(tmp_path, [Rule(match=("du",), stdout=stdout)])
+
+    usage = client.buildx.disk_usage()
+
+    assert len(usage) == 5
+    assert usage[0].description == broken_value(record, "Description", char)
+
+
+@pytest.mark.parametrize("char", JSON_BREAKS, ids=JSON_BREAK_IDS)
+def test_builder_list_and_reload_frame_lines_at_lf_only(
+    tmp_path: Path, char: str
+) -> None:
+    record = {"Name": "selected", "Driver": "docker"}
+    line = json_line(record, "Driver", char)
+    other = json.dumps({"Name": "other", "Driver": "docker"})
+    client, log = make_fake_cli(
+        tmp_path, [Rule(match=("ls",), stdout=f"{line}\n{line}\r\n{other}\n")]
+    )
+    handle = Builder(client.client_config, "selected", is_immutable_id=True)
+
+    listed = client.buildx.list()
+
+    assert sorted(builder.name for builder in listed) == ["other", "selected"]
+    builders = {builder.name: builder for builder in listed}
+    driver = broken_value(record, "Driver", char)
+    held = builders["selected"]._held_inspect_result()
+    assert held is not None
+    assert held.driver == driver
+    assert handle.driver == driver
+    assert calls(log)[-1] == ["buildx", "ls", "--format", "{{json . }}"]
+
+
+@pytest.mark.parametrize("char", CONTROL_BREAKS, ids=CONTROL_BREAK_IDS)
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(lambda client: client.buildx.disk_usage(), id="disk-usage"),
+        pytest.param(lambda client: client.buildx.list(), id="list"),
+        pytest.param(
+            lambda client: (
+                Builder(client.client_config, "selected", is_immutable_id=True).driver
+            ),
+            id="reload",
+        ),
+    ],
+)
+def test_json_reads_keep_control_breaks_inside_a_record(
+    tmp_path: Path, read: Callable[[DockerClient], object], char: str
+) -> None:
+    usage = _usage_lines().split("\n")[0]
+    client, _ = make_fake_cli(
+        tmp_path,
+        [
+            Rule(match=("du",), stdout=f"{usage}{char}{usage}\n"),
+            Rule(match=("ls",), stdout=f"{_BUILDER_LINE}{char}{_BUILDER_LINE}\n"),
+        ],
+    )
+
+    with pytest.raises(ParsingError):
+        read(client)
+
+
+DASH_CONTEXT = "-private-ctx"
+_BUILT_ID = "sha256:" + "c" * 64
+
+
+def test_build_encodes_a_dash_leading_context_in_every_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builders = [
+        json.dumps({"Name": "docker-builder", "Driver": "docker"}),
+        json.dumps({"Name": "container-builder", "Driver": "docker-container"}),
+    ]
+    client, log = make_fake_cli(
+        tmp_path,
+        [
+            Rule(
+                match=("image", "inspect"),
+                stdout=json.dumps([{"Id": _BUILT_ID, "RepoTags": ["app:1"]}]),
+            ),
+            Rule(
+                match=("buildx", "inspect", "container-builder"),
+                stdout="Name: container-builder\n",
+            ),
+            Rule(match=("buildx", "inspect"), stdout="Name: docker-builder\n"),
+            Rule(match=("buildx", "ls"), stdout="\n".join(builders) + "\n"),
+        ],
+    )
+    real_run = buildx_cli.run
+
+    def run_writing_iidfile(
+        command: Sequence[str | Path],
+        *,
+        env: Mapping[str, str] = MappingProxyType({}),
+        capture_stderr: bool = True,
+        timeout: float | None = None,
+    ) -> str:
+        output = real_run(
+            command, env=env, capture_stderr=capture_stderr, timeout=timeout
+        )
+        argv = [str(part) for part in command]
+        if "--iidfile" in argv:
+            Path(argv[argv.index("--iidfile") + 1]).write_text(_BUILT_ID)
+        return output
+
+    monkeypatch.setattr(buildx_cli, "run", run_writing_iidfile)
+
+    for _ in client.buildx.build(Path(DASH_CONTEXT), stream_logs=True):
+        pass
+    client.buildx.build(DASH_CONTEXT, call="check")
+    client.buildx.build(DASH_CONTEXT, push=True)
+    client.buildx.build(
+        DASH_CONTEXT, builder="container-builder", load=True, tags="app:1"
+    )
+    client.buildx.build(DASH_CONTEXT, builder="docker-builder", load=True)
+
+    builds = [argv for argv in calls(log) if argv[:2] == ["buildx", "build"]]
+    assert len(builds) == 5
+    assert [argv[-1] for argv in builds] == [f"./{DASH_CONTEXT}"] * 5
+    assert all(DASH_CONTEXT not in argv for argv in builds)
+    assert "--iidfile" in builds[-1]
+    assert ["image", "inspect", "app:1"] in calls(log)
+    assert ["image", "inspect", _BUILT_ID] in calls(log)
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "-",
+        "https://github.com/example/app.git#main",
+        "git@github.com:example/app.git",
+        "/abs/-ctx",
+        "ctx/-sub",
+        "./-ctx",
+    ],
+    ids=["stdin", "url", "git", "absolute", "inner-dash", "already-prefixed"],
+)
+def test_build_forwards_other_contexts_unchanged(tmp_path: Path, context: str) -> None:
+    client, log = make_fake_cli(tmp_path)
+
+    client.buildx.build(context, push=True)
+
+    assert calls(log) == [["buildx", "build", "--push", context]]
+
+
+@pytest.mark.parametrize(
+    "context", [DASH_CONTEXT, Path(DASH_CONTEXT)], ids=["str", "path"]
+)
+def test_dap_build_encodes_a_dash_leading_context(
+    tmp_path: Path, context: str | Path
+) -> None:
+    client, log = make_fake_cli(tmp_path)
+
+    client.buildx.dap.build(context)
+
+    assert calls(log) == [["buildx", "dap", "build", f"./{DASH_CONTEXT}"]]
+
+
+@pytest.mark.usefixtures("no_launch")
+@pytest.mark.parametrize("stream", ["-", Path("-")], ids=["str", "path"])
+def test_dap_build_rejects_a_standard_stream_context_before_lookup(
+    stream: str | Path,
+) -> None:
+    with pytest.raises(ValueError):
+        DockerClient().buildx.dap.build(stream)

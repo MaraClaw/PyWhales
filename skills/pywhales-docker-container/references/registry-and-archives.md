@@ -319,7 +319,9 @@ temporary container, removed on exit, to move files between the local
 filesystem and an image; both forward `pull`, defaulting to `"missing"`, to
 container creation. `docker.import_(source, tag=...)` imports a tarball's
 contents as a new filesystem image; it is unrelated to `load`, which restores
-images previously produced by `save`/`docker save`. It returns an `Image` keyed
+images previously produced by `save`/`docker save`. A relative local `source`
+starting with `-` goes out as `./<path>`; `-` (standard input) and `http(s)://`
+URLs pass unchanged. It returns an `Image` keyed
 by the image ID Docker printed, without looking it up, so a lookup failure
 surfaces at the first property read or `reload()` instead of at the call. See
 [Create commands return lazy handles](client-and-errors.md#create-commands-return-lazy-handles).
@@ -358,7 +360,9 @@ missing image raises `NoSuchImage`.
 alias `docker.search` return `list[ImageSearchResult]` with `name`,
 `description`, `is_official`, and `star_count`. The call needs registry access.
 `filters` is a mapping or string pairs, and the typed keys are `is-official` and
-`stars`. Both methods take a local CLI `timeout`.
+`stars`. Both methods take a local CLI `timeout`. Records are split at LF only,
+so a Dockerfile step or description holding U+0085 or U+2028 parses instead of
+raising `ParsingError`.
 
 `image.list(tree=True)` returns the CLI's tree text as an unparsed `str`, not
 `Image` handles, and rejects `hydrate=True`. See

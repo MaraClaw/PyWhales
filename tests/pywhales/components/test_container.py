@@ -36,11 +36,13 @@ from pywhales.exceptions import (
 )
 from pywhales.test_utils import get_all_jsons, random_name
 from pywhales.utils import stream_stdout_and_stderr
+from tests.pywhales.components.argv_fakes import Rule, calls, make_fake_cli
 from tests.pywhales.components.hydration_fakes import (
     FakeCli,
     fake_daemon,
     identity_of,
 )
+from tests.pywhales.components.line_breaks import NON_LF_BREAK_IDS, NON_LF_BREAKS
 from tests.pywhales.components.log_cap_fakes import (
     LOG_CAP_CASES,
     STREAM_CASE,
@@ -2386,6 +2388,9 @@ _MUTATIONS: dict[str, Callable[[DockerClient, pywhales.Container], object]] = {
         ["true"], stream=True
     ).close(),
     "handle-copy-to": lambda client, container: container.copy_to("source", "/target"),
+    "handle-copy-to-dash": lambda client, container: container.copy_to(
+        "-source", "/target"
+    ),
     "cli-copy-to": lambda client, container: client.container.copy(
         "source", (container, "/target")
     ),
@@ -2418,7 +2423,13 @@ def test_mutating_call_releases_only_that_handles_pin(mutation: str) -> None:
 
 @pytest.mark.parametrize(
     "mutation",
-    ["handle-stop", "handle-execute", "handle-execute-detached", "handle-copy-to"],
+    [
+        "handle-stop",
+        "handle-execute",
+        "handle-execute-detached",
+        "handle-copy-to",
+        "handle-copy-to-dash",
+    ],
 )
 def test_failed_mutation_still_releases_the_pin(mutation: str) -> None:
     ids = _container_ids(1)
@@ -2549,3 +2560,19 @@ def test_container_rejects_flag_like_operands_before_lookup(
 
     assert FLAG_LIKE not in str(rejected.value)
     assert FLAG_LIKE not in repr(rejected.value.args)
+
+
+@pytest.mark.parametrize("char", NON_LF_BREAKS, ids=NON_LF_BREAK_IDS)
+def test_diff_maps_one_path_per_lf_record(tmp_path: Path, char: str) -> None:
+    spoofed = f"/tmp/a{char}C /etc/passwd"
+    client, log = make_fake_cli(
+        tmp_path,
+        [Rule(match=("diff",), stdout=f"C /etc\r\nA {spoofed}\nD /old\n")],
+    )
+    handle = pywhales.Container(client.client_config, "ctr", is_immutable_id=True)
+
+    expected = {"/etc": "C", spoofed: "A", "/old": "D"}
+    assert client.container.diff("ctr") == expected
+    assert handle.diff() == expected
+    assert "/etc/passwd" not in expected
+    assert calls(log) == [["diff", "ctr"], ["diff", "ctr"]]

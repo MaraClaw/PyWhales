@@ -68,7 +68,9 @@ from pywhales.utils import (
     MappedProcessStream,
     ValidPath,
     format_filters_for_cli,
+    path_operand,
     run,
+    split_lf_records,
     stream_stdout_and_stderr,
     to_list,
     validate_operands,
@@ -669,7 +671,8 @@ class ImageCLI(DockerCLICaller):
         parser = JsonOutputParser("image history", self.client_config.raw_diagnostics)
         output = run(full_cmd, timeout=timeout)
         return [
-            parser.parse(_parse_history_layer, line) for line in output.splitlines()
+            parser.parse(_parse_history_layer, line)
+            for line in split_lf_records(output)
         ]
 
     def import_(
@@ -686,6 +689,9 @@ class ImageCLI(DockerCLICaller):
 
         Args:
             source: Archive path or source accepted by `docker image import`.
+                `-` reads the archive from the inherited standard input, and a
+                URL is passed unchanged. A relative path starting with `-` is
+                passed as `./<path>`.
             tag: Optional repository tag for the imported image.
             changes: Apply Dockerfile instruction to the created image
             message: Set commit message for imported image
@@ -698,6 +704,7 @@ class ImageCLI(DockerCLICaller):
         """
         if tag is not None:
             validate_operands(tag)
+        source = path_operand(source)
         full_cmd = Command([*self.docker_cmd, "image", "import"])
         full_cmd.add_args_iterable("--change", changes)
         full_cmd.add_simple_arg("--message", message)
@@ -2153,7 +2160,8 @@ class ImageCLI(DockerCLICaller):
         parser = JsonOutputParser("image search", self.client_config.raw_diagnostics)
         output = run(full_cmd, timeout=timeout)
         return [
-            parser.parse(_parse_search_result, line) for line in output.splitlines()
+            parser.parse(_parse_search_result, line)
+            for line in split_lf_records(output)
         ]
 
     def tag(self, source_image: Image | str, new_tag: str) -> None:

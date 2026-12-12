@@ -16,7 +16,7 @@ The 18 groups are `buildx`, `checkpoint`, `compose`, `config`, `container`, `con
 
 - Extend existing `Command` and configured prefixes; reuse shared argument helpers.
 - Preserve resource-or-string `Valid*` aliases and shared conversion, not ad hoc name/ID extraction.
-- Identifier operands (container, image, volume, network, secret, config, plugin, node, service, stack, context, manifest, task, checkpoint, Buildx and Compose names, IDs, references and tags) go through `utils.validate_operands()` after `validate_timeout` and before `docker_cmd`, lookup and nested preflights, so a `-` prefix raises a value-free `ValueError` before any launch. Don't validate option values, workload argv after the image, container or service (`run`/`create`/`execute`, Compose `run`/`execute`), or local paths, and never insert `--`. Secret and config `create()` pass the file through `utils.file_operand()`. Contract and details: [runtime guide](../AGENTS.md#operands-and-csv-fields).
+- Identifier operands (container, image, volume, network, secret, config, plugin, node, service, stack, context, manifest, task, checkpoint, Buildx and Compose names, IDs, references and tags) go through `utils.validate_operands()` after `validate_timeout` and before `docker_cmd`, lookup and nested preflights, so a `-` prefix raises a value-free `ValueError` before any launch. Don't validate option values, workload argv after the image, container or service (`run`/`create`/`execute`, Compose `run`/`execute`), or local paths, and never insert `--`. Positional local paths go through `utils.path_operand()` where a bare `-` means inherited stdin (container `copy()` sources, `image.import_()`, the Buildx `build()` context) and `utils.file_operand()` everywhere else (secret and config `create()`, copy destinations, Compose `cp()`, context `export()`/`import_()`, plugin `create()`, bridge `transformations.create()`, `dap.build()`), so a dash-leading name goes out as `./<path>`; `policy.test()` rejects it because Buildx refuses `./`. Encode before `docker_cmd` and lookup. Contract and details: [runtime guide](../AGENTS.md#operands-and-csv-fields).
 - Build comma-separated Docker option values (Buildx `--output`, `--cache-from/to`, `--attest`, provenance, SBOM, `--driver-opt`, service long-form options and mapping ports, context endpoint fields) with `utils.format_csv_fields_for_cli()`, not `",".join`; an unrepresentable key raises `ValueError` before lookup, so format options before building the `Command`.
 - Forward modern options directly; no version probes or fallbacks that silently drop options.
 - Model changes need wire fixtures and static contracts; preserve existing wire aliases.
@@ -61,6 +61,9 @@ The 18 groups are `buildx`, `checkpoint`, `compose`, `config`, `container`, `con
   services with grouped-container or flat-service output. Keep those grammars separate.
   Parsed tables support scalar columns and at most one final free-text field.
   Unsupported layouts raise `TopParseError`; use explicit `raw=True` instead of guessing.
+- Split line-delimited JSON or text output with `utils.split_lf_records()`, never `str.splitlines()`, which also breaks
+  on CR, `\x0b`, `\x0c`, `\x1c`-`\x1e`, U+0085, U+2028 and U+2029 inside a record. The covered parsers and the
+  exceptions (`top.py` tables, fixed-format ID listings) are listed in [the runtime guide](../AGENTS.md#buffers-errors-and-confidentiality).
 
 ## Local Deadlines
 

@@ -24,6 +24,14 @@ from pywhales.exceptions import DockerException, DockerTimeout
 from pywhales.test_utils import get_all_jsons
 from pywhales.utils import MappedProcessStream, ProcessStream
 from tests.pywhales.components.argv_fakes import Rule, calls, make_fake_cli
+from tests.pywhales.components.line_breaks import (
+    CONTROL_BREAK_IDS,
+    CONTROL_BREAKS,
+    JSON_BREAK_IDS,
+    JSON_BREAKS,
+    broken_value,
+    json_line,
+)
 
 LISTING = "\n".join(
     [
@@ -830,3 +838,58 @@ def test_history_replay_and_policy_reject_dash_operands_before_lookup(
 
     assert DASH_OPERAND not in str(rejected.value)
     assert DASH_OPERAND not in repr(rejected.value.args)
+
+
+@pytest.mark.parametrize("char", JSON_BREAKS, ids=JSON_BREAK_IDS)
+def test_list_frames_records_at_lf_only_and_skips_blank_lines(
+    tmp_path: Path, char: str
+) -> None:
+    first = json.loads(LISTING.split("\n")[0])
+    stdout = f"{json_line(first, 'name', char)}\n \u2028\r\n\n{LISTING}\n"
+    client, _ = make_fake_cli(tmp_path, [Rule(match=("history", "ls"), stdout=stdout)])
+
+    listed = history(client).list()
+
+    assert [record.name for record in listed] == [
+        broken_value(first, "name", char),
+        "ctx3",
+        "ctx2 (final)",
+    ]
+
+
+@pytest.mark.parametrize("char", CONTROL_BREAKS, ids=CONTROL_BREAK_IDS)
+def test_list_keeps_control_breaks_inside_a_record(tmp_path: Path, char: str) -> None:
+    first = LISTING.split("\n")[0]
+    client, _ = make_fake_cli(
+        tmp_path, [Rule(match=("history", "ls"), stdout=f"{first}{char}{first}\n")]
+    )
+
+    with pytest.raises(ParsingError):
+        history(client).list()
+
+
+@pytest.mark.usefixtures("no_launch")
+@pytest.mark.parametrize(
+    "path", [DASH_OPERAND, Path(DASH_OPERAND), "-"], ids=["str", "path", "stdin"]
+)
+def test_policy_test_rejects_dash_leading_paths_before_lookup(
+    path: str | Path,
+) -> None:
+    with pytest.raises(ValueError) as rejected:
+        policy(DockerClient()).test(path)
+
+    assert DASH_OPERAND not in str(rejected.value)
+    assert DASH_OPERAND not in repr(rejected.value.args)
+
+
+def test_policy_test_forwards_other_dash_paths_unchanged(tmp_path: Path) -> None:
+    client, log = make_fake_cli(tmp_path)
+
+    for path in ("/abs/-policies", "./-policies", "policies/-strict"):
+        policy(client).test(path)
+
+    assert calls(log) == [
+        ["buildx", "policy", "test", "/abs/-policies"],
+        ["buildx", "policy", "test", "./-policies"],
+        ["buildx", "policy", "test", "policies/-strict"],
+    ]

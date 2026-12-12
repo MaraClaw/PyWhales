@@ -1,5 +1,5 @@
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal, TypedDict, Unpack, assert_never, get_type_hints
 
@@ -10,6 +10,7 @@ from pywhales import DockerClient
 from pywhales.client_config import ClientConfig
 from pywhales.components.container.cli_wrapper import Container, ContainerPath
 from pywhales.utils import ValidPath
+from tests.pywhales.components.argv_fakes import calls, make_fake_cli
 
 
 @pytest.mark.parametrize("parameter", ["source", "destination"])
@@ -228,3 +229,142 @@ def test_transfer_rejects_invalid_timeout_before_resolving_cli(
         _transfer(client, operation, timeout=timeout)
 
     assert config._client_call_with_path is None
+
+
+DASH_PATH = "-private-backup.tar"
+
+
+@pytest.mark.parametrize(
+    ("source", "destination", "expected"),
+    [
+        pytest.param(
+            DASH_PATH, ("ctr", "/in"), [f"./{DASH_PATH}", "ctr:/in"], id="str-source"
+        ),
+        pytest.param(
+            Path(DASH_PATH),
+            ("ctr", "/in"),
+            [f"./{DASH_PATH}", "ctr:/in"],
+            id="path-source",
+        ),
+        pytest.param(
+            ("ctr", "/out"),
+            DASH_PATH,
+            ["ctr:/out", f"./{DASH_PATH}"],
+            id="str-destination",
+        ),
+        pytest.param(
+            ("ctr", "/out"),
+            Path(DASH_PATH),
+            ["ctr:/out", f"./{DASH_PATH}"],
+            id="path-destination",
+        ),
+        pytest.param(
+            "-dir/../out/",
+            ("ctr", "/in"),
+            ["./-dir/../out/", "ctr:/in"],
+            id="not-normalized",
+        ),
+        pytest.param(
+            "/abs/-backup.tar",
+            ("ctr", "/in"),
+            ["/abs/-backup.tar", "ctr:/in"],
+            id="absolute",
+        ),
+        pytest.param(
+            "dir/-backup.tar",
+            ("ctr", "/in"),
+            ["dir/-backup.tar", "ctr:/in"],
+            id="inner-dash",
+        ),
+        pytest.param("-", ("ctr", "/in"), ["-", "ctr:/in"], id="stdin-source"),
+        pytest.param(Path("-"), ("ctr", "/in"), ["-", "ctr:/in"], id="stdin-path"),
+        pytest.param("ctr:/-raw", "local", ["ctr:/-raw", "local"], id="raw-source"),
+        pytest.param(
+            "local", "ctr:/-raw", ["local", "ctr:/-raw"], id="raw-destination"
+        ),
+        pytest.param(
+            ("ctr", "/-inner"), "local", ["ctr:/-inner", "local"], id="container-path"
+        ),
+    ],
+)
+def test_copy_encodes_dash_leading_local_paths(
+    tmp_path: Path,
+    source: ValidPath | ContainerPath,
+    destination: ValidPath | ContainerPath,
+    expected: list[str],
+) -> None:
+    client, log = make_fake_cli(tmp_path)
+
+    client.copy(source, destination)
+
+    assert calls(log) == [["container", "cp", *expected]]
+
+
+type _HandleCopy = Callable[[DockerClient, Container], None]
+
+
+@pytest.mark.parametrize(
+    ("copy", "expected"),
+    [
+        pytest.param(
+            lambda client, handle: client.container.copy(
+                Path(DASH_PATH), (handle, "/in")
+            ),
+            [f"./{DASH_PATH}", "immutable-id:/in"],
+            id="cli-copy",
+        ),
+        pytest.param(
+            lambda client, handle: handle.copy_to(DASH_PATH, "/in"),
+            [f"./{DASH_PATH}", "immutable-id:/in"],
+            id="copy-to",
+        ),
+        pytest.param(
+            lambda client, handle: handle.copy_from("/out", Path(DASH_PATH)),
+            ["immutable-id:/out", f"./{DASH_PATH}"],
+            id="copy-from",
+        ),
+    ],
+)
+def test_copy_handles_encode_dash_leading_local_paths(
+    tmp_path: Path, copy: _HandleCopy, expected: list[str]
+) -> None:
+    client, log = make_fake_cli(tmp_path)
+    handle = Container(client.client_config, "immutable-id", is_immutable_id=True)
+
+    copy(client, handle)
+
+    assert calls(log) == [["container", "cp", *expected]]
+
+
+type _StreamCopy = Callable[[DockerClient, Container, str | Path], None]
+
+
+@pytest.mark.parametrize("stream", ["-", Path("-")], ids=["str", "path"])
+@pytest.mark.parametrize(
+    "copy",
+    [
+        pytest.param(
+            lambda client, handle, stream: client.copy(("ctr", "/"), stream),
+            id="root-copy",
+        ),
+        pytest.param(
+            lambda client, handle, stream: client.container.copy((handle, "/"), stream),
+            id="cli-copy",
+        ),
+        pytest.param(
+            lambda client, handle, stream: handle.copy_from("/", stream),
+            id="copy-from",
+        ),
+    ],
+)
+def test_copy_rejects_a_standard_stream_destination_before_lookup(
+    tmp_path: Path, copy: _StreamCopy, stream: str | Path
+) -> None:
+    client, log = make_fake_cli(tmp_path)
+    handle = Container(client.client_config, "immutable-id", is_immutable_id=True)
+
+    with pytest.raises(ValueError):
+        copy(client, handle, stream)
+
+    assert client.client_config._client_call_with_path is None
+    assert calls(log) == []

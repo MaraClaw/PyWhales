@@ -127,6 +127,7 @@ def test_archive_commands_reject_standard_streams_before_launch(
     with pytest.raises(ValueError):
         client.context.import_("ctx", stream)
 
+    assert client.client_config._client_call_with_path is None
     assert calls(log) == []
 
 
@@ -220,3 +221,21 @@ def test_inner_dash_in_a_context_name_is_forwarded(tmp_path: Path) -> None:
     client.context.use("my-ctx")
 
     assert calls(log)[0] == ["context", "use", "my-ctx"]
+
+
+@pytest.mark.parametrize(
+    "archive", ["-private-ctx.tar", Path("-private-ctx.tar")], ids=["str", "path"]
+)
+def test_archive_commands_encode_dash_leading_paths(
+    tmp_path: Path, archive: str | Path
+) -> None:
+    client, log = make_fake_cli(tmp_path, [INSPECT_RULE])
+
+    client.context.export("ctx", archive)
+    client.context.import_("ctx", archive)
+
+    assert calls(log) == [
+        ["context", "export", "ctx", "./-private-ctx.tar"],
+        ["context", "import", "ctx", "./-private-ctx.tar"],
+        ["context", "inspect", "ctx"],
+    ]

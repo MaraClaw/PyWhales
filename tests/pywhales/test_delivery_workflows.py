@@ -2048,8 +2048,10 @@ def test_distribution_inspection_rejects_stray_sdist_directory(
     files = distributions()
     result = io.BytesIO()
     with tarfile.open(fileobj=result, mode="w:gz") as archive:
-        for name, data in archives.tar_files(files[SDIST], limits.DISTRIBUTION).items():
-            entry = tarfile.TarInfo(name)
+        for member, data in archives.tar_files(
+            files[SDIST], limits.DISTRIBUTION
+        ).items():
+            entry = tarfile.TarInfo(member)
             entry.size = len(data)
             archive.addfile(entry, io.BytesIO(data))
         stray = tarfile.TarInfo(
@@ -2742,8 +2744,8 @@ def tarred(files: dict[str, bytes], *, compressed: bool) -> bytes:
         if compressed
         else tarfile.open(fileobj=result, mode="w:")
     ) as archive:
-        for name, data in files.items():
-            member = tarfile.TarInfo(name)
+        for member_name, data in files.items():
+            member = tarfile.TarInfo(member_name)
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
     return result.getvalue()
@@ -3105,14 +3107,14 @@ def test_directory_entries_count_even_without_payload(tar: bool, excess: bool) -
     result = io.BytesIO()
     if tar:
         with tarfile.open(fileobj=result, mode="w:") as package:
-            for name in ("first", "second"):
-                entry = tarfile.TarInfo(name)
+            for directory in ("first", "second"):
+                entry = tarfile.TarInfo(directory)
                 entry.type = tarfile.DIRTYPE
                 package.addfile(entry)
     else:
         with zipfile.ZipFile(result, "w") as package:
-            for name in ("first/", "second/"):
-                package.writestr(name, b"")
+            for directory in ("first/", "second/"):
+                package.writestr(directory, b"")
     policy = limits.ArchiveLimits(2 - int(excess), 0, 0)
 
     def decode() -> dict[str, bytes]:

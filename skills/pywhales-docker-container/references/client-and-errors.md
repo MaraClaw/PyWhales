@@ -308,6 +308,8 @@ dynamic-loader names (`LD_*` and `DYLD_*`, any case) with `ValueError` before th
 executable is looked up, so an env file in a repository can't inject a shared
 library into the CLI. The message names neither variable nor value, and
 `stack.deploy()` now reads its env files before resolving the executable.
+Only LF, with an optional CR before it, ends an env-file assignment, so a value
+holding U+2028, U+0085 or a lone CR stays one variable.
 `bake(variables_set=...)` (`--var`) isn't an environment overlay and isn't checked.
 
 For stricter control, opt in on the client:
@@ -527,6 +529,21 @@ values aren't checked, so valid calls keep their argv. `secret.create()` and
 `config.create()` pass a relative file path starting with `-` as `./<path>` and
 reject a bare `-`, which Docker reads as standard input.
 
+Other local paths passed as positional arguments follow the same rule: a
+relative path starting with `-` goes out as `./<path>`, never resolved or
+normalized, so a file such as `-weekly.tar` is copied like any other. This
+covers `docker.copy` and the local side of `Container.copy_from()` and
+`copy_to()`, `compose.cp()`, `context.export()` and `import_()`,
+`plugin.create()`, `compose.bridge.transformations.create()`, `docker.import_`,
+the `docker.build` context and `buildx.dap.build()`. A bare `-` still reads
+standard input where Docker supports it: a copy source, an import source and a
+build context. A copy destination, either `compose.cp()` endpoint, a context
+archive, a plugin or transformation directory and a `dap.build()` context raise
+`ValueError` before lookup instead. `buildx.policy.test()` rejects any path
+starting with `-`, because Buildx refuses the `./` spelling; pass a path such
+as `policies/-strict` instead. Absolute paths, URLs, Git contexts and raw
+`"container:path"` strings are passed unchanged, and no message names the path.
+
 For registry login, `docker.login(server=..., username=..., password=...)`
 passes the password through stdin, always requesting `--password-stdin`.
 Omitting `password` (`None`) still requests `--password-stdin` but inherits
@@ -598,7 +615,8 @@ has `context.show()` (a `str`), `context.export(context, output=None, *,
 timeout=None)`, `context.import_(name, source, *, timeout=None)` (a `Context`),
 and `context.update(context, description=None, docker=None)` (a `Context`), with
 the handle method `Context.update(description=None, docker=None)`. Export and
-import need a real file; a path of `-` raises `ValueError`.
+import need a real file; a path of `-` raises `ValueError`, and a relative path
+starting with `-` goes out as `./<path>`.
 
 ### Raw-text option results
 
@@ -662,6 +680,14 @@ catch `ParsingError` instead. Deeply nested CLI JSON also raises `ParsingError`
 rather than an unclassified `RecursionError`. Safe mode gives the error no
 payload, cause or context; raw diagnostics chains the original error. Event
 parsing keeps the launch-time diagnostics setting.
+
+Line-delimited output is split at LF only: container `diff()`, image
+`history()` and `search()`, Compose `config_environment()`, `volumes()` and
+`stats()`, and Buildx `disk_usage()`, `list()` and `history.list()`. A record
+holding U+0085, U+2028, U+2029, a lone CR or another Unicode line break stays
+one record, so a Dockerfile step or registry description with such a character
+parses instead of raising `ParsingError`, and a file name with one stays one
+`diff()` key. A path or value that contains LF itself is still ambiguous.
 
 Scalar inspection of container, image, network, volume, config, secret, node,
 service, task, plugin, and context handles requires exactly one JSON object in

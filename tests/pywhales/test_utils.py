@@ -69,11 +69,16 @@ from pywhales.utils import (
     MappedProcessStream,
     ProcessStream,
     custom_parse_object_as,
+    file_operand,
     format_cpuset,
     format_csv_fields_for_cli,
+    path_operand,
+    read_env_file,
+    split_lf_records,
     stream_stdout_and_stderr,
     type_adapter,
 )
+from tests.pywhales.components.line_breaks import NON_LF_BREAK_IDS, NON_LF_BREAKS
 from tests.pywhales.process_groups import Grandchild, holder, stdin_from
 
 
@@ -3685,3 +3690,113 @@ def test_setting_a_wake_capable_token_never_waits_for_a_reader_holding_the_queue
         stream.close()
     assert cancel._wakers == {}
     _assert_process_released(stream)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", []),
+        ("\n", [""]),
+        ("a", ["a"]),
+        ("a\n", ["a"]),
+        ("a\nb", ["a", "b"]),
+        ("a\r\nb\r\n", ["a", "b"]),
+        ("a\r", ["a"]),
+        ("a\r\r\n", ["a\r"]),
+        ("a\n\nb\n", ["a", "", "b"]),
+        ("a\rb\n", ["a\rb"]),
+    ],
+)
+def test_split_lf_records_ends_records_at_lf_only(
+    text: str, expected: list[str]
+) -> None:
+    assert split_lf_records(text) == expected
+
+
+@pytest.mark.parametrize("char", NON_LF_BREAKS, ids=NON_LF_BREAK_IDS)
+def test_split_lf_records_keeps_other_breaks_inside_a_record(char: str) -> None:
+    text = f"a{char}b\nc{char}d\n"
+
+    assert len(text.splitlines()) == 4
+    assert split_lf_records(text) == [f"a{char}b", f"c{char}d"]
+
+
+def _env_file(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "app.env"
+    path.write_bytes(text.encode())
+    return path
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_read_env_file_parses_lf_and_crlf_files_alike(
+    tmp_path: Path, newline: str
+) -> None:
+    lines = ["# comment", "  A=1  ", "B=x=y # note", "", "A=2", "C="]
+    path = _env_file(tmp_path, newline.join(lines) + newline)
+
+    assert read_env_file(path) == {"A": "2", "B": "x=y", "C": ""}
+    assert read_env_file(_env_file(tmp_path, "")) == {}
+    assert read_env_file(_env_file(tmp_path, f"A=1{newline}B=2")) == {
+        "A": "1",
+        "B": "2",
+    }
+    with pytest.raises(ValueError):
+        read_env_file(_env_file(tmp_path, f"A=1{newline}NOEQUALS{newline}"))
+
+
+@pytest.mark.parametrize("char", NON_LF_BREAKS, ids=NON_LF_BREAK_IDS)
+def test_read_env_file_keeps_other_breaks_inside_one_assignment(
+    tmp_path: Path, char: str
+) -> None:
+    path = _env_file(tmp_path, f"FIRST=a{char}SECOND=b\nLAST=c\n")
+
+    assert read_env_file(path) == {"FIRST": f"a{char}SECOND=b", "LAST": "c"}
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("-weekly.tar", "./-weekly.tar"),
+        (Path("-weekly.tar"), "./-weekly.tar"),
+        ("--dir/file", "./--dir/file"),
+        (Path("-dir/./sub//file"), "./-dir/sub/file"),
+        ("-dir/./sub//file", "./-dir/./sub//file"),
+    ],
+)
+def test_path_operand_prefixes_dash_leading_paths_as_strings(
+    path: str | Path, expected: str
+) -> None:
+    encoded = path_operand(path)
+
+    assert encoded == expected
+    assert isinstance(encoded, str)
+    assert file_operand(path) == expected
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "plain.tar",
+        Path("dir/-file"),
+        "/abs/-file",
+        Path("/abs/-file"),
+        "./-file",
+        "",
+        "https://example.com/-x.tar",
+        "ctr:/-path",
+        "-",
+    ],
+)
+def test_path_operand_returns_other_paths_unchanged(path: str | Path) -> None:
+    assert path_operand(path) is path
+
+
+@pytest.mark.parametrize("path", ["-", Path("-")])
+def test_file_operand_rejects_a_standard_stream_without_naming_it(
+    path: str | Path,
+) -> None:
+    with pytest.raises(ValueError) as rejected:
+        file_operand(path)
+
+    assert "'-'" not in str(rejected.value)
+    assert file_operand("plain") == "plain"

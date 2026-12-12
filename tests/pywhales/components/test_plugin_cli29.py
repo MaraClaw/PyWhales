@@ -166,3 +166,37 @@ def test_enabling_content_trust_is_rejected_before_launch(
         operation(client)
 
     assert calls(log) == []
+
+
+@pytest.mark.parametrize(
+    ("directory", "expected"),
+    [
+        ("-private-rootfs", "./-private-rootfs"),
+        (Path("-private-rootfs"), "./-private-rootfs"),
+        ("/abs/-private-rootfs", "/abs/-private-rootfs"),
+        ("rootfs", "rootfs"),
+    ],
+    ids=["str", "path", "absolute", "plain"],
+)
+def test_create_encodes_a_dash_leading_data_directory(
+    tmp_path: Path, directory: str | Path, expected: str
+) -> None:
+    client, log = make_fake_cli(tmp_path, [INSPECT_RULE])
+
+    plugin = client.plugin.create("plug", directory, compress=True)
+
+    assert isinstance(plugin, Plugin)
+    assert calls(log)[0] == ["plugin", "create", "--compress", "plug", expected]
+
+
+@pytest.mark.parametrize("stream", ["-", Path("-")], ids=["str", "path"])
+def test_create_rejects_a_standard_stream_before_lookup(
+    tmp_path: Path, stream: str | Path
+) -> None:
+    client, log = make_fake_cli(tmp_path, [INSPECT_RULE])
+
+    with pytest.raises(ValueError):
+        client.plugin.create("plug", stream)
+
+    assert client.client_config._client_call_with_path is None
+    assert calls(log) == []

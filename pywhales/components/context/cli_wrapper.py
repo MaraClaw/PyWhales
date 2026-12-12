@@ -29,6 +29,7 @@ from pywhales.components.context.models import (
 from pywhales.exceptions import NoSuchContext
 from pywhales.utils import (
     ValidPath,
+    file_operand,
     format_csv_fields_for_cli,
     run,
     to_list,
@@ -228,19 +229,6 @@ def _docker_endpoint_option(
     return docker.format_for_docker_cli()
 
 
-def _require_archive_file(path: ValidPath) -> None:
-    """Reject `-`, which Docker reads as standard input or output.
-
-    PyWhales captures a command's output as text and supplies no input, so a
-    context archive can only travel through a named file.
-
-    Raises:
-        ValueError: If the path is `-`.
-    """
-    if str(path) == "-":
-        raise ValueError("A context archive must be a file, not a standard stream")
-
-
 class ContextCLI(DockerCLICaller):
     """Context commands for local CLI configuration, not daemon resources."""
 
@@ -319,7 +307,8 @@ class ContextCLI(DockerCLICaller):
             output: Archive file to write. None lets the CLI choose its default
                 name, `<context>.dockercontext`, in the CLI process's working
                 directory. `-` is rejected, because standard output is never
-                returned.
+                returned, and a relative path starting with `-` is passed as
+                `./<path>`.
             timeout: Positive finite seconds for the local CLI, or None to
                 inherit the client default.
 
@@ -331,7 +320,7 @@ class ContextCLI(DockerCLICaller):
         validate_timeout(timeout)
         validate_operands(context)
         if output is not None:
-            _require_archive_file(output)
+            output = file_operand(output)
         full_cmd = Command([*self.docker_cmd, "context", "export", context])
         if output is not None:
             full_cmd.append(output)
@@ -345,7 +334,8 @@ class ContextCLI(DockerCLICaller):
         Args:
             name: Name for the imported context.
             source: Archive file to read. `-` is rejected, because standard input
-                is never supplied.
+                is never supplied, and a relative path starting with `-` is
+                passed as `./<path>`.
             timeout: Positive finite seconds for the import CLI, or None to
                 inherit the client default. The inspection that follows is
                 outside this budget.
@@ -360,7 +350,7 @@ class ContextCLI(DockerCLICaller):
         """
         validate_timeout(timeout)
         validate_operands(name)
-        _require_archive_file(source)
+        source = file_operand(source)
         run(
             Command([*self.docker_cmd, "context", "import", name, source]),
             timeout=timeout,

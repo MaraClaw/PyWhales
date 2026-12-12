@@ -239,25 +239,48 @@ def validate_operands(operands: object) -> None:
             raise ValueError("A command operand cannot start with '-'")
 
 
-def file_operand[PathT: str | os.PathLike[str]](path: PathT) -> PathT | str:
-    """Return a local file operand that the Docker CLI reads as a path.
+def path_operand[PathT: str | os.PathLike[str]](path: PathT) -> PathT | str:
+    """Return a local path operand that the Docker CLI reads as a path.
+
+    Docker parses flags anywhere among its arguments, so a relative path whose
+    text starts with `-`, such as `-weekly.tar`, would otherwise become an
+    option. The path is never resolved or normalized, and the prefixed form is
+    returned as a string because a `Path` would drop the `./` again. Don't use
+    this for identifiers, which `validate_operands()` rejects, or insert `--`.
 
     Args:
-        path: Local file path, appended as its `str()` form.
+        path: Local path, appended as its `str()` form.
 
     Returns:
-        The path unchanged, or a `./`-prefixed string for a relative path
-        whose text starts with `-`.
-
-    Raises:
-        ValueError: If the path is `-`, which Docker reads as standard input.
+        A `./`-prefixed string for a path whose text starts with `-`, other than
+        `-` itself; otherwise the path unchanged. A lone `-` isn't a flag to
+        Docker but names a standard stream, so the caller keeps it only where
+        the command really reads inherited stdin and otherwise rejects it, as
+        `file_operand()` does.
     """
     text = str(path)
-    if text == "-":
-        raise ValueError("A file operand must name a file, not standard input")
-    if text.startswith("-"):
+    if text.startswith("-") and text != "-":
         return f"./{text}"
     return path
+
+
+def file_operand[PathT: str | os.PathLike[str]](path: PathT) -> PathT | str:
+    """Return a local path operand that must not name a standard stream.
+
+    Args:
+        path: Local file or directory path, appended as its `str()` form.
+
+    Returns:
+        The path encoded by `path_operand()`: unchanged, or a `./`-prefixed
+        string for a relative path whose text starts with `-`.
+
+    Raises:
+        ValueError: If the path is `-`, which Docker reads as standard input or
+            output. The message names no path.
+    """
+    if str(path) == "-":
+        raise ValueError("A path operand must name a path, not a standard stream")
+    return path_operand(path)
 
 
 def _debug_enabled() -> bool:
@@ -754,6 +777,32 @@ def post_process_stream(stream: bytes | None) -> str:
     return stream.decode(errors="replace").removesuffix("\n")
 
 
+def split_lf_records(text: str) -> list[str]:
+    """Split line-delimited CLI text into records at LF only.
+
+    `str.splitlines()` also breaks at CR, U+000B, U+000C, U+001C to U+001E,
+    U+0085, U+2028 and U+2029, which Docker can print inside one record: Go's
+    JSON encoder leaves U+0085 unescaped, and paths and values are raw text.
+
+    Args:
+        text: Captured text whose records each end with LF; the last one may
+            lack it.
+
+    Returns:
+        The records in order. A CR directly before an LF, or at the very end of
+        the text, belongs to the terminator and is dropped; every other
+        character, a lone CR included, stays in its record. A trailing LF adds
+        no record, empty text has none, and interior blank records are kept for
+        the caller to handle.
+    """
+    if not text:
+        return []
+    records = text.split("\n")
+    if not records[-1]:
+        records.pop()
+    return [record.removesuffix("\r") for record in records]
+
+
 ValidPath = str | Path
 ValidPortMapping = (
     tuple[str | int] | tuple[str | int, str | int] | tuple[str | int, str | int, str]
@@ -1247,6 +1296,8 @@ def format_filters_for_cli(
 def read_env_file(env_file: Path) -> dict[str, str]:
     """Read simple environment assignments without shell or dotenv expansion.
 
+    Lines end at LF, with an optional CR before it; no other character, a lone
+    CR included, ends an assignment, so a value can't smuggle in a second one.
     Strip each line and everything after its first ``#``, skip blank lines, and
     split remaining assignments at the first ``=``. Quotes and escapes have no
     special meaning; keys and values are not stripped separately after splitting.
@@ -1262,7 +1313,7 @@ def read_env_file(env_file: Path) -> dict[str, str]:
         ValueError: If a nonblank, noncomment line contains no equals sign.
     """
     result_dict: dict[str, str] = {}
-    for line in env_file.read_text().splitlines():
+    for line in split_lf_records(env_file.read_text(newline="")):
         line = line.strip()
         try:
             first_sharp = line.index("#")

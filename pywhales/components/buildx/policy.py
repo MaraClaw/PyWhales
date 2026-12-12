@@ -88,6 +88,8 @@ class BuildxPolicyCLI(DockerCLICaller):
 
         Buildx resolves `path` against the process working directory and rejects
         absolute paths and a leading `./`; use `.` or a plain relative path.
+        Because no `./` prefix can protect it, a path starting with `-`, which
+        Docker would read as an option, is rejected.
 
         Args:
             path: Directory or test file to run, relative to the working
@@ -108,13 +110,16 @@ class BuildxPolicyCLI(DockerCLICaller):
             removed.
 
         Raises:
-            ValueError: `timeout` is not positive and finite. Raised before the
-                CLI is looked up.
+            ValueError: `timeout` is not positive and finite, or `path` starts
+                with `-`. Raised before the CLI is looked up; the message names
+                no path.
             DockerTimeout: The local CLI exceeds its deadline.
             DockerException: The Buildx command fails, including when a test
                 fails; the report stays on the exception's `stdout`.
         """
         validate_timeout(timeout)
+        if str(path).startswith("-"):
+            raise ValueError("A policy test path cannot start with '-'")
         full_cmd = Command([*self.docker_cmd, "buildx", "policy", "test"])
         full_cmd.add_flag("--debug", debug)
         full_cmd.add_simple_arg("--builder", builder)

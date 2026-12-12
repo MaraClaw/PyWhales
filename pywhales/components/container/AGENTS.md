@@ -39,7 +39,7 @@
   so `gpu_device_missing` assumes the host's CDI spec is current (`nvidia-ctk cdi generate` after changing GPUs). Default calls never probe. Never inspect the local machine; `create()` doesn't resolve GPU requests,
   start does. Daemon refusals with captured stderr classify as `GpuUnavailable`.
 - Their `envs` share the [runtime environment transport](../../AGENTS.md#container-environment-transport); keep that policy out of separate builders.
-- Operands: the image of `run()`/`create()` and container references are validated by `validate_operands()` before lookup and image preflight; `command` arguments after the image or container (`run`, `create`, `execute`) are workload argv and stay untouched, as do option values. See the [operand contract](../../AGENTS.md#operands-and-csv-fields).
+- Operands: the image of `run()`/`create()` and container references are validated by `validate_operands()` before lookup and image preflight; `command` arguments after the image or container (`run`, `create`, `execute`) are workload argv and stay untouched, as do option values. Local `copy()` endpoints are paths, not operands: a relative path starting with `-` goes out as `./<path>`, a bare `-` source reads a tar from stdin, a bare `-` destination raises a value-free `ValueError` before lookup, and `(container, path)` tuples and raw `ref:path` strings keep their argv. The copy pin release still runs when the launch fails. See the [operand contract](../../AGENTS.md#operands-and-csv-fields).
 
 ## Output Modes
 
@@ -60,6 +60,8 @@
   outside response accounting. Keep the owned transport closed on collection/decoding failure.
   `follow=True` without `stream=True` can block until the container stops or the cap trips.
   `Container.logs()` still returns `str`.
+- `diff()` maps one path per LF-terminated record (`utils.split_lf_records()`), so a path holding U+2028, U+0085 or a
+  lone CR stays one key with its own change type. A path that contains LF still comes back split; the docstring says so.
 
 ## Local Deadlines
 

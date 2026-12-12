@@ -16,6 +16,14 @@ from pywhales.components.image.models import ImageHistoryLayer, ImageSearchResul
 from pywhales.exceptions import DockerTimeout
 from pywhales.test_utils import get_all_jsons
 from tests.pywhales.components.argv_fakes import Rule, calls, make_fake_cli
+from tests.pywhales.components.line_breaks import (
+    CONTROL_BREAK_IDS,
+    CONTROL_BREAKS,
+    JSON_BREAK_IDS,
+    JSON_BREAKS,
+    broken_value,
+    json_line,
+)
 
 HISTORY_FLAGS = ["--format", "{{json .}}", "--no-trunc", "--human=false"]
 SEARCH_FLAGS = ["--format", "{{json .}}", "--no-trunc"]
@@ -680,3 +688,101 @@ def test_remove_of_nothing_still_skips_the_cli(tmp_path: Path) -> None:
     client, log = make_fake_cli(tmp_path)
     client.image.remove([], platform="linux/amd64")
     assert calls(log) == []
+
+
+def _first_record(category: str) -> dict[str, object]:
+    record = json.loads(get_all_jsons(category)[0].read_text())
+    assert isinstance(record, dict)
+    return {str(key): value for key, value in record.items()}
+
+
+@pytest.mark.parametrize("char", JSON_BREAKS, ids=JSON_BREAK_IDS)
+def test_history_frames_records_at_lf_only(tmp_path: Path, char: str) -> None:
+    record = _first_record("image_history")
+    stdout = (
+        json_line(record, "CreatedBy", char) + "\n" + _fixture_lines("image_history")
+    )
+    client, _ = make_fake_cli(
+        tmp_path, [Rule(match=("image", "history"), stdout=stdout)]
+    )
+
+    layers = client.image.history("alpine")
+
+    assert len(layers) == 3
+    assert layers[0].created_by == broken_value(record, "CreatedBy", char)
+
+
+@pytest.mark.parametrize("char", JSON_BREAKS, ids=JSON_BREAK_IDS)
+def test_search_frames_records_at_lf_only(tmp_path: Path, char: str) -> None:
+    record = _first_record("image_search")
+    stdout = (
+        json_line(record, "Description", char) + "\n" + _fixture_lines("image_search")
+    )
+    client, _ = make_fake_cli(tmp_path, [Rule(match=("search",), stdout=stdout)])
+
+    results = client.image.search("alpine")
+
+    assert len(results) == 4
+    assert results[0].description == broken_value(record, "Description", char)
+
+
+@pytest.mark.parametrize("char", CONTROL_BREAKS, ids=CONTROL_BREAK_IDS)
+@pytest.mark.parametrize(
+    ("category", "match", "read"),
+    [
+        pytest.param(
+            "image_history",
+            ("image", "history"),
+            lambda client: client.image.history("alpine"),
+            id="history",
+        ),
+        pytest.param(
+            "image_search",
+            ("search",),
+            lambda client: client.image.search("alpine"),
+            id="search",
+        ),
+    ],
+)
+def test_history_and_search_keep_control_breaks_inside_a_record(
+    tmp_path: Path,
+    category: str,
+    match: tuple[str, ...],
+    read: Callable[[DockerClient], object],
+    char: str,
+) -> None:
+    first, second = _fixture_lines(category).split("\n")[:2]
+    client, _ = make_fake_cli(
+        tmp_path, [Rule(match=match, stdout=f"{first}{char}{second}\n")]
+    )
+
+    with pytest.raises(ParsingError) as raised:
+        read(client)
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("-private-rootfs.tar", "./-private-rootfs.tar"),
+        (Path("-private-rootfs.tar"), "./-private-rootfs.tar"),
+        ("/abs/-private-rootfs.tar", "/abs/-private-rootfs.tar"),
+        ("-", "-"),
+        ("https://example.com/-rootfs.tar", "https://example.com/-rootfs.tar"),
+        ("http://example.com/rootfs.tar", "http://example.com/rootfs.tar"),
+    ],
+    ids=["str", "path", "absolute", "stdin", "https", "http"],
+)
+def test_import_encodes_only_dash_leading_local_paths(
+    tmp_path: Path, source: str | Path, expected: str
+) -> None:
+    client, log = make_fake_cli(
+        tmp_path, [Rule(match=("image", "import"), stdout=f"{ALPINE_ID}\n")]
+    )
+
+    image = client.image.import_(source, "fs:1")
+
+    assert str(image) == ALPINE_ID
+    assert calls(log) == [["image", "import", expected, "fs:1"]]

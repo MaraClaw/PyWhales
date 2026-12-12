@@ -16,6 +16,7 @@ from pywhales.components.compose.models import ComposeTransformation
 from pywhales.utils import (
     ValidPath,
     custom_parse_object_as,
+    file_operand,
     run,
     validate_timeout,
 )
@@ -72,17 +73,20 @@ class ComposeTransformationsCLI(DockerCLICaller):
 
         Args:
             path: Directory receiving the new transformation, on the Python host.
+                A relative path starting with `-` is passed as `./<path>`.
             from_: Existing transformation to copy; `None` leaves the CLI default
                 (the Kubernetes transformation).
             timeout: Positive finite seconds from local CLI launch, or `None` to
                 inherit the client default. Validated before the CLI is resolved.
 
         Raises:
-            ValueError: `timeout` is not positive and finite.
+            ValueError: `timeout` is not positive and finite, or `path` is `-`.
+                Raised before the CLI is resolved; the message names no path.
             DockerTimeout: The local CLI exceeds its deadline and is killed and
                 reaped; a started image pull isn't guaranteed to stop.
         """
         validate_timeout(timeout)
+        path = file_operand(path)
         full_cmd = Command(
             [*self.docker_compose_cmd, "bridge", "transformations", "create"]
         )
