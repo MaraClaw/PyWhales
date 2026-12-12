@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.4.4
+
+### Behavior Changes And Fixes
+
+- Line-delimited CLI output is now split into records at LF only. The parsers
+  used `str.splitlines()`, which also breaks on a lone CR, `\x0b`, `\x0c`,
+  `\x1c` to `\x1e`, U+0085, U+2028 and U+2029. Go's JSON encoder writes U+0085
+  unescaped, so an `image.history()` or `image.search()` record holding it split
+  in two and the whole call raised `ParsingError`. A container file named
+  `a\u2028C /etc/passwd` made `container.diff()` report a change to
+  `/etc/passwd`, and `FIRST=a\u2028SECOND=b` became two variables in Compose
+  `config_environment()`. Now LF ends a record, one CR directly before an LF or
+  at the end of the output belongs to the terminator, and every other break
+  character stays inside its record. This covers `container.diff()` and
+  `Container.diff()`, `image.history()` and `image.search()` with their root
+  aliases, Compose `config_environment()`, `volumes()` and `stats()`,
+  `buildx.disk_usage()`, `buildx.list()`, `Builder` reloads, builder inventory
+  and `bulk_reload()` staging, and `buildx.history.list()`. Malformed JSON
+  records still raise `ParsingError`, a path or value that contains LF itself
+  is still ambiguous, and `run()` output, stream records and `top()` tables
+  split as before.
+- `stack.deploy()` reads its env files without newline translation and frames
+  them the same way, so a value holding U+2028, U+0085 or a lone CR stays one
+  assignment instead of adding a variable. LF and CRLF files parse as before,
+  and the interpolation name checks still run on the merged names before the
+  executable is looked up.
+- Local paths that PyWhales passes as positional arguments are now encoded so
+  Docker can't read them as options: a relative path starting with `-` goes out
+  as `./<path>`. A file named `-weekly.tar` used to become a flag. This covers
+  `container.copy()` and `docker.copy`, `Container.copy_from()` and
+  `copy_to()`, `compose.cp()`, `context.export()` and `import_()`,
+  `plugin.create()`, `compose.bridge.transformations.create()`,
+  `image.import_()`, `buildx.build()` with `docker.build`, and
+  `buildx.dap.build()`. The path isn't resolved or normalized, no `--` is
+  inserted, and absolute paths, URLs, Git build contexts and raw `ref:path` copy
+  strings keep their argv. `buildx.build()` encodes the context once, so every
+  output branch sends the same token.
+- A bare `-` still reads inherited standard input where Docker supports it: a
+  copy source, an `image.import_()` source and a Buildx build context. Elsewhere
+  it now raises `ValueError` before the executable is looked up: a copy
+  destination, where Docker wrote a tar of the whole container path to stdout
+  that PyWhales captured into memory and discarded; either `compose.cp()`
+  endpoint; a plugin data directory; a transformation directory; and a
+  `dap.build()` context, because the debugger owns stdin. Context `export()` and
+  `import_()` keep rejecting it. `buildx.policy.test()` rejects every path that
+  starts with `-`, because Buildx refuses the `./` spelling that would protect
+  it. None of these messages names the path.
+
+### Documentation
+
+- Updated the contributor guides and the consumer skill for LF-only record
+  framing and dash-leading local paths.
 ## 1.4.3
 
 ### Behavior Changes And Fixes
