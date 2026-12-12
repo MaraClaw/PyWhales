@@ -25,6 +25,9 @@ This guide also applies to `imagetools/`; paths below are relative to this direc
   option values, order, and the build-argument environment seam. `build()` argv is pinned byte for byte by a
   snapshot in `tests/pywhales/test_buildx_core_cli29.py`; append new options after the existing ones, and
   put `--debug` immediately after the subcommand path.
+- `build()` encodes `context_path` once with `utils.path_operand()`, before `_build_command()` and the builder inspect,
+  so the stream, report, no-load, non-docker-driver and `--iidfile` branches append the same token; `-` (stdin), URLs
+  and Git contexts pass unchanged. `dap build` uses `utils.file_operand()` and rejects `-`, because the debugger owns stdin.
 - `cgroup_parent`, `policies`, `quiet`, `resources` (repeated `--resource key=value`), `shm_size` and `ulimits`
   default to omitted. `dap build` options are identical to `build` options; it adds only `iidfile`.
 - `format_dict_for_buildx()` delegates to `utils.format_csv_fields_for_cli()`: `--output`, `--cache-from`, `--cache-to`, `--attest`, `--provenance`, `--sbom` and `--driver-opt` fields containing a comma, double quote, CR or LF are quoted whole. Options are pre-formatted before the `Command` is built, so an unrepresentable key raises `ValueError` before executable lookup; `buildx/replay.py` reuses the same formatter.
@@ -72,7 +75,7 @@ This guide also applies to `imagetools/`; paths below are relative to this direc
   `disk_usage`): stdout, a newline, then the captured stderr debug log; interleaving is not preserved. The
   internal `--format` is dropped, so `list(debug=True)` is the human table, nothing is parsed, and no handle
   is seeded or pinned. `disk_usage(verbose=True)` alone returns stdout only.
-- `disk_usage()` reads one JSON object per line (`buildx du --format json`) into `BuildxDiskUsage`; every
+- `disk_usage()` reads one JSON object per LF-terminated record (`buildx du --format json`) into `BuildxDiskUsage`; every
   field is optional and sizes and times keep the CLI's display strings.
 
 ## History, policy and replay
@@ -88,11 +91,15 @@ This guide also applies to `imagetools/`; paths below are relative to this direc
   it prints nothing. `history.import_()` uploads bundles to Desktop's `.imported` store (invisible to `list()` and
   `open()`), opens the first URL, and returns the `docker-desktop://` lines Buildx prints on stderr. Both were
   checked live once against v0.39.0; keep automated tests fake-only because they change the desktop session.
+- `history.list()` frames records with `utils.split_lf_records()` and still skips whitespace-only lines.
+  `policy.test()` rejects a path starting with `-` with a value-free `ValueError` before lookup, because Buildx
+  refuses the `./` spelling that would protect it.
 
 ## Builder snapshots
 
 - `Builder.__repr__` reads only `_held_inspect_result()` and shows `<not loaded>` otherwise; it never inspects or lists.
-- `Builder` reloads by matching its name in line-delimited JSON from `buildx ls --format "{{json . }}"`.
+- `Builder` reloads by matching its name in line-delimited JSON from `buildx ls --format "{{json . }}"`. That
+  reload, the strict listing and public `list()` all frame lines with `utils.split_lf_records()`.
 - Public `list()` keeps its lenient contract: lines pass through a `set` (existing dedupe, unspecified order),
   parse with `json.loads`, and seed one handle each. Don't route it through the strict parser or sort it.
   `inspect()` reads the name from the first human-readable output line, then finds the builder through `list()`.

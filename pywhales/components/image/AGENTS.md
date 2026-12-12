@@ -16,7 +16,8 @@
 - A string or one unique reference resolves its handle with its own inspect, so the stored identity is the image ID, never the
   tag. Several unique references resolve every handle with one `inspect()` batch after the transfers, in request order, through
   `_inspect_snapshots` (so alias validation and seeded unpinned snapshots are shared; tags and digests of one image give equal
-  handles). `import_()` returns a handle keyed by the printed image ID with no lookup.
+  handles). `import_()` returns a handle keyed by the printed image ID with no lookup;
+  it passes a dash-leading local source as `./<path>` and forwards `-` (stdin) and `http(s)://` sources unchanged.
 - `quiet=True` with `stream_logs=True` raises `ValueError` for both pull and push.
 - Nonstreamed transfers are eager; multiple unique references use a `ThreadPool` sized to the caller's remaining child allowance, capped at `WORKERS` (4),
   through `streams.py::map_in_contexts`. Each task enters its own `copy_context()` made in the
@@ -94,7 +95,8 @@
   --no-trunc`. Filters follow `format_filters_for_cli` (mapping or string pairs, `TypeError` before lookup); typed
   keys are `is-official` and `stars`, because `is-automated` is deprecated. The call needs registry access.
 - Both validate `timeout` before filters or lookup and time their single launch. Malformed records raise `ParsingError`
-  through `JsonOutputParser` without payload text; a missing history image is `NoSuchImage`.
+  through `JsonOutputParser` without payload text; a missing history image is `NoSuchImage`. Both frame records with
+  `utils.split_lf_records()`, so U+0085 or U+2028 inside a command or description stays in its record.
 - Byte-input `load()` and lazy `save()` launch through `_prepare_archive_launch`, which validates the selected
   timeout (explicit, else the client default) before any process starts or input is read. A save's eager
   inspection stays outside the save deadline: it runs in an `execution_timeout()` scope that ends before any

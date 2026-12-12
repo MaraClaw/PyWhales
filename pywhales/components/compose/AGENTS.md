@@ -58,13 +58,16 @@ Build progress overrides and Compose globals follow [the package guide](../../AG
 - `wait()` returns the stopped container's exit status. Compose reports that status as its own exit code and prints a
   summary on stdout, so a nonzero exit with empty stderr is returned; any stderr (unknown service, daemon failure) raises
   `DockerException`, and `DockerTimeout` always propagates. `0` means a clean stop.
-- `stats()` takes an untruncated snapshot (`--no-stream --no-trunc --format json`, parsed line by line); `stream=True` returns
+- `stats()` takes an untruncated snapshot (`--no-stream --no-trunc --format json`, one LF-terminated record per line); `stream=True` returns
   the owned raw `ProcessStream` of byte records without `--no-stream`. Each frame redraws the terminal, so records can hold
   control bytes and are never parsed; close the stream on early exit.
 - `config(output=...)` and `config(quiet=True)` return `None` and parse nothing. `config_environment()` lists the whole
-  inherited environment plus env files, so it can hold secrets, and can't tell multi-line values apart.
+  inherited environment plus env files, so it can hold secrets. Only LF ends a variable (`utils.split_lf_records()`, as
+  for `volumes()` and `stats()`), so U+2028, U+0085 or a lone CR stays in its value, but a value containing LF still
+  can't be told apart, as the docstring says.
 - `attach()` inherits the caller's terminal streams (`tty=True`); `cp()` takes `(service, path)` tuples as the container
-  endpoint; `export()` writes to a file on the Python host (`--output`), never returns bytes.
+  endpoint and passes a dash-leading local path as `./<path>` (`utils.file_operand()`; a bare `-` on either side raises
+  `ValueError` before lookup); `export()` writes to a file on the Python host (`--output`), never returns bytes.
 - Non-detached `run()` (captured, TTY, or streamed) and `execute()` (non-streamed; captured or TTY) explicitly pass `workload_status=True`. With originating-client `strict_workload_errors=True`, nonzero exits raise exact `DockerException`; detached and other Compose launches retain specialization. `execute()` has no stream mode; don't add one for this policy. See [shared classification rules](../../AGENTS.md#configuration-and-policy).
 - `up(require_gpu=True)` and `run(require_gpu=True)` add two launches, `compose config [SERVICE...]` (normalized JSON) and `docker system info`, with the client default deadline, outside `run()`'s `timeout` (`up()` has none). `config` names the selected services so profile-gated ones that `up`/`run` enables are rendered, and it fails with `DockerException` for an unknown service; `None` passes no names. The probes run after local validation and argument encoding, just before the launch, so a bad argument raises before either. `compose_gpu_requests` (`../system/gpu.py`) reads `gpus`, `deploy.resources.reservations.devices` entries with an NVIDIA or AMD GPU capability (`gpu`, `nvidia`, `compute`, `compat32`, `graphics`, `utility`, `video`, `display`, `amd`) or the `nvidia`/`cdi` driver, and `devices` mappings whose `source` equals `target` and is a qualified CDI name (as Compose treats them; strings aren't CDI) of the selected services (all for `None`) plus transitive `depends_on` unless `dependencies=False`. `up` skips a service whose instance count is 0 (`scales`, else `scale`, else `deploy.replicas`) but still checks what it depends on; `run` always checks its target and skips only dependencies scaled to 0. No request raises `ValueError` after `config` and before `info`; a refusal raises `GpuSupportError`. `up(services=[])` stays a no-op with no probe, and the default never probes.
 
@@ -122,7 +125,7 @@ Build progress overrides and Compose globals follow [the package guide](../../AG
 - `convert()` inherits stdout and stderr (progress and the overwrite prompt reach the caller) and repeats
   `--transformation`; `yes=True` answers that prompt for scripts. `transformations.list()` runs `--format json` and returns
   `ComposeTransformation` summaries, treating `null` as empty; `create(path, from_=...)` writes the new transformation to a
-  directory on the Python host.
+  directory on the Python host; a dash-leading path goes out as `./<path>` and `-` raises `ValueError` before lookup.
 
 ## Compose Globals
 
