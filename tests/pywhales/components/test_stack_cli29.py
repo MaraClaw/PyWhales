@@ -16,6 +16,7 @@ from pywhales import DockerClient, Stack
 from pywhales.components.service.cli_wrapper import ServiceListFilter
 from pywhales.components.stack.cli_wrapper import StackCLI, StackPsFilter
 from tests.pywhales.components.argv_fakes import Rule, calls, make_fake_cli, records
+from tests.pywhales.components.line_breaks import NON_LF_BREAK_IDS, NON_LF_BREAKS
 
 MERGED_YAML = "services:\n  web:\n    image: busybox\n"
 
@@ -492,3 +493,29 @@ def test_inner_dash_in_a_stack_name_is_forwarded(tmp_path: Path) -> None:
     client.stack.remove(["web-1"])
 
     assert calls(log) == [["stack", "remove", "web-1"]]
+
+
+@pytest.mark.parametrize("char", NON_LF_BREAKS, ids=NON_LF_BREAK_IDS)
+def test_deploy_env_file_ends_assignments_at_lf_only(tmp_path: Path, char: str) -> None:
+    client, log = make_fake_cli(tmp_path, [Rule(env=("SAFE", "LD_PYWHALES_SPOOF"))])
+    env_file = tmp_path / "stack.env"
+    env_file.write_bytes(f"SAFE=a{char}LD_PYWHALES_SPOOF=x.so\r\n".encode())
+
+    client.stack.deploy("web", "a.yml", env_files=[env_file])
+
+    assert records(log)[0]["env"] == {
+        "SAFE": f"a{char}LD_PYWHALES_SPOOF=x.so",
+        "LD_PYWHALES_SPOOF": None,
+    }
+
+
+def test_deploy_checks_crlf_env_file_names_before_lookup(tmp_path: Path) -> None:
+    client = DockerClient()
+    env_file = tmp_path / "stack.env"
+    env_file.write_bytes(b"SAFE=a\r\nLD_PYWHALES_SPOOF=x.so\r\n")
+    with (
+        patch("shutil.which", side_effect=AssertionError("executable lookup")),
+        pytest.raises(ValueError) as rejected,
+    ):
+        client.stack.deploy("web", env_files=[env_file])
+    assert "LD_PYWHALES_SPOOF" not in str(rejected.value)
