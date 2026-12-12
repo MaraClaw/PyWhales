@@ -26,6 +26,7 @@ from pywhales.components.plugin.models import (
 from pywhales.exceptions import NoSuchPlugin
 from pywhales.utils import (
     ValidPath,
+    file_operand,
     format_filters_for_cli,
     run,
     to_list,
@@ -196,15 +197,19 @@ class PluginCLI(DockerCLICaller):
         Args:
             plugin_name: The name you want to give to your plugin
             plugin_data_directory: Must contain config.json and rootfs directory.
+                A relative path starting with `-` is passed as `./<path>`.
             compress: Compress the context using gzip
 
         Returns:
             An inspected handle to the created plugin.
 
         Raises:
-            ValueError: `plugin_name` starts with `-`. Nothing is launched.
+            ValueError: `plugin_name` starts with `-`, or
+                `plugin_data_directory` is `-`. Nothing is launched, and the
+                message names neither.
         """
         validate_operands(plugin_name)
+        plugin_data_directory = file_operand(plugin_data_directory)
         full_cmd = Command([*self.docker_cmd, "plugin", "create"])
         full_cmd.add_flag("--compress", compress)
         full_cmd += [plugin_name, plugin_data_directory]
