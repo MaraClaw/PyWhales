@@ -187,6 +187,7 @@ class ArchiveDeadline:
         self._exited = Event()
         self._finished = False
         self.concurrent = bool(self._scope and self._scope.archive_stderr_accounts)
+        self._retired = False
         self._wake: WakeLatch | None = None
         self._nudge: WakeLatch | None = None
         self._changed = Event()
@@ -325,12 +326,8 @@ class ArchiveDeadline:
                     ):
                         break
                     self._changed.wait(self._watch_timeout(running=running))
-            drained = (
-                self._exited.is_set()
-                and self._stdout_done.is_set()
-                and self._stderr_done.is_set()
-            )
-            stopped = self._wake.is_set() and not drained
+            # A stop wakes readers too. Their done flags no longer prove EOF.
+            stopped = self._wake.is_set() and not self._retired
             if stopped:
                 kill_launch(self.process)
             for reader in self._readers:
@@ -361,6 +358,7 @@ class ArchiveDeadline:
         """
         if self.concurrent:
             assert self._wake is not None
+            self._retired = self._finished
             self._wake.set()
             self._changed.set()
             self.thread.join()

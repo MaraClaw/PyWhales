@@ -30,6 +30,7 @@ from pywhales.exceptions import (
 )
 from pywhales.inventory import InspectionPolicy
 from pywhales.telemetry import CompletionRecord, LaunchRecord, TelemetryRecord
+from tests.pywhales.process_groups import Grandchild
 
 
 def completion(records: list[TelemetryRecord]) -> CompletionRecord:
@@ -515,6 +516,23 @@ _OVERFLOWS_AFTER_CLOSING = (
     "os.write(2, b'x' * 64)\n"
     "os._exit(7)\n"
 )
+# The CLI exits nonzero after one byte. Its grandchild closes the input, so the
+# pipe still breaks at that exit, and keeps stdout and stderr open until the
+# release descriptor reaches EOF, or for 30 seconds at most.
+_LEAVES_A_GRANDCHILD = (
+    "import os, select, sys\n"
+    "release, status = map(int, sys.argv[1:3])\n"
+    "ready, started = os.pipe()\n"
+    "if os.fork() == 0:\n"
+    "    os.close(0)\n"
+    "    os.write(status, b'R')\n"
+    "    os.write(started, b'R')\n"
+    "    select.select([release], [], [], 30)\n"
+    "    os._exit(0)\n"
+    "os.read(ready, 1)\n"
+    "os.read(0, 1)\n"
+    "os._exit(7)\n"
+)
 
 
 def cli(
@@ -773,3 +791,40 @@ def test_archive_load_stderr_overflow_beats_a_confirmed_cli_failure(
     assert raised.value.reason == "total_archive_stderr"
     completed = completion(records)
     assert (completed.outcome, completed.stop_reason) == ("limit", "other_limit")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_archive_load_confirms_the_exit_without_waiting_on_a_descendant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a CLI that exits nonzero while a grandchild keeps its pipes open.
+    records: list[TelemetryRecord] = []
+    watch = ArchiveDeadline._watch_concurrent
+
+    def after_readers(owner: ArchiveDeadline) -> None:
+        # Let both readers see close() before the watcher does. Neither saw EOF.
+        for reader in owner._readers:
+            reader.join(timeout=5)
+        watch(owner)
+
+    monkeypatch.setattr(ArchiveDeadline, "_watch_concurrent", after_readers)
+    with Grandchild() as grandchild:
+        monkeypatch.setattr(
+            cli_wrapper, "Popen", partial(Popen, pass_fds=grandchild.fds)
+        )
+        client = DockerClient(
+            client_call=[sys.executable, "-c", _LEAVES_A_GRANDCHILD, *grandchild.argv],
+            telemetry_observer=records.append,
+        )
+
+        # When the broken pipe is classified while stderr cannot reach EOF.
+        with scoped(True), pytest.raises(BrokenPipeError) as raised:
+            client.image.load(_UPLOAD)
+
+        # Then the exit is still confirmed, with no stderr claimed for it.
+        cause = raised.value.__cause__
+        assert isinstance(cause, DockerException)
+        assert (cause.return_code, cause.stderr) == (7, None)
+        grandchild.started()
+        grandchild.assert_gone()
+    assert completion(records).return_code == 7
