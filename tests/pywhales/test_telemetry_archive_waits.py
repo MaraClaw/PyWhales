@@ -1047,6 +1047,99 @@ def test_lazy_save_drains_a_full_stderr_pipe_while_the_consumer_is_paused(
     )
 
 
+def test_closing_a_paused_save_whose_stderr_filled_releases_every_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records: list[TelemetryRecord] = []
+    owners = _record_owners(monkeypatch)
+    drained = _watch_stderr_reads(monkeypatch, _FLOOD)
+    code = _flooding_cli(block=_BLOCK, pause=True, linger=True)
+    with _flooded_client(code, monkeypatch, observer=records.append) as (client, gate):
+        # Given a paused save whose CLI filled stderr and then went quiet.
+        archive = client.image.save("sample")
+        assert isinstance(archive, Generator)
+        assert _first_block(archive) == b"a" * _BLOCK
+        gate.go()
+        assert gate.reported(), "the CLI stayed blocked writing stderr"
+        assert drained.wait(BOUNDED_WAIT)
+
+        # When the consumer closes the archive.
+        archive.close()
+
+    # Then its reader and watcher ended, its pipes closed and its child was killed
+    # and reaped, with every byte the reader took counted.
+    (owner,) = owners
+    assert owner.concurrent and len(owner._readers) == 1
+    assert all(not reader.is_alive() for reader in owner._readers)
+    assert not owner.thread.is_alive()
+    assert owner.process.returncode == -signal.SIGKILL
+    assert all(
+        pipe.closed
+        for pipe in (owner.process.stdout, owner.process.stderr)
+        if pipe is not None
+    )
+    assert owner._wake is not None and owner._wake.fileno() is None
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (
+        len(records),
+        completed.outcome,
+        completed.stdout_bytes,
+        completed.stderr_bytes,
+    ) == (2, "closed", _BLOCK, _FLOOD)
+
+
+@pytest.mark.parametrize("stop", ["cancel", "deadline"])
+def test_a_stop_ends_a_paused_save_whose_stderr_filled_and_joins_its_reader(
+    stop: Literal["cancel", "deadline"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records: list[TelemetryRecord] = []
+    owners = _record_owners(monkeypatch)
+    drained = _watch_stderr_reads(monkeypatch, _FLOOD)
+    cancel = CancelToken()
+    policy = InspectionPolicy(
+        max_references=1, max_argv_bytes=65536, max_response_bytes=1024
+    )
+    code = _flooding_cli(block=_BLOCK, pause=True, linger=True)
+    with _flooded_client(code, monkeypatch, observer=records.append) as (client, gate):
+        # Given a save, first iterated in a scope, paused while its CLI fills stderr.
+        archive = client.image.save(
+            "sample", timeout=2.0 if stop == "deadline" else None
+        )
+        with observation(policy, cancel=cancel):
+            assert _first_block(archive) == b"a" * _BLOCK
+        gate.go()
+        assert gate.reported(), "the CLI stayed blocked writing stderr"
+        assert drained.wait(BOUNDED_WAIT)
+
+        # When the scope is cancelled or the command deadline passes.
+        if stop == "cancel":
+            cancel.set()
+        (owner,) = owners
+        assert owner.released.wait(BOUNDED_WAIT)
+
+        # Then its reader ended and its child was killed and reaped, and the stop is
+        # reported on resumption, once.
+        assert len(owner._readers) == 1
+        assert all(not reader.is_alive() for reader in owner._readers)
+        assert owner.process.returncode == -signal.SIGKILL
+        with pytest.raises(ObservationCancelled if stop == "cancel" else DockerTimeout):
+            next(archive)
+        assert list(archive) == []
+    assert all(
+        pipe.closed
+        for pipe in (owner.process.stdout, owner.process.stderr)
+        if pipe is not None
+    )
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (len(records), completed.outcome, completed.stderr_bytes) == (
+        2,
+        "cancelled" if stop == "cancel" else "timeout",
+        _FLOOD,
+    )
+
+
 @pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
 @pytest.mark.parametrize("status", [0, 4])
 def test_load_abandons_an_idle_drain_and_reports_the_leader_status(
