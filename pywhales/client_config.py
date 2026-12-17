@@ -127,8 +127,9 @@ class ClientConfig:
     """Mutable settings shared by command groups and originating resources.
 
     Construction validates stream budgets without looking up the CLI or
-    contacting a daemon. Executable-prefix lookup is cached on first use;
-    command globals are rebuilt from current settings for each command.
+    contacting a daemon. Executable-prefix lookup is cached on first use and
+    left out of equality; command globals are rebuilt from current settings
+    for each command.
 
     Attributes:
         config: Client configuration directory; ``None`` leaves CLI selection.
@@ -214,7 +215,7 @@ class ClientConfig:
     compose_compatibility: bool | None = None
     client_call: list[str] = field(default_factory=lambda: ["docker"])
     client_type: ClientTypeInput = "unknown"
-    _client_call_with_path: list[Path | str] | None = None
+    _client_call_with_path: list[Path | str] | None = field(default=None, compare=False)
     compose_dry_run: bool = False
     compose_parallel: int | None = None
     compose_progress: ComposeProgressInput | None = None

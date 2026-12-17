@@ -128,6 +128,37 @@ def test_execution_owned_resolution_is_reusable_then_prefix_is_fixed(
         plan_create(profile, create_request, client)
 
 
+@pytest.mark.parametrize("resolved", [False, True])
+def test_prefix_edit_outside_binding_rejects_before_preparation_and_pull(
+    resolved: bool,
+    client: DockerClient,
+    profile: SecurityProfile,
+    create_request: CreateRequest,
+) -> None:
+    client.client_config._client_call_with_path = None
+    binding = EndpointBinding(create_request.endpoint, client.client_config)
+    profile = replace(profile, bindings=(binding,))
+    plan = plan_create(profile, replace(create_request, pull="always"), client)
+    if resolved:
+        with patch("shutil.which", return_value="/approved/docker"):
+            binding._prepare(client)
+        client.client_config.get_client_call_with_path().append("--host")
+    else:
+        client.client_config._client_call_with_path = ["/substituted/docker"]
+    with (
+        patch("shutil.which") as lookup,
+        patch("subprocess.run") as launch,
+        patch("pywhales.components.image.cli_wrapper.ImageCLI") as image,
+        pytest.raises(PolicyError) as caught,
+    ):
+        create_from_plan(client, plan)
+    assert caught.value.field == "endpoint.binding"
+    assert caught.value.reason == PolicyReason.CONFLICT
+    lookup.assert_not_called()
+    launch.assert_not_called()
+    image.assert_not_called()
+
+
 def test_approved_observer_is_retained_by_reference(
     client: DockerClient, profile: SecurityProfile, create_request: CreateRequest
 ) -> None:

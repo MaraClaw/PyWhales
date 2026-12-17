@@ -41,7 +41,12 @@ class EndpointBinding:
             or client.container.client_config is not self.config
         ):
             raise PolicyError("endpoint.binding", PolicyReason.NOT_APPROVED)
-        if self.config != self._snapshot:
+        # Config equality leaves out the cached executable prefix; compare it here.
+        if (
+            self.config != self._snapshot
+            or self.config._client_call_with_path
+            != self._snapshot._client_call_with_path
+        ):
             raise PolicyError("endpoint.binding", PolicyReason.CONFLICT)
 
     def _prepare(self, client: DockerClient) -> None:

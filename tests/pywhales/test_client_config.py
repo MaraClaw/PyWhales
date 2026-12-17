@@ -259,6 +259,33 @@ def test_docker_command_policy_does_not_replace_cached_executable_prefix() -> No
     assert get_execution_policy(command).raw_diagnostics is True
 
 
+def test_equality_and_set_lookup_ignore_one_sided_executable_resolution() -> None:
+    resolved = ClientConfig(client_call=[sys.executable, "engine"])
+    lazy = ClientConfig(client_call=[sys.executable, "engine"])
+    other = ClientConfig(client_call=[sys.executable, "engine"], host="tcp://other")
+    resolved_volume = Volume(resolved, "data", is_immutable_id=True)
+    lazy_volume = Volume(lazy, "data", is_immutable_id=True)
+    other_volume = Volume(other, "data", is_immutable_id=True)
+    members = {resolved_volume}
+    assert resolved == lazy
+    assert resolved_volume == lazy_volume
+    assert lazy_volume in members
+
+    resolved.get_client_call_with_path()
+
+    assert resolved._client_call_with_path is not None
+    assert lazy._client_call_with_path is None
+    with patch("shutil.which", side_effect=AssertionError("lookup from equality")):
+        assert resolved == lazy
+        assert lazy == resolved
+        assert resolved_volume == lazy_volume
+        assert lazy_volume in members
+        assert resolved != other
+        assert resolved_volume != other_volume
+        assert other_volume not in members
+    assert lazy._client_call_with_path is None
+
+
 @pytest.mark.parametrize("budget", [True, False, 0, -1, 1.5, "8", b"8"])
 def test_image_stream_budget_rejects_invalid_direct_config_before_lookup(
     budget: int | None,
