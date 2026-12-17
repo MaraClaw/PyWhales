@@ -184,7 +184,7 @@ The application must choose a positive integer `capacity` and the explicit
 `drop_policy="drop_newest"`. Admission never calls the sink: when full, the newest
 record is discarded and `dropped` increases. Launch and completion records can
 be dropped independently, so exported pairs are not guaranteed. `queued` counts
-pending records; `export_errors` counts sink failures discarded without retry.
+pending records; `export_errors` counts ordinary sink exceptions.
 `stop_reason_counts` returns a detached immutable mapping with every
 `StopReason`, zeros included. A completion or refusal offer with a `stop_reason`
 is counted before an overflow or shutdown drop, so dropped records still count,
@@ -213,9 +213,17 @@ The capacity above is illustrative, not a recommended production budget.
 `flush()` exports one finite snapshot and returns the number of successful sink
 calls. New arrivals wait for a later flush. One snapshot of at most `capacity`
 records may coexist with at most `capacity` queued records. Concurrent flushes
-are serialized. A sink's ordinary exceptions are counted and contained without
-rendering them; failed records are not retried. A sink must not recursively call
-`flush()` or `shutdown()`.
+are serialized. If the sink raises an ordinary `Exception`, the exporter
+increments `export_errors` and continues with the next record without a retry.
+A sink must not recursively call `flush()` or `shutdown()`.
+
+If the sink raises `KeyboardInterrupt`, `SystemExit` or another `BaseException`
+outside `Exception`, `flush()` and `shutdown()` count the interrupted record
+and the unattempted rest of the snapshot as `dropped` once, then re-raise the
+original exception. Unlike a record dropped on overflow, the interrupted record
+may already have been written by the sink. The exporter never replays it or
+recounts `stop_reason_counts`. Offers accepted during `flush()` remain queued
+for the next flush. An interrupted `shutdown()` leaves the exporter closed.
 
 The application owns flush scheduling, sink I/O timeouts and shutdown. `flush()`
 and `shutdown()` can block on the sink: a finite queue is not a sink-latency
