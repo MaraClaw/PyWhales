@@ -1140,6 +1140,55 @@ def test_a_stop_ends_a_paused_save_whose_stderr_filled_and_joins_its_reader(
     )
 
 
+def test_a_successful_save_ignores_a_descendant_that_still_holds_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given a successful save whose CLI exited while a grandchild holds stderr.
+        tail = "os.write(1, b'archive')\nos._exit(0)\n"
+        client = _archive_client(_stderr_holder(tail), grandchild, monkeypatch)
+
+        # When the archive is consumed.
+        archive = client.image.save("sample")
+
+        # Then it ends without waiting for diagnostics nobody uses, and signals nothing.
+        assert _within(lambda: b"".join(archive)) == b"archive"
+        grandchild.started()
+        grandchild.assert_alive()
+
+
+def test_the_command_deadline_does_not_cut_the_diagnostics_wait_after_a_natural_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (
+        Grandchild() as grandchild,
+        open(os.devnull, "rb") as null,
+        stdin_from(null.fileno()),
+    ):
+        # Given a failed save whose grandchild keeps stderr open, with a command
+        # deadline far inside the idle bound.
+        tail = "os.write(1, b'archive')\nos.write(2, b'boom\\n')\nos._exit(3)\n"
+        client = _archive_client(
+            _stderr_holder(tail), grandchild, monkeypatch, idle=3 * _IDLE
+        )
+        archive = client.image.save("sample", timeout=_IDLE)
+
+        # When the deadline passes while the diagnostics wait on the grandchild.
+        with pytest.raises(DockerException) as failure:
+            _within(lambda: list(archive))
+
+        # Then only the idle bound ended the wait: the leader's own status and
+        # stderr are reported, never a timeout.
+        assert not isinstance(failure.value, DockerTimeout)
+        assert (failure.value.return_code, failure.value.stderr) == (3, "boom\n")
+        grandchild.started()
+        grandchild.assert_gone()
+
+
 @pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
 @pytest.mark.parametrize("status", [0, 4])
 def test_load_abandons_an_idle_drain_and_reports_the_leader_status(
