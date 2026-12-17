@@ -192,6 +192,36 @@ def read_ready_now(fds: Iterable[int]) -> bool:
     return bool(poller.poll(0))
 
 
+def pipe_at_eof(fd: int) -> bool:
+    """Distinguish EOF from data without spending another output byte.
+
+    Args:
+        fd: Pipe descriptor owned by a single reader.
+
+    Returns:
+        True at EOF, false if any data remains, even after the writer closed.
+
+    Raises:
+        BlockingIOError: The writer is still open and no data is ready.
+    """
+    if os.name == "nt":
+        ready = windows_pipe_readiness((fd,))
+        if not ready:
+            raise BlockingIOError
+        return ready[0][1] == 0
+
+    import fcntl
+    import termios
+    from array import array
+
+    if not read_ready_now((fd,)):
+        raise BlockingIOError
+    # A hangup alone does not tell us whether the pipe still holds data.
+    available = array("i", [0])
+    fcntl.ioctl(fd, termios.FIONREAD, available)
+    return available[0] == 0
+
+
 class _Group:
     """Process group of one isolated launch whose leader is not yet reaped.
 

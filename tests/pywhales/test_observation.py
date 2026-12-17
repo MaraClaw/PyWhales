@@ -2,9 +2,9 @@ import sys
 import time
 from collections.abc import Callable, Generator
 from contextvars import Context, copy_context
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from threading import Barrier, Event, Thread
-from typing import override
+from typing import NoReturn, override
 
 import pytest
 
@@ -622,7 +622,7 @@ def fill(allowed: int) -> bytes:
     return b"x" * allowed
 
 
-def never(allowed: int) -> int:
+def never(allowed: int) -> NoReturn:
     raise AssertionError("an overflowed account allowed a pipe operation")
 
 
@@ -863,6 +863,291 @@ def test_concurrent_reads_and_writes_never_overspend_the_shared_accounts() -> No
         }
         written = sum(spent[index] for index in range(1, threads, 2))
         assert [account.consumed for account in state.stdin_accounts] == [written] * 2
+
+
+@dataclass(frozen=True, slots=True)
+class Source:
+    """One kind of output, its own total limit, and the read charged to it."""
+
+    reason: str
+    scope: Callable[[int | None], InspectionPolicy]
+    accounts: Callable[[ObservationState], tuple[_ResponseAccount, ...]]
+    read: Callable[
+        [ObservationState, int, Callable[[int], bytes]],
+        tuple[bytes, ObservationLimitError | None],
+    ]
+
+    def policy(self, limit: int | None, *, io: int | None = None) -> InspectionPolicy:
+        return replace(self.scope(limit), max_total_io_bytes=io)
+
+
+RESPONSE = Source(
+    "total_response",
+    lambda limit: stream_policy(None, response=limit),
+    lambda state: state.response_accounts,
+    lambda state, request, read: state.read_response(request, read),
+)
+STREAM = Source(
+    "total_stream",
+    stream_policy,
+    lambda state: state.stream_accounts,
+    lambda state, request, read: state.read_stream(request, read),
+)
+SOURCES = pytest.mark.parametrize("source", [RESPONSE, STREAM], ids=lambda s: s.reason)
+
+
+@SOURCES
+def test_source_read_takes_one_detection_byte_and_then_nothing_spends_the_accounts(
+    source: Source,
+) -> None:
+    asked: list[int] = []
+
+    def read(allowed: int) -> bytes:
+        asked.append(allowed)
+        return fill(allowed)
+
+    with (
+        observation(source.policy(10)) as outer,
+        observation(source.policy(4)) as inner,
+    ):
+        chunk, overflow = source.read(inner, 65536, read)
+
+        assert (len(chunk), asked) == (5, [5])
+        assert overflow is not None
+        assert (overflow.reason, overflow.limit, overflow.measured) == (
+            source.reason,
+            4,
+            5,
+        )
+        assert [account.consumed for account in source.accounts(inner)] == [5, 5]
+        with pytest.raises(ObservationLimitError) as refused:
+            source.read(inner, 1, never)
+
+        assert asked == [5]
+        assert (
+            refused.value.reason,
+            refused.value.limit,
+            refused.value.measured,
+        ) == (source.reason, 4, 5)
+        assert [account.consumed for account in source.accounts(outer)] == [5]
+
+
+@SOURCES
+def test_source_read_ending_exactly_at_the_limit_reaches_end_of_file_without_overflow(
+    source: Source,
+) -> None:
+    asked: list[int] = []
+
+    def end_of_file(allowed: int) -> bytes:
+        asked.append(allowed)
+        return b""
+
+    with observation(source.policy(4, io=4)) as state:
+        accounts = (*source.accounts(state), *state.io_accounts)
+
+        assert source.read(state, 65536, lambda allowed: fill(min(allowed, 4))) == (
+            b"xxxx",
+            None,
+        )
+        assert source.read(state, 65536, end_of_file) == (b"", None)
+
+        assert asked == [1]
+        assert [account.consumed for account in accounts] == [4, 4]
+
+
+@SOURCES
+def test_source_read_charges_only_returned_bytes_and_nothing_when_it_would_block(
+    source: Source,
+) -> None:
+    asked: list[int] = []
+
+    def blocked(allowed: int) -> bytes:
+        raise BlockingIOError
+
+    def short(allowed: int) -> bytes:
+        asked.append(allowed)
+        return b"abc"
+
+    with observation(source.policy(10, io=10)) as state:
+        accounts = (*source.accounts(state), *state.io_accounts)
+        with pytest.raises(BlockingIOError):
+            source.read(state, 8, blocked)
+        assert [account.consumed for account in accounts] == [0, 0]
+        assert not any(account.lock.locked() for account in accounts)
+
+        # The next reader is cut by what was returned, not by what was asked.
+        assert source.read(state, 9, short) == (b"abc", None)
+        assert source.read(state, 65536, short) == (b"abc", None)
+
+        assert asked == [9, 8]
+        assert [account.consumed for account in accounts] == [6, 6]
+        assert not any(account.lock.locked() for account in accounts)
+
+
+@SOURCES
+def test_a_source_read_reports_the_source_limit_before_the_aggregate_one_on_a_tie(
+    source: Source,
+) -> None:
+    with observation(source.policy(3, io=3)) as tied:
+        _, both = source.read(tied, 10, fill)
+        with pytest.raises(ObservationLimitError) as both_again:
+            source.read(tied, 1, never)
+    with observation(source.policy(10, io=3)) as aggregate:
+        _, only = source.read(aggregate, 10, fill)
+        with pytest.raises(ObservationLimitError) as only_again:
+            source.read(aggregate, 1, never)
+
+    for error, reason in (
+        (both, source.reason),
+        (both_again.value, source.reason),
+        (only, "total_io"),
+        (only_again.value, "total_io"),
+    ):
+        assert error is not None
+        assert (error.reason, error.limit, error.measured) == (reason, 3, 4)
+
+
+@SOURCES
+def test_a_source_read_holds_every_enclosing_account_lock_only_while_it_reads(
+    source: Source,
+) -> None:
+    held: list[list[bool]] = []
+
+    def read(allowed: int) -> bytes:
+        held.append([account.lock.locked() for account in accounts])
+        return b"ab"
+
+    with (
+        observation(source.policy(10, io=10)),
+        observation(source.policy(5, io=5)) as state,
+    ):
+        accounts = (*source.accounts(state), *state.io_accounts)
+        source.read(state, 2, read)
+
+        assert held == [[True] * 4]
+        assert not any(account.lock.locked() for account in accounts)
+
+
+@SOURCES
+def test_a_source_read_charges_its_own_family_and_the_aggregate_exactly_once(
+    source: Source,
+) -> None:
+    scope = replace(io_policy(8), max_total_response_bytes=8, max_total_stream_bytes=8)
+    with observation(scope) as state:
+        source.read(state, 3, fill)
+
+        consumed = (
+            state.response_accounts[0].consumed,
+            state.stream_accounts[0].consumed,
+            state.io_accounts[0].consumed,
+        )
+        assert (
+            consumed
+            == {"total_response": (3, 0, 3), "total_stream": (0, 3, 3)}[source.reason]
+        )
+
+
+@SOURCES
+def test_state_built_without_source_accounts_reads_through_the_aggregate_alone(
+    source: Source,
+) -> None:
+    asked: list[int] = []
+
+    def read(allowed: int) -> bytes:
+        asked.append(allowed)
+        return b"data"
+
+    bare = ObservationState(
+        policy=policy(1, 1, 1), deadline=None, cancel_tokens=(), response_accounts=()
+    )
+    with observation(io_policy(10)) as aggregate:
+        assert source.read(aggregate, 65536, read) == (b"data", None)
+    assert source.read(bare, 65536, read) == (b"data", None)
+
+    assert asked == [11, 65536]
+    assert source.accounts(aggregate) == ()
+    assert aggregate.io_accounts[0].consumed == 4
+
+
+def test_every_source_read_updates_its_accounts_under_their_locks() -> None:
+    response = tuple(GuardedAccount(limit) for limit in (10, 3))
+    stream = tuple(GuardedStreamAccount(limit) for limit in (10, 3))
+    io = tuple(GuardedIoAccount(limit) for limit in (20, 9))
+    for account in (*response, *stream, *io):
+        account.armed = True
+    state = ObservationState(
+        policy=policy(1, 1, 1),
+        deadline=None,
+        cancel_tokens=(),
+        response_accounts=response,
+        stream_accounts=stream,
+        io_accounts=io,
+    )
+
+    state.read_response(2, fill)
+    _, overflow = state.read_stream(5, fill)
+
+    assert [account.consumed for account in response] == [2, 2]
+    assert [account.consumed for account in stream] == [4, 4]
+    assert [account.consumed for account in io] == [6, 6]
+    assert overflow is not None
+    assert (overflow.reason, overflow.limit, overflow.measured) == (
+        "total_stream",
+        3,
+        4,
+    )
+
+
+@pytest.mark.usefixtures("switch_often")
+@SOURCES
+def test_concurrent_source_reads_share_one_detection_byte_and_never_overspend(
+    source: Source,
+) -> None:
+    threads, operations, limit, spare = 8, 1500, 1000, 100_000
+    start = Barrier(threads)
+    spent = [0] * threads
+    detections: list[list[ObservationLimitError]] = [[] for _ in range(threads)]
+    refusals: list[list[ObservationLimitError]] = [[] for _ in range(threads)]
+
+    def compete(index: int, state: ObservationState) -> None:
+        start.wait(timeout=3)
+        for _ in range(operations):
+            try:
+                if index % 2:
+                    spent[index] += state.write_stdin(1, accept_all)
+                else:
+                    chunk, overflow = source.read(state, 1, fill)
+                    spent[index] += len(chunk)
+                    if overflow is not None:
+                        detections[index].append(overflow)
+            except ObservationLimitError as error:
+                refusals[index].append(error)
+
+    scope = replace(source.policy(limit, io=spare), max_total_stdin_bytes=spare)
+    with observation(scope), observation(scope) as state:
+        workers = [
+            Thread(target=copy_context().run, args=(compete, index, state))
+            for index in range(threads)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+            assert not worker.is_alive()
+
+        # Readers alone outnumber the limit, so exactly one detection byte is taken.
+        taken = sum(spent[index] for index in range(0, threads, 2))
+        written = sum(spent[index] for index in range(1, threads, 2))
+        refused = [error for group in refusals for error in group]
+        assert (taken, written) == (limit + 1, threads // 2 * operations)
+        assert sum(map(len, detections)) == 1
+        assert len(refused) == threads // 2 * operations - taken
+        assert {(error.reason, error.limit, error.measured) for error in refused} == {
+            (source.reason, limit, limit + 1)
+        }
+        assert [a.consumed for a in source.accounts(state)] == [limit + 1] * 2
+        assert [a.consumed for a in state.io_accounts] == [taken + written] * 2
+        assert [a.consumed for a in state.stdin_accounts] == [written] * 2
 
 
 def launch_policy(limit: int | None) -> InspectionPolicy:

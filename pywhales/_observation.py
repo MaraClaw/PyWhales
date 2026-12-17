@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Event, Lock
 from types import TracebackType
-from typing import TYPE_CHECKING, Self, override
+from typing import TYPE_CHECKING, ClassVar, Self, override
 
 from pywhales.exceptions import (
     ObservationCancelled,
@@ -86,8 +86,12 @@ class _ResponseAccount:
 
     Workers running in copies of the scope's context share one account, so every
     charge updates ``consumed`` and judges the limit under ``lock``.
+    ``read_response`` holds the lock across each output read, which takes at most
+    one detection byte past ``limit``; after that nothing spends it. ``reason`` is
+    what the account and each subclass report in ``ObservationLimitError``.
     """
 
+    reason: ClassVar[str] = "total_response"
     limit: int
     consumed: int = 0
     lock: Lock = field(default_factory=Lock, repr=False, compare=False)
@@ -99,7 +103,10 @@ class _StreamAccount(_ResponseAccount):
 
     Kept apart from the scope's response account: captured output never counts
     here, and stream bytes never count against ``max_total_response_bytes``.
+    ``read_stream`` charges it the way ``read_response`` charges that one.
     """
+
+    reason: ClassVar[str] = "total_stream"
 
 
 @dataclass(slots=True)
@@ -110,22 +117,28 @@ class _StdinAccount(_ResponseAccount):
     lock across each write, so ``consumed`` never passes ``limit``.
     """
 
+    reason: ClassVar[str] = "total_stdin"
+
 
 @dataclass(slots=True)
 class _IoAccount(_ResponseAccount):
     """Track every managed byte read from or written to a child during one scope.
 
     Shared by captured output, stream and archive caller reads, and managed stdin
-    writes, on top of their own accounts. ``read_io`` and ``write_stdin`` judge
-    and charge it under ``lock`` in one step with the pipe operation, so only an
-    output read can leave ``consumed`` one byte past ``limit``; after that
-    nothing spends it.
+    writes, on top of their own accounts. ``read_io``, ``read_response``,
+    ``read_stream`` and ``write_stdin`` judge and charge it under ``lock`` in one
+    step with the pipe operation, so only an output read can leave ``consumed`` one
+    byte past ``limit``; after that nothing spends it.
     """
+
+    reason: ClassVar[str] = "total_io"
 
 
 @dataclass(slots=True)
 class _ArchiveStderrAccount(_ResponseAccount):
     """Track actual direct-archive diagnostic reads, including after child reap."""
+
+    reason: ClassVar[str] = "total_archive_stderr"
 
 
 @dataclass(slots=True)
@@ -179,6 +192,55 @@ def _charge(accounts: tuple[_ResponseAccount, ...], size: int, reason: str) -> N
             exceeded = (account.limit, consumed)
     if exceeded is not None:
         raise ObservationLimitError(reason, *exceeded)
+
+
+def _read_locked(
+    accounts: tuple[_ResponseAccount, ...],
+    request: int,
+    read: Callable[[int], bytes],
+) -> tuple[bytes, ObservationLimitError | None]:
+    """Run one nonblocking read allowed by, and charged to, every given account.
+
+    Lock the accounts in the order given and hold them across the read and its
+    debit, so a competing reader sees this read's bytes or none, never a stale
+    allowance. An account already past its limit refuses the read before any pipe
+    operation. Otherwise the read is cut so that no account passes its limit by
+    more than one detection byte, and the bytes it returns charge every account.
+
+    Args:
+        accounts: Accounts to charge, outermost first within each family. The
+            first one overflowed is the one reported.
+        request: Positive bytes the caller would otherwise read.
+        read: Perform one nonblocking read of at most the given bytes and return
+            them; empty at end of file. An exception it raises charges nothing.
+
+    Returns:
+        The bytes read and the error for the first account the read pushed past
+        its limit, else ``None``.
+
+    Raises:
+        ObservationLimitError: With the reason of the first account that was
+            already overflowed. Nothing is read or charged.
+    """
+    if not accounts:
+        return read(request), None
+    with ExitStack() as locked:
+        for account in accounts:
+            locked.enter_context(account.lock)
+        for account in accounts:
+            if account.consumed > account.limit:
+                raise ObservationLimitError(
+                    account.reason, account.limit, account.consumed
+                )
+        chunk = read(min((request, *(a.limit - a.consumed + 1 for a in accounts))))
+        overflow: ObservationLimitError | None = None
+        for account in accounts:
+            account.consumed += len(chunk)
+            if overflow is None and account.consumed > account.limit:
+                overflow = ObservationLimitError(
+                    account.reason, account.limit, account.consumed
+                )
+    return chunk, overflow
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -367,33 +429,89 @@ class ObservationState:
             ObservationLimitError: With reason ``total_io`` when an enclosing
                 account was already overflowed. Nothing is read or charged.
         """
-        accounts = self.io_accounts
+        return _read_locked(self.io_accounts, request, read)
+
+    def _read_output(
+        self,
+        accounts: tuple[_ResponseAccount, ...],
+        request: int,
+        read: Callable[[int], bytes],
+        fd: int | None,
+    ) -> tuple[bytes, ObservationLimitError | None]:
+        """Apply the source and aggregate limits to one nonblocking output read."""
         if not accounts:
-            return read(request), None
-        with ExitStack() as locked:
-            for account in accounts:
-                locked.enter_context(account.lock)
-            for account in accounts:
-                if account.consumed > account.limit:
-                    raise ObservationLimitError(
-                        "total_io", account.limit, account.consumed
-                    )
-            chunk = read(
-                min(
-                    (
-                        request,
-                        *(account.limit - account.consumed + 1 for account in accounts),
-                    )
-                )
-            )
-            overflow: ObservationLimitError | None = None
-            for account in accounts:
-                account.consumed += len(chunk)
-                if overflow is None and account.consumed > account.limit:
-                    overflow = ObservationLimitError(
-                        "total_io", account.limit, account.consumed
-                    )
-        return chunk, overflow
+            return self.read_io(request, read)
+        try:
+            return _read_locked((*accounts, *self.io_accounts), request, read)
+        except ObservationLimitError as error:
+            # A sibling spent the source's detection byte. Once the locks
+            # are released, distinguish EOF from pending data without a read.
+            if fd is not None and error.reason == accounts[0].reason:
+                from pywhales._readiness import pipe_at_eof
+
+                if pipe_at_eof(fd):
+                    return b"", None
+            raise
+
+    def read_response(
+        self, request: int, read: Callable[[int], bytes], *, fd: int | None = None
+    ) -> tuple[bytes, ObservationLimitError | None]:
+        """Run one captured-output read, charged to every enclosing limit.
+
+        Lock every enclosing response account, then every aggregate account, each
+        family outermost first, across one nonblocking read and its debit, as
+        ``read_io`` does for the aggregate alone. The bytes returned charge each
+        account once. Readiness waits and caller code hold no account lock.
+
+        Args:
+            request: Positive bytes the caller would otherwise read.
+            read: Perform one nonblocking read of at most the given bytes and
+                return them; empty at end of file. An exception it raises
+                charges nothing.
+            fd: Pipe to check for EOF without reading if another capture
+                already took the response account's detection byte.
+
+        Returns:
+            The bytes read and the error for the first account the read pushed
+            past its limit, else ``None``: ``total_response`` before ``total_io``.
+            The caller applies its per-command limit between the two.
+
+        Raises:
+            ObservationLimitError: With the reason of the first enclosing account
+                already overflowed, response accounts first. Nothing is read or
+                charged, so each account takes one detection byte in total.
+        """
+        return self._read_output(self.response_accounts, request, read, fd)
+
+    def read_stream(
+        self, request: int, read: Callable[[int], bytes], *, fd: int | None = None
+    ) -> tuple[bytes, ObservationLimitError | None]:
+        """Run one stream or archive output read, charged to every enclosing limit.
+
+        Lock every enclosing stream account, then every aggregate account, each
+        family outermost first, across one nonblocking read and its debit, as
+        ``read_response`` does for captured output. The bytes returned charge each
+        account once. Readiness waits and caller code hold no account lock.
+
+        Args:
+            request: Positive bytes the caller would otherwise read.
+            read: Perform one nonblocking read of at most the given bytes and
+                return them; empty at end of file. An exception it raises
+                charges nothing.
+            fd: Pipe to check for EOF without reading if another reader
+                already took the stream account's detection byte.
+
+        Returns:
+            The bytes read and the error for the first account the read pushed
+            past its limit, else ``None``: ``total_stream`` before ``total_io``.
+            The caller applies its per-command limit before either.
+
+        Raises:
+            ObservationLimitError: With the reason of the first enclosing account
+                already overflowed, stream accounts first. Nothing is read or
+                charged, so each account takes one detection byte in total.
+        """
+        return self._read_output(self.stream_accounts, request, read, fd)
 
     def write_stdin(self, size: int, write: Callable[[int], int]) -> int:
         """Run one pipe write bounded by, and charged to, every stdin and I/O account.
@@ -425,9 +543,7 @@ class ObservationState:
             for account in accounts:
                 if account.consumed >= account.limit:
                     raise ObservationLimitError(
-                        "total_io"
-                        if isinstance(account, _IoAccount)
-                        else "total_stdin",
+                        account.reason,
                         account.limit,
                         max(account.limit + 1, account.consumed),
                     )
@@ -448,24 +564,7 @@ class ObservationState:
         any pipe operation or debit. These accounts are independent of stream
         and aggregate I/O accounts, including post-exit and cleanup exclusions.
         """
-        accounts = self.archive_stderr_accounts
-        with ExitStack() as locked:
-            for account in accounts:
-                locked.enter_context(account.lock)
-            for account in accounts:
-                if account.consumed > account.limit:
-                    raise ObservationLimitError(
-                        "total_archive_stderr", account.limit, account.consumed
-                    )
-            chunk = read(min((request, *(a.limit - a.consumed + 1 for a in accounts))))
-            overflow: ObservationLimitError | None = None
-            for account in accounts:
-                account.consumed += len(chunk)
-                if overflow is None and account.consumed > account.limit:
-                    overflow = ObservationLimitError(
-                        "total_archive_stderr", account.limit, account.consumed
-                    )
-        return chunk, overflow
+        return _read_locked(self.archive_stderr_accounts, request, read)
 
 
 _current_observation: ContextVar[ObservationState | None] = ContextVar(
