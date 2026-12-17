@@ -562,6 +562,81 @@ def test_path_image_load_releases_the_child_when_decoding_fails(
     assert stream._process.returncode == KILLED
 
 
+def _load_client(output: bytes, *, reads_stdin: bool = False) -> DockerClient:
+    """Return a client whose Python child prints `output` as the load CLI."""
+    code = (
+        "import sys; "
+        + ("sys.stdin.buffer.read(); " if reads_stdin else "")
+        + f"sys.stdout.buffer.write({output!r}); sys.stdout.flush()"
+    )
+    return DockerClient(client_call=[sys.executable, "-c", code])
+
+
+@pytest.mark.parametrize("kind", ["path", "bytes", "iterator"])
+@pytest.mark.parametrize(
+    ("output", "tags"),
+    [
+        pytest.param(b"Loaded image: app:1.0\n", ["app:1.0"], id="tag-lf"),
+        pytest.param(b"Loaded image: app:1.0", ["app:1.0"], id="tag-eof"),
+        pytest.param(
+            b"Loaded image ID: sha256:0123abcd\n", ["sha256:0123abcd"], id="id-lf"
+        ),
+        pytest.param(
+            b"Loaded image ID: sha256:0123abcd", ["sha256:0123abcd"], id="id-eof"
+        ),
+        pytest.param(
+            b"Loading layer 1/2\nLoaded image: app:1.0\n"
+            b"Loaded image ID: sha256:0123abcd\nLoaded image: db:2\n",
+            ["app:1.0", "sha256:0123abcd", "db:2"],
+            id="multiple-lf",
+        ),
+        pytest.param(
+            b"Loading layer 1/2\nLoaded image: app:1.0\n"
+            b"Loaded image ID: sha256:0123abcd\nLoaded image: db:2",
+            ["app:1.0", "sha256:0123abcd", "db:2"],
+            id="multiple-eof",
+        ),
+        pytest.param(
+            b"Loaded image: app:1.0\r\nLoaded image: db:2",
+            ["app:1.0", "db:2"],
+            id="crlf-then-eof",
+        ),
+        pytest.param(b"Loading layer 1/2", [], id="progress-only-eof"),
+        pytest.param(b"", [], id="empty"),
+    ],
+)
+def test_image_load_returns_the_same_references_for_every_input(
+    kind: str, output: bytes, tags: list[str]
+) -> None:
+    client = _load_client(output, reads_stdin=kind != "path")
+    sources = {
+        "path": "unused-archive.tar",
+        "bytes": b"archive",
+        "iterator": iter([b"arch", b"ive"]),
+    }
+
+    assert client.image.load(sources[kind], quiet=True, timeout=30) == tags
+
+
+@pytest.mark.parametrize("terminated", [True, False], ids=["lf", "eof"])
+@pytest.mark.parametrize("quiet", [False, True], ids=["progress", "quiet"])
+def test_path_image_load_prints_each_record_once_unless_quiet(
+    terminated: bool, quiet: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lines = [
+        "Loading layer 1/2",
+        "Loaded image: app:1.0",
+        "Loaded image ID: sha256:0123abcd",
+    ]
+    output = "\n".join(lines) + ("\n" if terminated else "")
+    client = _load_client(output.encode())
+
+    loaded = client.image.load("unused-archive.tar", quiet=quiet, timeout=30)
+
+    assert loaded == ["app:1.0", "sha256:0123abcd"]
+    assert capsys.readouterr().out == ("" if quiet else "\n".join(lines) + "\n")
+
+
 @pytest.mark.parametrize("chunked", [False, True], ids=["bytes", "iterator"])
 def test_archive_direct_load_uses_each_client_environment(
     chunked: bool, monkeypatch: pytest.MonkeyPatch

@@ -952,11 +952,11 @@ class ImageCLI(DockerCLICaller):
                 full_cmd, timeout=timeout, cap_output=True
             ) as records:
                 for _, stream_bytes in records:
-                    decoded = stream_bytes.decode()[:-1]
-                    if not quiet:
-                        print(decoded)
-                    if "Loaded image" in decoded:
-                        all_tags.append(decoded.split(" ")[-1])
+                    for decoded in split_lf_records(stream_bytes.decode()):
+                        if not quiet:
+                            print(decoded)
+                        if "Loaded image" in decoded:
+                            all_tags.append(decoded.split(" ")[-1])
             return all_tags
 
         input_chunks = (input,) if isinstance(input, bytes) else input
