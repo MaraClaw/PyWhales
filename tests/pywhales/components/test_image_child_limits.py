@@ -6,8 +6,9 @@ peaks are proven by construction: no process starts and nothing sleeps.
 
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
-from contextvars import ContextVar
-from threading import Barrier, Event, Lock, get_ident
+from contextvars import Context, ContextVar
+from multiprocessing.pool import ThreadPool
+from threading import Barrier, Event, Lock, Thread, current_thread, get_ident
 from typing import Literal, override
 from unittest.mock import patch
 
@@ -205,6 +206,76 @@ def test_eager_transfers_schedule_chunk_neighbours_independently(
     assert launches.peak == 2
     assert sorted(finished) == names
     assert finished.index(names[1]) < finished.index(names[0])
+
+
+@pytest.mark.parametrize("operation", ["pull", "push"])
+@pytest.mark.parametrize("case", ["worker-exit", "caller-interrupt", "first-error"])
+def test_eager_failure_releases_workers_and_skips_queued_transfers(
+    operation: str, case: str
+) -> None:
+    image = DockerClient().image
+    workers: dict[str, Thread] = {}
+    active = Event()
+    failed = Event()
+    rescued = Event()
+    failure = SystemExit(47) if case == "worker-exit" else ValueError("first")
+    interrupt = KeyboardInterrupt()
+    expected = interrupt if case == "caller-interrupt" else failure
+
+    def transfer_one(name: str, *_args: object, **_kwargs: object) -> None:
+        workers[name] = current_thread()
+        if name == NAMES[0]:
+            active.set()
+            assert failed.wait(BOUNDED_WAIT)
+            if case == "first-error":
+                raise ValueError("second")
+        elif name == NAMES[1]:
+            assert active.wait(BOUNDED_WAIT)
+            raise failure
+
+    pool = ThreadPool(2)
+
+    def bounded_map(
+        call: Callable[[Context, str], object],
+        tasks: Sequence[tuple[Context, str]],
+        chunksize: int | None = None,
+    ) -> list[object]:
+        def observe(context: Context, name: str) -> object:
+            try:
+                return call(context, name)
+            finally:
+                # Release the active transfer only after its sibling's failure
+                # has reached the worker boundary.
+                if name == NAMES[1]:
+                    failed.set()
+
+        result = pool.starmap_async(observe, tasks, chunksize)
+        result.wait(BOUNDED_WAIT)
+        if not result.ready():
+            rescued.set()
+            raise AssertionError("a worker exited without delivering its result")
+        if case == "caller-interrupt":
+            raise interrupt
+        return result.get()
+
+    try:
+        with (
+            patch("pywhales.components.image.streams.ThreadPool", return_value=pool),
+            patch.object(pool, "starmap", new=bounded_map),
+            patch.object(image, f"_{operation}_single_tag", new=transfer_one),
+            patch.object(image, "inspect", return_value=[]),
+            observation(child_policy(2)),
+            pytest.raises(type(expected)) as raised,
+        ):
+            (image.pull if operation == "pull" else image.push)(NAMES, quiet=True)
+        assert not rescued.is_set(), "the caller needed rescue for a missing result"
+        assert raised.value is expected
+        assert set(workers) == set(NAMES[:2])
+        assert all(not worker.is_alive() for worker in workers.values())
+    finally:
+        failed.set()
+        pool.terminate()
+        pool.join()
 
 
 @MODES
