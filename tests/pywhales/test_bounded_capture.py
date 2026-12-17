@@ -1489,7 +1489,8 @@ def test_lazy_save_releases_at_reap_before_resume_and_close_never_releases_twice
             assert iterator.launch_accounts[0].consumed == 1
             assert creator.launch_accounts[0].consumed == 1
             assert owners[0]._scope is iterator
-            assert owners[0]._reaper is None
+            assert owners[0]._reaper is not None
+            assert owners[0]._remaining() is None
             with stream_stdout_and_stderr(
                 [sys.executable, "-c", "import threading; threading.Event().wait()"]
             ):
@@ -2252,7 +2253,7 @@ def test_failed_archive_save_stderr_passes_the_client_cap_by_exactly_one_byte(
 
 
 @pytest.mark.usefixtures("owned_threads_end")
-@pytest.mark.parametrize("idle", [None, 5.0], ids=["blocking", "nonblocking"])
+@pytest.mark.parametrize("idle", [None, 5.0], ids=["no-idle-bound", "idle-bound"])
 def test_failed_archive_save_stderr_reads_are_not_sized_by_a_huge_cap(
     idle: float | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2352,6 +2353,7 @@ def test_post_exit_stderr_is_not_charged_so_no_such_image_keeps_its_precedence()
         list(client.image.save("sample"))
 
     (owner,) = owners
+    assert owner.concurrent and not owner.charged
     assert state.io_accounts[0].consumed == 2
     assert owner.stderr_bytes is not None and owner.stderr_bytes > 0
 
@@ -2450,7 +2452,7 @@ def test_readiness_waits_hold_no_aggregate_account_lock(
                 cancel.set()
 
     ready = CapturePipes.ready
-    wait = ArchiveDeadline._wait
+    wait = ArchiveDeadline._wait_concurrent
 
     def captured_ready(
         self: CapturePipes, timeout: float | None
@@ -2462,13 +2464,20 @@ def test_readiness_waits_hold_no_aggregate_account_lock(
         check_then_stop()
         wait_ready(fd, latch=latch)
 
-    def archive_wait(self: ArchiveDeadline, pipe: IO[bytes], *, writable: bool) -> bool:
-        check_then_stop()
-        return wait(self, pipe, writable=writable)
+    def archive_wait(
+        self: ArchiveDeadline,
+        pipe: IO[bytes],
+        *,
+        writable: bool,
+        started: float | None = None,
+    ) -> float | None:
+        if pipe is self.process.stdout:
+            check_then_stop()
+        return wait(self, pipe, writable=writable, started=started)
 
     monkeypatch.setattr(CapturePipes, "ready", captured_ready)
     monkeypatch.setattr("pywhales._process_stream.wait_ready", stream_wait)
-    monkeypatch.setattr(ArchiveDeadline, "_wait", archive_wait)
+    monkeypatch.setattr(ArchiveDeadline, "_wait_concurrent", archive_wait)
     with (
         patch.object(client.image, "inspect", return_value=[]),
         pytest.raises(ObservationCancelled),
@@ -2481,7 +2490,7 @@ def test_readiness_waits_hold_no_aggregate_account_lock(
                 with stream_stdout_and_stderr(client.docker_cmd) as stream:
                     list(stream)
             case "archive_save":
-                next(client.image.save("sample"))
+                next(client.image.save("sample", timeout=5))
             case _:
                 raise AssertionError(family)
 

@@ -11,7 +11,7 @@ from functools import partial
 from subprocess import PIPE, Popen
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import Literal, override
+from typing import IO, Literal, override
 
 import pytest
 
@@ -693,7 +693,7 @@ def _holding_descendant(
 @pytest.mark.parametrize(
     ("concurrent", "sliced"),
     [(False, False), (True, False), (True, True)],
-    ids=["legacy", "concurrent", "concurrent-with-pipe-slices"],
+    ids=["default", "allowance", "allowance-with-pipe-slices"],
 )
 @pytest.mark.parametrize("status", [0, 3])
 def test_save_abandons_an_idle_drain_and_reports_the_leader_status(
@@ -773,7 +773,7 @@ def test_save_failure_stderr_read_is_bounded_while_only_stderr_stays_open(
         grandchild.assert_gone()
 
 
-@pytest.mark.parametrize("idle", [None, _IDLE], ids=["blocking", "nonblocking"])
+@pytest.mark.parametrize("idle", [None, _IDLE], ids=["no-idle-bound", "idle-bound"])
 def test_save_failure_stderr_overflow_does_not_wait_for_a_descendant_holding_stderr(
     idle: float | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -884,7 +884,7 @@ def test_save_without_the_idle_bound_still_waits_for_the_holder(
         assert outcome == [b"archive"]
 
 
-@pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
+@pytest.mark.parametrize("concurrent", [False, True], ids=["default", "allowance"])
 def test_idle_bound_never_signals_a_launch_whose_pipes_reach_eof(
     concurrent: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1193,15 +1193,16 @@ def test_owner_start_failure_closes_the_nudge_latch(
 def test_wake_capable_scope_without_the_idle_bound_cancels_a_failure_stderr_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    entered = Event()
+    stderr_read = Event()
     stalled = Event()
     late_waits: list[float | None] = []
-    failure_stderr = ArchiveDeadline.failure_stderr
+    record_read = ArchiveDeadline.record_read
     wait_ready = _archive_deadline.wait_ready
 
-    def entering(owner: ArchiveDeadline, limit: int | None = None) -> bytes:
-        entered.set()
-        return failure_stderr(owner, limit)
+    def reading(owner: ArchiveDeadline, pipe: IO[bytes], chunk: bytes) -> None:
+        record_read(owner, pipe, chunk)
+        if owner.stderr_bytes == len(b"boom\n"):
+            stderr_read.set()
 
     def record(
         fd: int,
@@ -1211,12 +1212,12 @@ def test_wake_capable_scope_without_the_idle_bound_cancels_a_failure_stderr_read
         timeout: float | None = None,
         wake: WakeLatch | None = None,
     ) -> None:
-        if entered.is_set():
+        if stderr_read.is_set():
             late_waits.append(timeout)
             stalled.set()
         wait_ready(fd, writable=writable, latch=latch, timeout=timeout, wake=wake)
 
-    monkeypatch.setattr(ArchiveDeadline, "failure_stderr", entering)
+    monkeypatch.setattr(ArchiveDeadline, "record_read", reading)
     monkeypatch.setattr(_archive_deadline, "wait_ready", record)
     cancel = CancelToken()
     policy = InspectionPolicy(

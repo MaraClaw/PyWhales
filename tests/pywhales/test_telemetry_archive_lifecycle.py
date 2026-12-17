@@ -751,7 +751,7 @@ def test_load_client_cap_reports_the_response_limit(
     )
 
 
-@pytest.mark.parametrize("idle", [None, 5.0], ids=["blocking", "nonblocking"])
+@pytest.mark.parametrize("idle", [None, 5.0], ids=["no-idle-bound", "idle-bound"])
 @pytest.mark.parametrize(("size", "fits"), [(64, True), (5000, False)])
 def test_failed_save_client_cap_reports_the_response_limit(
     size: int, fits: bool, idle: float | None
@@ -781,8 +781,8 @@ def test_failed_save_client_cap_reports_the_response_limit(
         "failure" if fits else "limit",
         None if fits else "response",
     )
-    # The read took the one detection byte and no more of the 5000 written.
-    assert (completed.return_code, completed.stderr_bytes) == (3, 64 if fits else 65)
+    # The reader drains whatever the CLI wrote, so telemetry counts every byte read.
+    assert (completed.return_code, completed.stderr_bytes) == (3, size)
 
 
 @pytest.mark.parametrize("operation", ["save", "load"])

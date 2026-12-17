@@ -246,13 +246,26 @@ def _own_archive(
     reservation: _ChildReservation | None,
     post_exit_drain_idle_timeout: float | None,
     response_limit: int | None = None,
+    diagnostics_limit: int | None = None,
 ) -> ArchiveDeadline:
     """Start the archive watchdog, passing the scope along only when observed.
 
-    The post-exit idle bound and the response limit are forwarded only when set,
-    so an owner without them is built exactly as before.
+    The post-exit idle bound and the response and diagnostics limits are forwarded
+    only when set, so an owner without them is built exactly as before. A load
+    sets the response limit and a save the diagnostics limit, never both.
     """
     try:
+        if diagnostics_limit is not None:
+            return ArchiveDeadline(
+                process,
+                command,
+                deadline,
+                raw=raw,
+                observation=observation,
+                reservation=reservation,
+                post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
+                diagnostics_limit=diagnostics_limit,
+            )
         if response_limit is not None:
             return ArchiveDeadline(
                 process,
@@ -1955,11 +1968,13 @@ class ImageCLI(DockerCLICaller):
         reaps the CLI while consumption is paused and is reported on resumption.
         Archive bytes have no progress-stream buffer budget; no daemon rollback
         is guaranteed. The client's `max_captured_output_bytes` never limits them.
-        It limits the stderr read after a failed save: the first byte past it, or
-        past the active observation's lower `max_response_bytes`, raises
-        `ObservationLimitError` with reason `response` instead of the
+        The CLI's stderr is drained independently of the archive from first
+        iteration, so a CLI that fills it never blocks while the consumer pauses.
+        Successful saves ignore it. The cap limits what a failed save keeps: if the
+        stderr passes it, or the active observation's lower `max_response_bytes`,
+        `ObservationLimitError` with reason `response` replaces the
         `DockerException`. An observation with `max_total_archive_stderr_bytes`
-        bounds that stderr by its allowance instead.
+        bounds that stderr by its allowance instead, however the save ends.
 
         A lazy archive applies the observation active at its first iteration,
         not at this call: that launch checks cancellation and the argv and
@@ -2046,6 +2061,10 @@ class ImageCLI(DockerCLICaller):
             the client's `post_exit_drain_idle_timeout`, when set, ends the wait
             once no output has arrived for that long and reports the child's own
             exit status; a consumer that has paused is never counted as idle.
+            The CLI's stderr is drained on its own thread from the first
+            iteration, so a CLI that fills it never blocks while the consumer
+            pauses. A successful save ignores it; a failed one keeps what fits the
+            client's `max_captured_output_bytes`.
 
         Raises:
             NoSuchImage: The save CLI reports a missing image.
@@ -2080,6 +2099,7 @@ class ImageCLI(DockerCLICaller):
                     observation=observation,
                     reservation=reservation,
                     post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
+                    diagnostics_limit=policy.collected_output_limit(observation),
                 )
                 try:
                     if not owner.bounded:
@@ -2090,12 +2110,8 @@ class ImageCLI(DockerCLICaller):
                     owner.check()
                     exit_code = owner.wait()
                     owner.check()
-                    stderr = owner.diagnostics() if owner.concurrent else b""
+                    stderr = owner.diagnostics(failed=exit_code != 0)
                     if exit_code != 0:
-                        if not owner.concurrent:
-                            stderr = owner.failure_stderr(
-                                policy.collected_output_limit(observation)
-                            )
                         if "No such image" in stderr.decode():
                             raise NoSuchImage(
                                 command,
@@ -2110,7 +2126,7 @@ class ImageCLI(DockerCLICaller):
                             raw_diagnostics=policy.raw_diagnostics,
                         )
                 except GeneratorExit:
-                    if owner.concurrent:
+                    if owner.charged:
                         owner.close()
                         owner.check()
                     raise
