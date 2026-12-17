@@ -1,9 +1,12 @@
 import json
 import os
+import signal
 import sys
 import threading
+import traceback
 from collections.abc import Buffer, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import copy_context
 from dataclasses import asdict
 from pathlib import Path
@@ -15,7 +18,7 @@ import pytest
 
 from pywhales import DockerClient, _archive_deadline
 from pywhales._archive_deadline import ArchiveDeadline
-from pywhales._observation import observation
+from pywhales._observation import CancelToken, ObservationState, observation
 from pywhales.exceptions import (
     DockerException,
     DockerTimeout,
@@ -250,13 +253,16 @@ def test_archive_load_early_exit_counts_only_successful_pipe_writes(
     assert (completed.outcome, completed.return_code) == ("failure", 7)
 
 
-def budget(limit: int | None, *, stream: int | None = None) -> InspectionPolicy:
+def budget(
+    limit: int | None, *, stream: int | None = None, stderr: int | None = None
+) -> InspectionPolicy:
     return InspectionPolicy(
         max_references=1,
         max_argv_bytes=65536,
         max_response_bytes=1024,
         max_total_stream_bytes=stream,
         max_total_stdin_bytes=limit,
+        max_total_archive_stderr_bytes=stderr,
     )
 
 
@@ -489,3 +495,174 @@ def test_archive_observers_are_isolated_and_snapshotted_at_launch() -> None:
     first, second = (completion(observer) for observer in records)
     assert first.attempt_id != second.attempt_id
     assert first.stdin_bytes == second.stdin_bytes == 7
+
+
+_UPLOAD = b"x" * (2 * 1024 * 1024)
+_REJECTS = "import os; os.read(0,1); os.write(2,b'private-stderr'); os._exit(7)"
+_FINISHES = "import os; os.read(0,1); os.write(2,b'private-stderr'); os._exit(0)"
+_CLOSES_INPUT = (
+    "import os,time; os.read(0,1); os.close(0); os.write(2,b'private-stderr'); "
+    "time.sleep(60)"
+)
+
+
+def cli(
+    code: str, records: list[TelemetryRecord], *, raw: bool = False
+) -> DockerClient:
+    return DockerClient(
+        client_call=[sys.executable, "-c", code],
+        raw_diagnostics=raw,
+        telemetry_observer=records.append,
+    )
+
+
+def scoped(
+    budgeted: bool, cancel: CancelToken | None = None
+) -> AbstractContextManager[ObservationState | None]:
+    """Return the scope an upload runs in: none, or one that captures stderr."""
+    if not budgeted and cancel is None:
+        return nullcontext()
+    return observation(budget(None, stderr=1024 if budgeted else None), cancel=cancel)
+
+
+def upload(form: str, pulled: list[int]) -> bytes | Iterator[bytes]:
+    """Return the archive as one bytes value, or as chunks that count each pull."""
+    if form == "bytes":
+        return _UPLOAD
+
+    def chunks() -> Generator[bytes]:
+        for _ in range(3):
+            pulled.append(1)
+            yield _UPLOAD
+
+    return chunks()
+
+
+@pytest.fixture
+def accepted(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record the size of every pipe write the owner makes."""
+    written: list[int] = []
+    write = os.write
+
+    def measure(fd: int, data: Buffer) -> int:
+        count = write(fd, data)
+        written.append(count)
+        return count
+
+    monkeypatch.setattr(_archive_deadline.os, "write", measure)
+    return written
+
+
+@pytest.mark.parametrize("raw", [False, True], ids=["redacted", "raw"])
+@pytest.mark.parametrize("budgeted", [False, True], ids=["inherited", "budgeted"])
+@pytest.mark.parametrize("form", ["bytes", "chunks"])
+def test_archive_load_chains_a_confirmed_cli_failure_to_the_broken_pipe(
+    form: str,
+    budgeted: bool,
+    raw: bool,
+    accepted: list[int],
+) -> None:
+    # Given a CLI that reports on stderr and exits nonzero after one byte.
+    records: list[TelemetryRecord] = []
+    pulled: list[int] = []
+    client = cli(_REJECTS, records, raw=raw)
+
+    # When the rest of the upload meets the closed pipe.
+    with scoped(budgeted), pytest.raises(BrokenPipeError) as raised:
+        client.image.load(upload(form, pulled))
+
+    # Then the pipe error stays outermost and carries the CLI's failure.
+    cause = raised.value.__cause__
+    assert isinstance(cause, DockerException)
+    assert (cause.return_code, cause.stdout) == (7, None)
+    assert cause.stderr == ("private-stderr" if budgeted else None)
+    message = str(cause)
+    rendered = "".join(traceback.format_exception(raised.value))
+    assert ("withheld" in message) is not raw
+    assert ("The content of stderr is 'private-stderr'" in message) is (
+        raw and budgeted
+    )
+    assert ("private-stderr" in rendered) is raw
+
+    # And the upload stopped there, with one completion that kept the totals.
+    assert pulled == ([] if form == "bytes" else [1])
+    completed = completion(records)
+    assert (completed.outcome, completed.return_code) == ("failure", 7)
+    assert completed.stdin_bytes == sum(accepted)
+    assert 0 < sum(accepted) < len(_UPLOAD)
+    assert completed.stderr_bytes == (len(b"private-stderr") if budgeted else None)
+
+
+@pytest.mark.parametrize("budgeted", [False, True], ids=["inherited", "budgeted"])
+@pytest.mark.parametrize("form", ["bytes", "chunks"])
+def test_archive_load_early_success_keeps_the_plain_broken_pipe(
+    form: str,
+    budgeted: bool,
+    accepted: list[int],
+) -> None:
+    records: list[TelemetryRecord] = []
+    pulled: list[int] = []
+    client = cli(_FINISHES, records)
+
+    with scoped(budgeted), pytest.raises(BrokenPipeError) as raised:
+        client.image.load(upload(form, pulled))
+
+    assert raised.value.__cause__ is None
+    assert pulled == ([] if form == "bytes" else [1])
+    completed = completion(records)
+    assert (completed.outcome, completed.return_code) == ("failure", 0)
+    assert completed.stdin_bytes == sum(accepted)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX kill status")
+@pytest.mark.parametrize("budgeted", [False, True], ids=["inherited", "budgeted"])
+@pytest.mark.parametrize("form", ["bytes", "chunks"])
+def test_archive_load_does_not_blame_a_live_cli_for_the_broken_pipe(
+    form: str,
+    budgeted: bool,
+    accepted: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a CLI that closes its input but keeps running.
+    records: list[TelemetryRecord] = []
+    pulled: list[int] = []
+    monkeypatch.setattr(_archive_deadline, "_EXIT_GRACE", 0.2)
+    client = cli(_CLOSES_INPUT, records)
+
+    # When no exit follows the broken pipe within the confirmation wait.
+    with scoped(budgeted), pytest.raises(BrokenPipeError) as raised:
+        client.image.load(upload(form, pulled))
+
+    # Then the pipe error stays plain, and only cleanup ended the CLI.
+    assert raised.value.__cause__ is None
+    assert pulled == ([] if form == "bytes" else [1])
+    completed = completion(records)
+    assert (completed.outcome, completed.return_code) == ("failure", -signal.SIGKILL)
+    assert completed.stdin_bytes == sum(accepted)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [BrokenPipeError("private-producer"), ValueError("private-producer")],
+    ids=["broken-pipe", "other"],
+)
+def test_archive_load_producer_errors_never_blame_the_cli(
+    error: Exception,
+) -> None:
+    # Given a CLI that exits nonzero after the first byte of a failing producer.
+    records: list[TelemetryRecord] = []
+    client = cli(_REJECTS, records)
+
+    def chunks() -> Generator[bytes]:
+        yield b"x"
+        raise error
+
+    # When the producer raises, even a broken pipe of its own.
+    with pytest.raises(type(error)) as raised:
+        client.image.load(chunks())
+
+    # Then its error is the original, with no CLI failure attached.
+    assert raised.value is error
+    assert error.__cause__ is None
+    completed = completion(records)
+    assert (completed.outcome, completed.stdin_bytes) == ("failure", 1)

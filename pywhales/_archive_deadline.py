@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 type _Stop = Literal["command", "timeout", "cancelled", "limit"]
 
 _CHUNK_BYTES: Final = 65536
+_EXIT_GRACE: Final = 1.0
 
 
 class ArchiveDeadline:
@@ -1031,3 +1032,38 @@ class ArchiveDeadline:
                     offset += written
             if settle:
                 self.released.wait()
+
+    def early_exit(self) -> int | None:
+        """Return the CLI's own failure status after ``write()`` met a closed pipe.
+
+        A pipe write fails when the CLI stopped reading, normally because it
+        exited. This waits up to one grace period for that exit, and with the
+        archive stderr allowance up to one more for stderr to reach EOF, so a
+        descendant that still holds a pipe costs at most that wait and leaves
+        ``stderr`` unset. It signals and reaps nothing: ``close()`` does.
+
+        A stop that already holds is raised first, as ``check()`` raises it after
+        any other write, so a child this owner ended, or a stderr overflow that
+        came with the exit, is never reported as the CLI's failure.
+
+        Returns:
+            The CLI's exit status, negative for a signal that ended it, or
+            ``None`` when it exited with status zero or was still running when
+            the wait ended.
+
+        Raises:
+            DockerTimeout: The command deadline expired and the child was reaped.
+            ObservationTimeout: The observation deadline passed first.
+            ObservationCancelled: An observation token was set.
+            ObservationLimitError: A budget or the stderr allowance stopped the
+                transfer.
+        """
+        exited = self._exited.wait(_EXIT_GRACE)
+        if exited and self.concurrent:
+            self._stderr_done.wait(_EXIT_GRACE)
+        if self._stop_reason(running=not exited) is not None:
+            self.released.wait()
+        self.check()
+        if not exited:
+            return None
+        return await_exit(self.process) or None

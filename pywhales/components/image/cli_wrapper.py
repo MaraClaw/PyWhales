@@ -927,6 +927,10 @@ class ImageCLI(DockerCLICaller):
                 rejected before any input is consumed or CLI is resolved.
             DockerTimeout: The load CLI exceeds its deadline; it is killed and
                 reaped without guaranteeing that daemon-side work stops.
+            BrokenPipeError: The CLI closes stdin during an archive upload.
+                If the CLI is confirmed to have exited unsuccessfully, the
+                error's `__cause__` is a `DockerException` with its exit status
+                and any captured stderr. Inherited stderr is not captured.
             ObservationTimeout: An active observation deadline passed first.
             ObservationCancelled: An active observation token was set.
             ObservationLimitError: An active observation rejects the argv or
@@ -1005,9 +1009,23 @@ class ImageCLI(DockerCLICaller):
                     post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
                     response_limit=policy.collected_output_limit(observation),
                 )
+
+                def cli_failure(status: int) -> DockerException:
+                    return DockerException(
+                        command,
+                        status,
+                        stderr=owner.stderr if owner.concurrent else None,
+                        raw_diagnostics=policy.raw_diagnostics,
+                    )
+
                 try:
                     for buffer_bytes in input:
-                        owner.write(process.stdin, buffer_bytes)
+                        try:
+                            owner.write(process.stdin, buffer_bytes)
+                        except BrokenPipeError as broken:
+                            if (status := owner.early_exit()) is None:
+                                raise
+                            raise broken from cli_failure(status)
                     owner.check()
                     process.stdin.close()
                     if owner.concurrent:
@@ -1027,12 +1045,7 @@ class ImageCLI(DockerCLICaller):
                     telemetry.stdout_bytes = owner.stdout_bytes
                     telemetry.stderr_bytes = owner.stderr_bytes
             if exit_code != 0:
-                raise DockerException(
-                    command,
-                    exit_code,
-                    stderr=owner.stderr if owner.concurrent else None,
-                    raw_diagnostics=policy.raw_diagnostics,
-                )
+                raise cli_failure(exit_code)
             return stdout.decode().splitlines()
 
     @overload
