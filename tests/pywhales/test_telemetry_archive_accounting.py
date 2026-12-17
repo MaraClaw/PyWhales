@@ -10,7 +10,7 @@ import pytest
 
 from pywhales import DockerClient, _archive_deadline
 from pywhales._archive_deadline import ArchiveDeadline
-from pywhales.exceptions import DockerTimeout
+from pywhales.exceptions import DockerTimeout, ObservationLimitError
 
 
 def test_default_archive_load_waits_for_backpressure_without_polling(
@@ -124,3 +124,52 @@ def test_watchdog_counts_only_unread_pipe_bytes_after_consumer_reads() -> None:
                 process.kill()
             process.wait()
             owner.thread.join(timeout=3)
+
+
+def test_a_failed_save_shaped_owner_reports_one_byte_past_its_limit() -> None:
+    code = (
+        "import os, sys; sys.stderr.buffer.write(b'abcdefghij'); "
+        "sys.stderr.buffer.flush(); os.write(1, b'archive'); os._exit(3)"
+    )
+    command = [sys.executable, "-c", code]
+    with Popen(command, stdout=PIPE, stderr=PIPE, bufsize=0) as process:
+        assert process.stdout is not None
+        owner = ArchiveDeadline(process, command, None, raw=False, diagnostics_limit=4)
+        try:
+            assert owner.concurrent and not owner.charged
+            assert b"".join(owner.chunks(process.stdout)) == b"archive"
+            assert owner.wait() == 3
+            with pytest.raises(ObservationLimitError) as overflow:
+                owner.diagnostics()
+        finally:
+            owner.close()
+
+    assert (overflow.value.reason, overflow.value.limit, overflow.value.measured) == (
+        "response",
+        4,
+        5,
+    )
+    # Every byte read is counted, but only the limit is kept.
+    assert (owner.stderr_bytes, owner.stderr) == (10, b"abcd")
+    assert process.returncode == 3 and process.stderr is not None
+    assert process.stderr.closed
+
+
+def test_a_successful_save_shaped_owner_ignores_stderr_past_its_limit() -> None:
+    code = (
+        "import os, sys; sys.stderr.buffer.write(b'abcdefghij'); "
+        "sys.stderr.buffer.flush(); os.write(1, b'archive'); os._exit(0)"
+    )
+    command = [sys.executable, "-c", code]
+    with Popen(command, stdout=PIPE, stderr=PIPE, bufsize=0) as process:
+        assert process.stdout is not None
+        owner = ArchiveDeadline(process, command, None, raw=False, diagnostics_limit=4)
+        try:
+            assert b"".join(owner.chunks(process.stdout)) == b"archive"
+            assert owner.wait() == 0
+            assert owner.diagnostics(failed=False) == b""
+        finally:
+            owner.close()
+
+    assert process.returncode == 0 and not owner.thread.is_alive()
+    assert all(not reader.is_alive() for reader in owner._readers)
