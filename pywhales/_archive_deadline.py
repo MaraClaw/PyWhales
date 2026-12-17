@@ -396,7 +396,8 @@ class ArchiveDeadline:
             if not self._finished:
                 kill_launch(self.process)
             self.thread.join()
-        reap_launch(self.process)
+        if self.process.returncode is None:
+            reap_launch(self.process)
         if self._nudge is not None:
             self._nudge.close()
 

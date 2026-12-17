@@ -1631,6 +1631,7 @@ def test_terminal_child_paths_return_capacity_without_refunding_attempts(
         ("archive_load", 2),
         ("archive_save", 1),
         ("archive_save", 2),
+        ("archive_save", 3),
         ("archive_load", 0),
         ("archive_save", 0),
     ],
@@ -2356,6 +2357,51 @@ def test_post_exit_stderr_is_not_charged_so_no_such_image_keeps_its_precedence()
     assert owner.concurrent and not owner.charged
     assert state.io_accounts[0].consumed == 2
     assert owner.stderr_bytes is not None and owner.stderr_bytes > 0
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("fail_at", [0, 1, 2, 3])
+def test_default_lazy_save_partial_setup_unwinds_every_started_worker(
+    fail_at: int,
+    children: list[subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = 0
+    start = Thread.start
+    error = RuntimeError("diagnostic setup")
+
+    def failing_start(self: Thread) -> None:
+        nonlocal started
+        started += 1
+        if started == fail_at:
+            raise error
+        start(self)
+
+    def failing_pipe(fd: int, blocking: bool) -> None:
+        raise error
+
+    client = DockerClient(
+        client_call=[sys.executable, "-c", "import os; os.write(1, b'archive')"]
+    )
+    with (
+        monkeypatch.context() as setup,
+        patch.object(
+            pywhales._readiness, "reap_launch", wraps=pywhales._readiness.reap_launch
+        ) as reap,
+    ):
+        setup.setattr(Thread, "start", failing_start)
+        if fail_at == 0:
+            setup.setattr(os, "set_blocking", failing_pipe)
+        with (
+            patch.object(client.image, "inspect", return_value=[]),
+            pytest.raises(RuntimeError) as failure,
+        ):
+            next(client.image.save("sample"))
+
+    assert failure.value is error
+    assert len(children) == 1
+    assert_released(children[0])
+    reap.assert_called_once_with(children[0])
 
 
 @pytest.mark.usefixtures("owned_threads_end")

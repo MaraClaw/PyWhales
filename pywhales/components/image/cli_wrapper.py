@@ -304,7 +304,10 @@ def _own_archive(
     except BaseException:
         from pywhales._readiness import unwind_launch
 
-        unwind_launch(process, None, [])
+        # The owner unwinds failures after setup starts. Only take over when
+        # construction failed before that cleanup ran.
+        if process.returncode is None:
+            unwind_launch(process, None, [])
         raise
 
 
