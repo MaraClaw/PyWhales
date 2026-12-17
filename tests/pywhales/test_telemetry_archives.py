@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from contextvars import copy_context
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from subprocess import PIPE, Popen
 from threading import Barrier
@@ -19,10 +20,12 @@ import pytest
 from pywhales import DockerClient, _archive_deadline
 from pywhales._archive_deadline import ArchiveDeadline
 from pywhales._observation import CancelToken, ObservationState, observation
+from pywhales.components.image import cli_wrapper
 from pywhales.exceptions import (
     DockerException,
     DockerTimeout,
     NoSuchImage,
+    ObservationCancelled,
     ObservationLimitError,
 )
 from pywhales.inventory import InspectionPolicy
@@ -504,6 +507,14 @@ _CLOSES_INPUT = (
     "import os,time; os.read(0,1); os.close(0); os.write(2,b'private-stderr'); "
     "time.sleep(60)"
 )
+_OVERFLOWS_AFTER_CLOSING = (
+    "import os, select, sys\n"
+    "os.read(0, 1)\n"
+    "os.close(0)\n"
+    "select.select([int(sys.argv[1])], [], [], 30)\n"
+    "os.write(2, b'x' * 64)\n"
+    "os._exit(7)\n"
+)
 
 
 def cli(
@@ -666,3 +677,99 @@ def test_archive_load_producer_errors_never_blame_the_cli(
     assert error.__cause__ is None
     completed = completion(records)
     assert (completed.outcome, completed.stdin_bytes) == ("failure", 1)
+
+
+@pytest.mark.parametrize("budgeted", [False, True], ids=["inherited", "budgeted"])
+def test_archive_load_cancellation_beats_a_confirmed_cli_failure(
+    budgeted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a CLI that exits nonzero, and a token set the moment the pipe breaks.
+    records: list[TelemetryRecord] = []
+    cancel = CancelToken()
+    written: list[int] = []
+    write = os.write
+
+    def break_then_cancel(fd: int, data: Buffer) -> int:
+        try:
+            count = write(fd, data)
+        except BrokenPipeError:
+            cancel.set()
+            raise
+        written.append(count)
+        return count
+
+    monkeypatch.setattr(_archive_deadline.os, "write", break_then_cancel)
+    client = cli(_REJECTS, records)
+
+    # When that pipe error is classified.
+    with pytest.raises(ObservationCancelled), scoped(budgeted, cancel):
+        client.image.load(_UPLOAD)
+
+    # Then the cancellation is the one outcome, with the accepted bytes counted.
+    completed = completion(records)
+    assert (completed.outcome, completed.stop_reason) == ("cancelled", "cancelled")
+    assert completed.stdin_bytes == sum(written)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX kill status")
+def test_archive_load_deadline_beats_waiting_on_a_live_cli(
+    accepted: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a CLI that closes its input and runs past the command deadline.
+    records: list[TelemetryRecord] = []
+    monkeypatch.setattr(_archive_deadline, "_EXIT_GRACE", 30.0)
+    client = DockerClient(
+        client_call=[sys.executable, "-c", _CLOSES_INPUT],
+        default_timeout=0.5,
+        telemetry_observer=records.append,
+    )
+
+    # When the pipe error is classified while that CLI still runs.
+    with pytest.raises(DockerTimeout):
+        client.image.load(_UPLOAD)
+
+    # Then the deadline is the outcome, with the accepted bytes counted.
+    completed = completion(records)
+    assert (completed.outcome, completed.stop_reason) == ("timeout", "command_timeout")
+    assert completed.stdin_bytes == sum(accepted)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX inherited descriptors")
+def test_archive_load_stderr_overflow_beats_a_confirmed_cli_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Given a CLI that closes its input, and overflows stderr once the pipe broke.
+    records: list[TelemetryRecord] = []
+    gate, open_gate = os.pipe()
+    write = os.write
+
+    def open_when_broken(fd: int, data: Buffer) -> int:
+        try:
+            return write(fd, data)
+        except BrokenPipeError:
+            write(open_gate, b"x")
+            raise
+
+    monkeypatch.setattr(_archive_deadline.os, "write", open_when_broken)
+    monkeypatch.setattr(cli_wrapper, "Popen", partial(Popen, pass_fds=(gate,)))
+    monkeypatch.setattr(_archive_deadline, "_EXIT_GRACE", 30.0)
+    client = DockerClient(
+        client_call=[sys.executable, "-c", _OVERFLOWS_AFTER_CLOSING, str(gate)],
+        telemetry_observer=records.append,
+    )
+
+    # When the confirmation meets that overflow.
+    try:
+        with (
+            observation(budget(None, stderr=8)),
+            pytest.raises(ObservationLimitError) as raised,
+        ):
+            client.image.load(_UPLOAD)
+    finally:
+        os.close(gate)
+        os.close(open_gate)
+
+    # Then the overflow is the outcome, not the CLI's failure.
+    assert raised.value.reason == "total_archive_stderr"
+    completed = completion(records)
+    assert (completed.outcome, completed.stop_reason) == ("limit", "other_limit")
