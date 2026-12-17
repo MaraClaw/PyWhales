@@ -9,6 +9,7 @@ from subprocess import Popen
 from threading import Event
 from time import monotonic
 from types import GeneratorType
+from typing import IO
 from unittest.mock import patch
 
 import pytest
@@ -684,6 +685,49 @@ def test_stderr_selected_save_failure_wins_over_the_stream_budget() -> None:
     assert (completed.outcome, completed.return_code) == ("failure", 1)
     assert completed.stderr_bytes == 44
     assert state.stream_accounts[0].consumed == 6
+
+
+def test_closing_a_save_whose_stderr_passed_the_client_cap_reports_nothing() -> None:
+    records: list[TelemetryRecord] = []
+    over = Event()
+    record_read = ArchiveDeadline.record_read
+
+    def counting(owner: ArchiveDeadline, pipe: IO[bytes], chunk: bytes) -> None:
+        record_read(owner, pipe, chunk)
+        if owner.stderr_bytes is not None and owner.stderr_bytes > 64:
+            over.set()
+
+    code = (
+        "import os,threading; os.write(1,b'first'); "
+        "os.write(2,b'e'*100); threading.Event().wait()"
+    )
+    client = DockerClient(
+        client_call=[sys.executable, "-c", code],
+        max_captured_output_bytes=64,
+        telemetry_observer=records.append,
+    )
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        patch.object(ArchiveDeadline, "record_read", counting),
+    ):
+        # Given a paused save whose stderr already passed the cap, though it has not failed.
+        archive = client.image.save("sample", timeout=30)
+        assert isinstance(archive, GeneratorType)
+        assert next(archive) == b"first"
+        assert over.wait(3)
+
+        # When the consumer closes it.
+        archive.close()
+
+    # Then nothing is reported: the cap only decides how a failure ends.
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (len(records), completed.outcome, completed.stop_reason) == (
+        2,
+        "closed",
+        None,
+    )
+    assert completed.stderr_bytes == 100
 
 
 @pytest.mark.parametrize(("limit", "fits"), [(21, True), (20, False)])
