@@ -4,14 +4,15 @@ import signal
 import sys
 import threading
 from collections import Counter
-from collections.abc import Buffer, Callable, Generator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Buffer, Callable, Generator, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from functools import partial
 from subprocess import PIPE, Popen
 from threading import Event, Thread
 from time import monotonic, sleep
-from typing import IO, Literal, override
+from types import TracebackType
+from typing import IO, Literal, Self, override
 
 import pytest
 
@@ -28,6 +29,7 @@ from pywhales.exceptions import (
     ObservationTimeout,
 )
 from pywhales.inventory import InspectionPolicy
+from pywhales.telemetry import CompletionRecord, TelemetryRecord
 from tests.pywhales.process_groups import BOUNDED_WAIT, Grandchild, holder, stdin_from
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX readiness waits")
@@ -797,6 +799,252 @@ def test_save_failure_stderr_overflow_does_not_wait_for_a_descendant_holding_std
         assert (overflow.value.reason, overflow.value.limit) == ("response", 64)
         grandchild.started()
         grandchild.assert_gone()
+
+
+_FLOOD = 4 * 65536
+_BLOCK = 65536
+_ARCHIVE = bytes([0, 255, 10]) * 30000
+
+
+class _Gate:
+    """Pipes a stand-in CLI inherits: it waits for one byte and reports on the other."""
+
+    def __init__(self) -> None:
+        self._go_read, self._go_write = os.pipe()
+        self._status_read, self._status_write = os.pipe()
+        self.fds = (self._go_read, self._status_write)
+        self.argv = (str(self._go_read), str(self._status_write))
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        for descriptor in (
+            self._go_read,
+            self._go_write,
+            self._status_read,
+            self._status_write,
+        ):
+            os.close(descriptor)
+
+    def go(self) -> None:
+        """Let the CLI continue past its wait."""
+        os.write(self._go_write, b"g")
+
+    def reported(self) -> bool:
+        """Say whether the CLI reported within the bounded wait."""
+        ready, _, _ = select.select([self._status_read], [], [], BOUNDED_WAIT)
+        if ready:
+            os.read(self._status_read, 1)
+        return bool(ready)
+
+
+def _flooding_cli(
+    *,
+    block: int = 0,
+    pause: bool = False,
+    archive: bool = False,
+    tail: bytes = b"",
+    status: int = 0,
+    linger: bool = False,
+) -> str:
+    """Return stand-in CLI code that fills stderr past any pipe mid-archive.
+
+    The CLI writes ``block`` archive bytes, waits for a go byte if ``pause``,
+    writes ``_FLOOD`` bytes to stderr and reports on the status descriptor. Then
+    it writes ``_ARCHIVE`` if ``archive`` and ``tail`` to stderr, and exits with
+    ``status`` or, if ``linger``, stays silent until killed. ``sys.argv[1:3]``
+    are the go and status descriptors.
+    """
+    rest = f"out.write(bytes([0, 255, 10]) * {len(_ARCHIVE) // 3}); out.flush()\n"
+    return (
+        "import os, sys, threading\n"
+        "go, report = int(sys.argv[1]), int(sys.argv[2])\n"
+        "out, err = sys.stdout.buffer, sys.stderr.buffer\n"
+        f"out.write(b'a' * {block}); out.flush()\n"
+        + ("os.read(go, 1)\n" if pause else "")
+        + f"err.write(b'e' * {_FLOOD}); err.flush()\n"
+        + "os.write(report, b'F')\n"
+        + (rest if archive else "")
+        + f"err.write({tail!r}); err.flush()\n"
+        + ("threading.Event().wait()\n" if linger else f"os._exit({status})\n")
+    )
+
+
+@contextmanager
+def _flooded_client(
+    code: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    observer: Callable[[TelemetryRecord], None] | None = None,
+) -> Generator[tuple[DockerClient, _Gate]]:
+    """Yield a client whose save CLI runs ``code``, killing a stalled child at exit."""
+    launched: list[Popen[bytes]] = []
+    with _Gate() as gate:
+
+        def launch(
+            command: list[str],
+            *,
+            stdin: int | None,
+            stdout: int,
+            stderr: int | None,
+            env: Mapping[str, str],
+            bufsize: int,
+            start_new_session: bool,
+        ) -> Popen[bytes]:
+            process = Popen(
+                command,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                env=env,
+                bufsize=bufsize,
+                start_new_session=start_new_session,
+                pass_fds=gate.fds,
+            )
+            launched.append(process)
+            return process
+
+        monkeypatch.setattr(cli_wrapper, "Popen", launch)
+        client = DockerClient(
+            client_call=[sys.executable, "-c", code, *gate.argv],
+            telemetry_observer=observer,
+        )
+        monkeypatch.setattr(client.image, "inspect", lambda images: [])
+        try:
+            yield client, gate
+        finally:
+            for process in launched:
+                with suppress(ProcessLookupError):
+                    process.kill()
+
+
+def _watch_stderr_reads(monkeypatch: pytest.MonkeyPatch, size: int) -> Event:
+    """Return an Event that an owner sets once it has read ``size`` stderr bytes."""
+    drained = Event()
+    record_read = ArchiveDeadline.record_read
+
+    def counting(self: ArchiveDeadline, pipe: IO[bytes], chunk: bytes) -> None:
+        record_read(self, pipe, chunk)
+        if self.stderr_bytes is not None and self.stderr_bytes >= size:
+            drained.set()
+
+    monkeypatch.setattr(ArchiveDeadline, "record_read", counting)
+    return drained
+
+
+def _record_owners(monkeypatch: pytest.MonkeyPatch) -> list[ArchiveDeadline]:
+    """Record each lazy save's owner, built with no keyword beyond the defaults."""
+    owners: list[ArchiveDeadline] = []
+
+    class Recording(ArchiveDeadline):
+        def __init__(
+            self,
+            process: Popen[bytes],
+            command: list[str],
+            deadline: float | None,
+            *,
+            raw: bool,
+            observation: ObservationState | None = None,
+        ) -> None:
+            super().__init__(
+                process, command, deadline, raw=raw, observation=observation
+            )
+            owners.append(self)
+
+    monkeypatch.setattr(cli_wrapper, "ArchiveDeadline", Recording)
+    return owners
+
+
+def _first_block(archive: Iterator[bytes]) -> bytes:
+    """Read ``_BLOCK`` archive bytes, however a bounded save splits them."""
+    block = b""
+    while len(block) < _BLOCK:
+        block += next(archive)
+    return block
+
+
+@pytest.mark.parametrize("status", [0, 3], ids=["success", "failure"])
+def test_lazy_save_drains_stderr_that_fills_before_the_first_archive_byte(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tail = b"boom\n" if status else b""
+    code = _flooding_cli(archive=True, tail=tail, status=status)
+    with _flooded_client(code, monkeypatch) as (client, _):
+        # Given a CLI that fills stderr past any pipe before its first archive byte.
+        archive = client.image.save("sample")
+
+        # When the archive is read, which the CLI cannot start writing unless
+        # something drains stderr independently of it.
+        # Then success keeps every archive byte and failure keeps all of stderr.
+        if status == 0:
+            assert _within(lambda: b"".join(archive)) == _ARCHIVE
+        else:
+            with pytest.raises(DockerException) as failure:
+                _within(lambda: list(archive))
+            assert failure.value.return_code == status
+            assert failure.value.stderr == "e" * _FLOOD + "boom\n"
+
+
+@pytest.mark.parametrize("timeout", [None, 60.0], ids=["unbounded", "bounded"])
+@pytest.mark.parametrize("status", [0, 3], ids=["success", "failure"])
+def test_lazy_save_drains_a_full_stderr_pipe_while_the_consumer_is_paused(
+    timeout: float | None, status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    records: list[TelemetryRecord] = []
+    tail = b"boom\n" if status else b""
+    code = _flooding_cli(
+        block=_BLOCK, pause=True, archive=True, tail=tail, status=status
+    )
+    drained = _watch_stderr_reads(monkeypatch, _FLOOD)
+    with _flooded_client(code, monkeypatch, observer=records.append) as (client, gate):
+        # Given a consumer that paused after its first archive block.
+        archive = client.image.save("sample", timeout=timeout)
+        chunks = [next(archive)]
+        while sum(len(chunk) for chunk in chunks) < _BLOCK:
+            chunks.append(next(archive))
+
+        # When the CLI then fills stderr past any pipe while nothing reads the archive.
+        gate.go()
+
+        # Then it is never blocked on stderr, and the whole flood is drained meanwhile.
+        assert gate.reported(), "the CLI stayed blocked writing stderr"
+        assert drained.wait(BOUNDED_WAIT)
+
+        # And the consumer resumes with every archive byte, in the blocks it would
+        # have had without the flood, or with the failure and all of its stderr.
+        if status == 0:
+            chunks += _within(lambda: list(archive))
+        else:
+            with pytest.raises(DockerException) as failure:
+                _within(lambda: chunks.extend(archive))
+            assert failure.value.return_code == status
+            assert failure.value.stderr == "e" * _FLOOD + "boom\n"
+    assert b"".join(chunks) == b"a" * _BLOCK + _ARCHIVE
+    if timeout is None:
+        assert [len(chunk) for chunk in chunks] == [
+            _BLOCK,
+            _BLOCK,
+            len(_ARCHIVE) - _BLOCK,
+        ]
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (
+        completed.outcome,
+        completed.return_code,
+        completed.stdout_bytes,
+        completed.stderr_bytes,
+    ) == (
+        "success" if status == 0 else "failure",
+        status,
+        _BLOCK + len(_ARCHIVE),
+        _FLOOD + len(tail),
+    )
 
 
 @pytest.mark.parametrize("concurrent", [False, True], ids=["legacy", "concurrent"])
