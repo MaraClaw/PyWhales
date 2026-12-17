@@ -2544,6 +2544,94 @@ def test_failed_archive_save_telemetry_counts_every_stderr_byte_it_read(
 
 
 @pytest.mark.usefixtures("owned_threads_end")
+def test_flooded_lazy_save_returns_its_child_slot_at_reap_while_the_consumer_pauses(
+    children: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reaped = Event()
+    release = _ChildReservation.release
+
+    def released(self: _ChildReservation) -> None:
+        release(self)
+        reaped.set()
+
+    monkeypatch.setattr(_ChildReservation, "release", released)
+    code = (
+        "import os, sys\n"
+        f"sys.stdout.buffer.write(b'a' * {BLOCK}); sys.stdout.buffer.flush()\n"
+        f"sys.stderr.buffer.write(b'e' * {FLOOD}); sys.stderr.buffer.flush()\n"
+        "os._exit(0)"
+    )
+    client = DockerClient(client_call=[sys.executable, "-c", code])
+    bounds = replace(policy(), max_concurrent_children=1)
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(bounds) as state,
+    ):
+        saved = client.image.save("sample")
+        assert isinstance(saved, Generator)
+        try:
+            # Given a consumer paused after its first block while the CLI fills
+            # stderr past any pipe and exits.
+            assert first_block(saved) == b"a" * BLOCK
+
+            # Then the slot came back at reap, not when the consumer resumes.
+            assert reaped.wait(timeout=5)
+            assert state.child_accounts[0].consumed == 0
+            assert run([sys.executable, "-c", "print('reused')"]) == "reused"
+        finally:
+            saved.close()
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_flooded_stderr_charges_no_stream_or_aggregate_budget(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = flooding_save_client(FLOOD, status=0)
+    bounds = replace(policy(), max_total_stream_bytes=7, max_total_io_bytes=7)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(bounds) as state,
+    ):
+        archive = client.image.save("sample")
+        assert completes_within(lambda: b"".join(archive), children) == b"archive"
+
+    assert (state.stream_accounts[0].consumed, state.io_accounts[0].consumed) == (7, 7)
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize(("status", "allowance"), [(3, 2 * FLOOD), (0, 64)])
+def test_flooded_archive_save_keeps_the_diagnostic_allowance_precedence(
+    status: int, allowance: int, children: list[subprocess.Popen[bytes]]
+) -> None:
+    client = flooding_save_client(FLOOD, status=status, cap=64)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(diagnostic_policy(allowance)),
+    ):
+        archive = client.image.save("sample")
+        if status:
+            # Within its allowance the client cap never applies.
+            with pytest.raises(DockerException) as failed:
+                completes_within(lambda: list(archive), children)
+            assert failed.value.stderr == "e" * FLOOD
+        else:
+            # Past it, even a successful save stops with the allowance's own reason.
+            with pytest.raises(ObservationLimitError) as overflow:
+                completes_within(lambda: list(archive), children)
+            assert (
+                overflow.value.reason,
+                overflow.value.limit,
+                overflow.value.measured,
+            ) == ("total_archive_stderr", allowance, allowance + 1)
+
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
 @pytest.mark.parametrize("fail_at", [0, 1, 2, 3])
 def test_default_lazy_save_partial_setup_unwinds_every_started_worker(
     fail_at: int,
