@@ -2217,12 +2217,14 @@ def failing_save_client(
     )
 
 
-def enter_save_read(stack: ExitStack, variant: str) -> float | None:
+def enter_save_read(
+    stack: ExitStack, variant: str, response: int = 1024
+) -> float | None:
     """Enter the scope that picks how a failed save's stderr is read."""
     if variant == "event-token":
-        stack.enter_context(observation(policy(), cancel=Event()))
+        stack.enter_context(observation(policy(response), cancel=Event()))
     elif variant == "cancel-token":
-        stack.enter_context(observation(policy(), cancel=CancelToken()))
+        stack.enter_context(observation(policy(response), cancel=CancelToken()))
     return 30 if variant == "timeout" else None
 
 
@@ -2357,6 +2359,188 @@ def test_post_exit_stderr_is_not_charged_so_no_such_image_keeps_its_precedence()
     assert owner.concurrent and not owner.charged
     assert state.io_accounts[0].consumed == 2
     assert owner.stderr_bytes is not None and owner.stderr_bytes > 0
+
+
+FLOOD = 3 * 65536
+BLOCK = 65536
+
+
+def completes_within[T](
+    call: Callable[[], T], children: Sequence[subprocess.Popen[bytes]]
+) -> T:
+    """Run ``call`` here on a thread; if it stays blocked, kill ``children`` and fail."""
+    outcome: list[T | BaseException] = []
+
+    def run_call() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as error:
+            outcome.append(error)
+
+    worker = Thread(target=copy_context().run, args=(run_call,), daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    if worker.is_alive():
+        for child in children:
+            child.kill()
+        worker.join(timeout=5)
+        pytest.fail("the call stayed blocked")
+    result = outcome[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def first_block(archive: Iterator[bytes]) -> bytes:
+    """Read ``BLOCK`` archive bytes, however a bounded save splits them."""
+    block = b""
+    while len(block) < BLOCK:
+        block += next(archive)
+    return block
+
+
+def flooding_save_client(
+    flood: int,
+    *,
+    tail: bytes = b"",
+    status: int,
+    cap: int | None = None,
+    idle: float | None = None,
+    observer: Callable[[TelemetryRecord], None] | None = None,
+) -> DockerClient:
+    """Return a client whose save CLI fills stderr with ``flood`` bytes, then the archive."""
+    code = (
+        "import os, sys\n"
+        "out, err = sys.stdout.buffer, sys.stderr.buffer\n"
+        f"err.write(b'e' * {flood} + {tail!r}); err.flush()\n"
+        "out.write(b'archive'); out.flush()\n"
+        f"os._exit({status})"
+    )
+    return DockerClient(
+        client_call=[sys.executable, "-c", code],
+        max_captured_output_bytes=cap,
+        post_exit_drain_idle_timeout=idle,
+        telemetry_observer=observer,
+    )
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("variant", SAVE_READS)
+@pytest.mark.parametrize("fits", [True, False], ids=["exact", "one-byte-over"])
+def test_failed_archive_save_with_flooded_stderr_passes_the_client_cap_by_one_byte(
+    variant: str, fits: bool, children: list[subprocess.Popen[bytes]]
+) -> None:
+    cap = FLOOD if fits else FLOOD - 1
+    idle = 5.0 if variant == "idle" else None
+    client = flooding_save_client(FLOOD, status=3, cap=cap, idle=idle)
+
+    with ExitStack() as stack, patch.object(client.image, "inspect", return_value=[]):
+        timeout = enter_save_read(stack, variant, 2 * FLOOD)
+        archive = client.image.save("sample", timeout=timeout)
+        if fits:
+            with pytest.raises(DockerException) as failed:
+                completes_within(lambda: list(archive), children)
+            assert (failed.value.return_code, failed.value.stderr) == (3, "e" * FLOOD)
+        else:
+            with pytest.raises(ObservationLimitError) as overflow:
+                completes_within(lambda: list(archive), children)
+            assert (
+                overflow.value.reason,
+                overflow.value.limit,
+                overflow.value.measured,
+            ) == ("response", cap, cap + 1)
+
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("variant", SAVE_READS)
+def test_successful_archive_save_ignores_flooded_stderr_over_the_client_cap(
+    variant: str, children: list[subprocess.Popen[bytes]]
+) -> None:
+    records: list[TelemetryRecord] = []
+    idle = 5.0 if variant == "idle" else None
+    client = flooding_save_client(
+        FLOOD, status=0, cap=64, idle=idle, observer=records.append
+    )
+
+    with ExitStack() as stack, patch.object(client.image, "inspect", return_value=[]):
+        timeout = enter_save_read(stack, variant)
+        archive = client.image.save("sample", timeout=timeout)
+        assert completes_within(lambda: b"".join(archive), children) == b"archive"
+
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (completed.outcome, completed.stop_reason, completed.return_code) == (
+        "success",
+        None,
+        0,
+    )
+    # Reading went on past the cap: the CLI could not have finished otherwise.
+    assert completed.stderr_bytes is not None and completed.stderr_bytes > 64
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize(
+    ("excess", "error"), [(0, NoSuchImage), (1, ObservationLimitError)]
+)
+def test_failed_archive_save_with_flooded_stderr_reports_no_such_image_within_the_cap(
+    excess: int, error: type[Exception], children: list[subprocess.Popen[bytes]]
+) -> None:
+    message = b"Error response from daemon: No such image: sample"
+    client = flooding_save_client(
+        FLOOD, tail=message, status=1, cap=FLOOD + len(message) - excess
+    )
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        pytest.raises(error) as raised,
+    ):
+        completes_within(lambda: list(client.image.save("sample")), children)
+
+    if isinstance(raised.value, NoSuchImage):
+        assert raised.value.stderr == "e" * FLOOD + message.decode()
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize(
+    ("flood", "cap", "outcome", "exact"),
+    [
+        (64, 64, "failure", True),
+        (100, 64, "limit", True),
+        (FLOOD, FLOOD, "failure", True),
+        (FLOOD, 64, "limit", False),
+    ],
+    ids=["exact-fit", "one-write-over", "flood-exact-fit", "flood-over"],
+)
+def test_failed_archive_save_telemetry_counts_every_stderr_byte_it_read(
+    flood: int,
+    cap: int,
+    outcome: str,
+    exact: bool,
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    records: list[TelemetryRecord] = []
+    client = flooding_save_client(flood, status=3, cap=cap, observer=records.append)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        pytest.raises(
+            DockerException if outcome == "failure" else ObservationLimitError
+        ),
+    ):
+        completes_within(lambda: list(client.image.save("sample")), children)
+
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (completed.outcome, completed.return_code) == (outcome, 3)
+    # Draining goes on past the cap, so telemetry holds what was read, not cap + 1.
+    assert completed.stderr_bytes is not None
+    if exact:
+        assert completed.stderr_bytes == flood
+    else:
+        assert cap < completed.stderr_bytes <= flood
 
 
 @pytest.mark.usefixtures("owned_threads_end")
