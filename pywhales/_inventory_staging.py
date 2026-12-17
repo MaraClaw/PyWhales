@@ -183,8 +183,8 @@ def _stage[Detached](
         for group in groups:
             check_observation(state)
             command = group.config.docker_cmd
+            execution_policy = get_execution_policy(command)
             try:
-                execution_policy = get_execution_policy(command)
                 environment = resolve_environment(
                     execution_policy.environment,
                     frozen=execution_policy.frozen_environment,

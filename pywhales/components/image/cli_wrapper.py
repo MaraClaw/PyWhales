@@ -188,8 +188,7 @@ def _prepare_archive_launch(
 
     observation = get_observation()
     observed = observation is not None
-    with environment_limit(observed):
-        policy = get_execution_policy(full_cmd)
+    policy = get_execution_policy(full_cmd)
     selected_timeout = _select_archive_timeout(policy, timeout)
     with environment_limit(observed):
         environment = resolve_environment(

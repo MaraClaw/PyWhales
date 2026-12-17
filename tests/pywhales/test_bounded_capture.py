@@ -2823,3 +2823,138 @@ def test_observed_run_stop_kills_the_cli_process_group(
         grandchild.assert_gone()
         if isinstance(raised.value, DockerTimeout):
             assert raised.value.return_code == -signal.SIGKILL
+
+
+type LaunchFamily = Literal["captured", "stream", "archive_load", "archive_save"]
+
+
+def complete_one_launch(client: DockerClient, family: LaunchFamily) -> None:
+    """Run one launch of the family against the shared fake archive CLI."""
+    match family:
+        case "captured":
+            assert run(client.docker_cmd) == "stream"
+        case "stream":
+            with stream_stdout_and_stderr(client.docker_cmd) as stream:
+                assert list(stream)
+        case "archive_load":
+            assert client.image.load(b"archive") == ["sample"]
+        case "archive_save":
+            with patch.object(client.image, "inspect", return_value=[]):
+                assert b"".join(client.image.save("sample")) == b"archive"
+        case unreachable:
+            assert_never(unreachable)
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
+@pytest.mark.parametrize(
+    "family", ["captured", "stream", "archive_load", "archive_save"]
+)
+@pytest.mark.parametrize(
+    ("name", "invalid"),
+    [("max_captured_output_bytes", 0), ("post_exit_drain_idle_timeout", 0.0)],
+)
+def test_invalid_mutated_limit_fails_before_any_spawn_and_repair_launches(
+    name: str,
+    invalid: float,
+    family: LaunchFamily,
+    observed: bool,
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = DockerClient(
+        client_call=[sys.executable, "-c", ARCHIVE_CLI],
+        max_captured_output_bytes=1024,
+        post_exit_drain_idle_timeout=5.0,
+    )
+    config = client.client_config
+    valid = getattr(config, name)
+
+    with ExitStack() as stack:
+        if observed:
+            stack.enter_context(observation(policy()))
+        setattr(config, name, invalid)
+        with pytest.raises(ValueError, match=name):
+            complete_one_launch(client, family)
+        assert children == []
+
+        setattr(config, name, valid)
+        complete_one_launch(client, family)
+
+    (child,) = children
+    assert_released(child)
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_invalid_limit_set_during_a_stream_fails_only_the_next_launch(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = DockerClient(
+        client_call=[
+            sys.executable,
+            "-c",
+            "input(); print('long-record', flush=True); input()",
+        ],
+        max_captured_output_bytes=4,
+    )
+
+    with stream_stdout_and_stderr(
+        client.docker_cmd, pipe_stdin=True, cap_output=True
+    ) as stream:
+        client.client_config.max_captured_output_bytes = 0
+        with pytest.raises(ValueError, match="max_captured_output_bytes"):
+            stream_stdout_and_stderr(client.docker_cmd, cap_output=True)
+        assert len(children) == 1
+
+        assert stream.stdin is not None
+        stream.stdin.write(b"go\n")
+        stream.stdin.flush()
+        with pytest.raises(ObservationLimitError) as failure:
+            list(stream)
+
+    assert (failure.value.limit, failure.value.measured) == (4, 5)
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_invalid_limit_set_during_an_archive_load_fails_only_the_next_launch(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = load_client(LOAD_SAMPLE_AND_LINGER, 20)
+
+    def chunks() -> Iterator[bytes]:
+        client.client_config.max_captured_output_bytes = 0
+        with pytest.raises(ValueError, match="max_captured_output_bytes"):
+            client.image.load(b"archive")
+        yield b"archive"
+
+    with pytest.raises(ObservationLimitError) as failure:
+        client.image.load(chunks(), timeout=10)
+
+    assert (failure.value.limit, failure.value.measured) == (20, 21)
+    (child,) = children
+    assert_released(child)
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_invalid_mutated_limit_fails_inventory_planning_before_any_spawn(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = DockerClient(
+        client_call=[sys.executable, "-c", ARCHIVE_CLI],
+        max_captured_output_bytes=1024,
+    )
+    request = InventoryRequest(
+        kind="image",
+        references=("sha256:" + "a" * 64,),
+        client_config=client.client_config,
+    )
+
+    client.client_config.max_captured_output_bytes = 0
+    with pytest.raises(ValueError, match="max_captured_output_bytes"):
+        capture_inventory([request], policy=policy())
+    assert children == []
+
+    client.client_config.max_captured_output_bytes = 1024
+    assert len(capture_inventory([request], policy=policy()).records) == 1
+    (child,) = children
+    assert_released(child)

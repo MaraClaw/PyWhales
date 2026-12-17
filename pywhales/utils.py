@@ -576,8 +576,9 @@ def run(
         each captured stream. Uncaptured streams become empty strings.
 
     Raises:
-        ValueError: If timeout is boolean, nonfinite, zero, or negative; or, inside
-            an observation, if output is uncaptured, tty is set, or input is
+        ValueError: If timeout is boolean, nonfinite, zero, or negative; if a
+            client output limit or post-exit idle bound is invalid; or, inside an
+            observation, if output is uncaptured, tty is set, or input is
             supplied without a stdin budget.
         ObservationLimitError: With reason ``response`` when combined captured output
             exceeds the client or observation response limit, or ``total_stdin``
@@ -593,8 +594,8 @@ def run(
     from pywhales._observation import get_observation
 
     observation = get_observation()
+    policy = get_execution_policy(args)
     try:
-        policy = get_execution_policy(args)
         subprocess_env = resolve_environment(
             policy.environment, env, frozen=policy.frozen_environment
         )
@@ -1043,8 +1044,7 @@ def _start_process(
     )
 
     observation = get_observation()
-    with environment_limit(observation is not None):
-        policy = get_execution_policy(full_cmd)
+    policy = get_execution_policy(full_cmd)
     timeout = policy.default_timeout if timeout is None else timeout
     validate_timeout(timeout)
     if buffer_bytes is DEFAULT_BUFFER:
@@ -1188,8 +1188,9 @@ def stream_stdout_and_stderr(
         iteration or, when already recorded, clean context exit.
 
     Raises:
-        ValueError: Before launch if timeout or the selected budget is invalid;
-            booleans are rejected.
+        ValueError: Before launch if timeout or the selected budget is invalid, or
+            if a client output limit or post-exit idle bound is invalid; booleans
+            are rejected.
         OSError: If process launch fails. Later read errors, BufferError,
             DockerException, DockerTimeout, ObservationTimeout,
             ObservationCancelled, and a ``total_stream`` or, with ``cap_output``,

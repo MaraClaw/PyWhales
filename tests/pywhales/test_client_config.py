@@ -5,7 +5,7 @@ import sys
 import traceback
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -116,6 +116,61 @@ def test_capture_cap_is_snapshotted_before_child_input() -> None:
     with pytest.raises(ObservationLimitError) as error:
         run(command, input=b"")
     assert (error.value.reason, error.value.limit) == ("response", 2)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        (name, value)
+        for name in (
+            "stream_buffer_bytes",
+            "max_captured_output_bytes",
+            "stream_stderr_retention_bytes",
+        )
+        for value in (False, True, 0, -2, 1.5, "secret", b"secret")
+    ]
+    + [
+        ("post_exit_drain_idle_timeout", value)
+        for value in (True, False, 0, -1, float("inf"), float("nan"), "2", 10**400)
+    ],
+)
+def test_sampled_limits_reject_what_the_constructor_rejects(
+    name: str, value: object
+) -> None:
+    config = ClientConfig(client_call=[sys.executable])
+    command = config.docker_cmd
+
+    setattr(config, name, value)
+    with pytest.raises(ValueError) as constructed:
+        replace(config)
+    with pytest.raises(ValueError) as sampled:
+        get_execution_policy(command)
+    setattr(config, name, None)
+
+    assert str(sampled.value) == str(constructed.value)
+    assert getattr(get_execution_policy(command), name) is None
+
+
+@pytest.mark.parametrize(("reads", "accepted"), [([8, 0], True), ([0, 8], False)])
+def test_sampled_limit_is_validated_where_it_is_read(
+    mocker: MockerFixture, reads: list[int], accepted: bool
+) -> None:
+    config = ClientConfig(client_call=[sys.executable])
+    command = config.docker_cmd
+    read = mocker.patch.object(
+        ClientConfig,
+        "max_captured_output_bytes",
+        new_callable=mocker.PropertyMock,
+        side_effect=reads,
+    )
+
+    if accepted:
+        assert get_execution_policy(command).max_captured_output_bytes == 8
+    else:
+        with pytest.raises(ValueError, match="max_captured_output_bytes"):
+            get_execution_policy(command)
+
+    read.assert_called_once_with()
 
 
 def test_default_timeout_respects_supplied_config() -> None:
