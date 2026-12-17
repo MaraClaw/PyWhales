@@ -6,6 +6,7 @@ peaks are proven by construction: no process starts and nothing sleeps.
 
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
+from contextvars import ContextVar
 from threading import Barrier, Event, Lock, get_ident
 from typing import Literal, override
 from unittest.mock import patch
@@ -152,6 +153,58 @@ def test_fan_out_fits_the_remaining_child_slots(mode: Mode) -> None:
         assert run(mode, NAMES, launches) == NAMES
     assert launches.peak == 2
     assert [account.consumed for account in state.child_accounts] == [0]
+
+
+@pytest.mark.parametrize("operation", ["pull", "push", "map"])
+def test_eager_transfers_schedule_chunk_neighbours_independently(
+    operation: str,
+) -> None:
+    # With two workers the default pool chunk size first reaches two at nine.
+    names = [f"image-{index}" for index in range(9)]
+    launches = Launches(names, parties=2)
+    first_started = Event()
+    neighbour_finished = Event()
+    finished: list[str] = []
+    marker = ContextVar[str]("transfer")
+    marker.set("caller")
+
+    def transfer_one(name: str, *_args: object, **_kwargs: object) -> str:
+        assert marker.get() == "caller"
+        marker.set(name)
+        reservation = launches.start(name)
+        try:
+            if name == names[0]:
+                first_started.set()
+                assert neighbour_finished.wait(BOUNDED_WAIT)
+            elif name == names[1]:
+                assert first_started.wait(BOUNDED_WAIT)
+            finished.append(name)
+            if name == names[1]:
+                neighbour_finished.set()
+            return name
+        finally:
+            launches.reap(reservation)
+
+    image = DockerClient().image
+    with observation(child_policy(2)) as state:
+        if operation == "map":
+            assert map_in_contexts(transfer_one, names) == names
+        else:
+            with (
+                patch.object(image, f"_{operation}_single_tag", new=transfer_one),
+                patch.object(image, "inspect", side_effect=list) as inspect,
+            ):
+                batch = [*names, names[0], names[1]]
+                if operation == "pull":
+                    assert image.pull(batch, quiet=True) == names
+                else:
+                    assert image.push(batch, quiet=True) is None
+                inspect.assert_called_once_with(names)
+        assert state.child_allowance() == 2
+    assert marker.get() == "caller"
+    assert launches.peak == 2
+    assert sorted(finished) == names
+    assert finished.index(names[1]) < finished.index(names[0])
 
 
 @MODES

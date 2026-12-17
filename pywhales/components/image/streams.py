@@ -68,7 +68,7 @@ def map_in_contexts[T, R](
 
     with ThreadPool(workers) as pool:
         try:
-            results = pool.starmap(run_one, tasks)
+            results = pool.starmap(run_one, tasks, chunksize=1)
         except BaseException:
             if failures:
                 raise failures[0] from None
