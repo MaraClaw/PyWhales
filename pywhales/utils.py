@@ -365,6 +365,8 @@ def _run_owned_capture(
         DockerTimeout: The leader still ran when the deadline expired.
         ObservationLimitError: A read exceeded the combined captured output cap.
     """
+    timed_out = False
+    exited = None
     process = Popen(
         args,
         stdin=PIPE if input is not None else None,
@@ -374,17 +376,16 @@ def _run_owned_capture(
         pass_fds=pass_fds,
         start_new_session=isolated,
     )
-    track(process, isolated)
-    stdout = None if process.stdout is None else bytearray()
-    stderr = None if process.stderr is None else bytearray()
-    output = {
-        pipe.fileno(): buffer
-        for pipe, buffer in ((process.stdout, stdout), (process.stderr, stderr))
-        if pipe is not None and buffer is not None
-    }
-    pipes = [pipe for pipe in (process.stdout, process.stderr) if pipe is not None]
-    timed_out = False
     try:
+        track(process, isolated)
+        stdout = None if process.stdout is None else bytearray()
+        stderr = None if process.stderr is None else bytearray()
+        output = {
+            pipe.fileno(): buffer
+            for pipe, buffer in ((process.stdout, stdout), (process.stderr, stderr))
+            if pipe is not None and buffer is not None
+        }
+        pipes = [pipe for pipe in (process.stdout, process.stderr) if pipe is not None]
         with (
             watch_exit(process) as exited,
             CapturePipes(pipes, exited) as ready,
@@ -447,7 +448,9 @@ def _run_owned_capture(
                             raise ObservationLimitError("response", cap, cap + 1)
                     output[fd].extend(chunk)
     finally:
-        for pipe in (process.stdin, *pipes):
+        if exited is None:  # Setup failed before watch_exit took ownership.
+            kill_launch(process)
+        for pipe in (process.stdin, process.stdout, process.stderr):
             if pipe is not None:
                 pipe.close()
         telemetry.return_code = reap_launch(process)

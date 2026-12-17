@@ -725,6 +725,66 @@ def test_capture_helper_start_failure_unwinds_child_and_pipes(
     assert set(threading.enumerate()) == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX wake sockets and passed fds")
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("own_group", [True, False])
+@pytest.mark.parametrize("failure", ["wake_socket", "exit_watcher"])
+def test_unobserved_capture_setup_failure_kills_the_child_before_reaping_it(
+    failure: Literal["wake_socket", "exit_watcher"],
+    own_group: bool,
+    children: list[subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("pywhales.utils.isolates", lambda *fds, tty=False: own_group)
+    client = DockerClient(client_call=[sys.executable], max_captured_output_bytes=1024)
+    with Grandchild() as child:
+        error: Exception
+
+        def fail() -> None:
+            # Fail only once the silent launch has a descendant to stop.
+            child.started()
+            raise error
+
+        match failure:
+            case "wake_socket":
+                error = OSError(errno.EMFILE, "Too many open files")
+                monkeypatch.setattr("pywhales._readiness.socket.socketpair", fail)
+            case "exit_watcher":
+                error = RuntimeError("can't start new thread")
+
+                class FailingThread(Thread):
+                    @override
+                    def start(self) -> None:
+                        fail()
+
+                monkeypatch.setattr("pywhales._readiness.Thread", FailingThread)
+            case unreachable:
+                assert_never(unreachable)
+
+        capture = capture_in_thread(
+            [*client.docker_cmd, "-c", holder("signal.pause()\n"), *child.argv],
+            pass_fds=child.fds,
+            input=b"go",
+            observed=False,
+        )
+        capture.thread.join(timeout=10)
+        stuck = capture.thread.is_alive()
+        if stuck:
+            # Bounded rescue: end the child so the blocked caller can finish.
+            children[0].kill()
+            capture.thread.join(timeout=5)
+        assert capture.outcome == [error]
+        assert not stuck, "setup failure left the caller waiting for a running child"
+        if own_group:
+            child.assert_gone()
+        else:
+            child.assert_alive()
+
+    (process,) = children
+    assert process.returncode == -signal.SIGKILL
+    assert_released(process)
+
+
 COUNT_STDIN = "import sys; sys.stdout.write(str(len(sys.stdin.buffer.read())))"
 NEVER_READS_STDIN = "import threading; threading.Event().wait()"
 
