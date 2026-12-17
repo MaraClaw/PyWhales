@@ -434,17 +434,18 @@ class _ProcessCore:
     def _read(self, pipe: IO[bytes]) -> tuple[bytes, ObservationLimitError | None]:
         """Read one chunk of a nonblocking pipe; the queue lock must be held.
 
-        The read is cut so the response limit and a stream budget flag their
-        overflow at the first excess byte, and the scope's aggregate accounts
-        allow and charge it in one step.
+        The read is cut so the response limit flags its overflow at the first
+        excess byte, and the scope's stream and aggregate accounts allow and
+        charge it in one locked step, so a stream budget flags its overflow there
+        too and sibling readers never spend the same allowance.
 
         Returns:
-            The raw bytes, empty at end of file, and the ``total_io`` error this
-            read caused, if any.
+            The raw bytes, empty at end of file, and the ``total_stream`` or
+            ``total_io`` error this read caused, if any.
 
         Raises:
-            ObservationLimitError: An aggregate account was already overflowed;
-                nothing was read.
+            ObservationLimitError: A stream or aggregate account was already
+                overflowed; nothing was read.
         """
         request = 65536
         if self._response_limit is not None:
@@ -452,9 +453,8 @@ class _ProcessCore:
         scope = self._observation
         if scope is None:
             return os.read(pipe.fileno(), request), None
-        return scope.read_io(
-            scope.stream_allowance(request), partial(os.read, pipe.fileno())
-        )
+        fd = pipe.fileno()
+        return scope.read_stream(request, partial(os.read, fd), fd=fd)
 
     def _charge_stream(
         self, size: int, overflow: ObservationLimitError | None = None
@@ -469,25 +469,17 @@ class _ProcessCore:
 
         Args:
             size: Raw bytes the pipe read returned; zero at end of file.
-            overflow: The aggregate error that read caused, if any.
+            overflow: The stream or aggregate error that read caused, if any. The
+                scope's accounts were already charged by the read itself.
 
         Returns:
             Whether the charge overflowed and stopped the stream.
         """
-        scope = self._observation
         limit = self._response_limit
-        if scope is None and limit is None:
-            return False
-        if size:
-            if scope is not None:
-                try:
-                    scope.charge_stream(size)
-                except ObservationLimitError as error:
-                    overflow = error
-            if limit is not None:
-                self._response_read += size
-                if self._response_read > limit:
-                    overflow = ObservationLimitError("response", limit, limit + 1)
+        if limit is not None and size:
+            self._response_read += size
+            if self._response_read > limit:
+                overflow = ObservationLimitError("response", limit, limit + 1)
         if overflow is None:
             return False
         self._scope_error = overflow.with_traceback(None)

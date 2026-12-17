@@ -837,23 +837,27 @@ class ArchiveDeadline:
     ) -> tuple[bytes, ObservationLimitError | None]:
         """Read once for the caller thread under its limits and budgets; lock held.
 
-        The read is cut so the response limit and a stream budget flag their
-        overflow at the first excess byte, and the aggregate accounts allow and
-        charge it in the same locked step. Watchdog drains never come through here.
+        The read is cut so the response limit flags its overflow at the first
+        excess byte, and the stream and aggregate accounts allow and charge it in
+        the same locked step, so a stream budget flags its overflow there too and
+        sibling readers never spend the same allowance. Watchdog drains never come
+        through here.
 
         Returns:
-            The bytes and the ``total_io`` error this read caused, if any.
+            The bytes and the ``total_stream`` or ``total_io`` error this read
+            caused, if any.
 
         Raises:
             BlockingIOError: Nothing is readable; no account was charged.
-            ObservationLimitError: An aggregate account was already overflowed.
+            ObservationLimitError: A stream or aggregate account was already
+                overflowed.
         """
         if self._response_limit is not None:
             size = min(size, self._response_limit - self._response_read + 1)
         scope = self._scope
         if scope is None:
             return self._read(pipe, size), None
-        return scope.read_io(scope.stream_allowance(size), partial(self._read, pipe))
+        return scope.read_stream(size, partial(self._read, pipe), fd=pipe.fileno())
 
     def record_read(self, pipe: IO[bytes], chunk: bytes) -> None:
         """Account for one pipe-boundary read while holding the lock."""
@@ -924,23 +928,17 @@ class ArchiveDeadline:
         kill_launch(self.process)
 
     def _charge(self, chunk: bytes, overflow: ObservationLimitError | None) -> bool:
-        """Charge a caller-thread read to the response limit and stream accounts.
+        """Charge a caller-thread read to the response limit; the lock is held.
 
-        The lock is held. The response limit counts every read, with or without a
-        scope. Its overflow wins over the same read's stream overflow, and both
-        win over the aggregate ``overflow`` that read caused.
+        The response limit counts every read, with or without a scope. Its
+        overflow wins over the stream or aggregate ``overflow`` that read caused;
+        the scope's own accounts were already charged by ``_read_charged``.
 
         Returns:
             Whether the read overflowed and the chunk must be discarded.
         """
         if not chunk:
             return False
-        scope = self._scope
-        if scope is not None:
-            try:
-                scope.charge_stream(len(chunk))
-            except ObservationLimitError as error:
-                overflow = error
         limit = self._response_limit
         if limit is not None:
             self._response_read += len(chunk)
