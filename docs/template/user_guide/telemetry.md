@@ -127,10 +127,9 @@ Counts measure raw bytes captured or read from each local pipe, before decoding,
 newline removal, or application transforms. They include read bytes discarded by
 a stream close or a response, stream, or buffer limit, plus any bytes a background watchdog
 thread drains in a single final pass after killing an expired or closed child.
-A failed lazy `image.save()` also counts the stderr it reads after the CLI exited;
-under a client output cap that read stops one byte past the cap, or past the
-scope's smaller `max_response_bytes`, which an overflow reports as `stderr_bytes`.
-They can be partial on timeout, failure, or early closure and do not assert how
+For a lazy `image.save()`, `stderr_bytes` counts all diagnostics read, including
+bytes read after CLI exit or discarded beyond the client retention cap.
+Counts can be partial on timeout, failure, or early closure and do not assert how
 much the child or remote workload wrote. A pipe that was read but produced no
 bytes reports `0`; inherited/uncaptured output or an unavailable capture reports
 `None`, never a fabricated zero. Totals publish only after local process and
