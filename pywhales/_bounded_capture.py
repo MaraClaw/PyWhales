@@ -211,17 +211,18 @@ def bounded_capture(
                         pipes.discard(fd)
                         continue
                     remaining = response_limit - len(stdout) - len(stderr)
-                    allowance = observation.response_allowance(remaining)
-                    chunk, overflow = observation.read_io(
-                        min(available, allowance + 1, 65536), partial(os.read, fd)
+                    chunk, overflow = observation.read_response(
+                        min(available, remaining + 1, 65536),
+                        partial(os.read, fd),
+                        fd=fd,
                     )
                     read_bytes[fd] += len(chunk)
-                    if chunk:
-                        observation.charge_response(len(chunk))
-                        if idle_timeout is not None:
-                            pipes.note_data()
+                    if chunk and idle_timeout is not None:
+                        pipes.note_data()
                     if not chunk:
                         pipes.discard(fd)
+                    elif overflow is not None and overflow.reason == "total_response":
+                        raise overflow
                     elif len(chunk) > remaining:
                         raise ObservationLimitError(
                             "response",

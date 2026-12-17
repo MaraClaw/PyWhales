@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -701,3 +702,89 @@ def test_aggregate_only_scope_outlives_its_block_without_a_timer_or_direct_stdin
         assert_reaped(stream)
     finally:
         stream.close()
+
+
+FLOOD = "import os; os.write(1,b'x'*50)"
+
+
+@pytest.fixture
+def payload_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Measure real reads, excluding the archive watchdog's unbudgeted 64 KiB drains."""
+    sizes: list[int] = []
+    read = os.read
+
+    def measure(fd: int, size: int) -> bytes:
+        chunk = read(fd, size)
+        if chunk and size != 65536:
+            sizes.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(os, "read", measure)
+    return sizes
+
+
+def test_an_overflowed_response_account_is_never_spent_again() -> None:
+    flood = [sys.executable, "-c", FLOOD]
+    with observation(replace(BASE, max_total_response_bytes=10)) as state:
+        with pytest.raises(ObservationLimitError) as first:
+            run(flood)
+        with pytest.raises(ObservationLimitError) as later:
+            run(flood)
+        assert run([sys.executable, "-c", "pass"]) == ""
+
+    for failure in (first, later):
+        assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+            "total_response",
+            10,
+            11,
+        )
+    assert state.response_accounts[0].consumed == 11
+
+
+def test_concurrent_captures_in_copied_contexts_share_one_detection_byte(
+    payload_reads: list[int],
+) -> None:
+    workers, limit = 4, 10
+    start = threading.Barrier(workers)
+    failures: list[ObservationLimitError] = []
+
+    def capture(fd: int) -> None:
+        start.wait(timeout=5)
+        try:
+            run([sys.executable, "-c", f"import os; os.write({fd}, b'x'*50)"])
+        except ObservationLimitError as error:
+            failures.append(error)
+
+    with observation(replace(BASE, max_total_response_bytes=limit)) as state:
+        threads = [
+            threading.Thread(target=copy_context().run, args=(capture, 1 + index % 2))
+            for index in range(workers)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+
+    assert len(failures) == workers
+    assert {(error.reason, error.limit, error.measured) for error in failures} == {
+        ("total_response", limit, limit + 1)
+    }
+    assert sum(payload_reads) == state.response_accounts[0].consumed == limit + 1
+
+
+def test_captured_total_response_limit_wins_a_same_read_tie_with_the_other_limits() -> (
+    None
+):
+    bounds = aggregate(5, max_response_bytes=5, max_total_response_bytes=5)
+    with observation(bounds) as state, pytest.raises(ObservationLimitError) as failure:
+        run([sys.executable, "-c", FLOOD])
+
+    assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+        "total_response",
+        5,
+        6,
+    )
+    assert [
+        account.consumed for account in (*state.response_accounts, *state.io_accounts)
+    ] == [6, 6]
