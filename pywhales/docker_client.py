@@ -326,7 +326,7 @@ class DockerClient(DockerCLICaller):
                 bytes per CLI launch, or `None` for no client cap. It bounds
                 captured output, the text collected by non-streamed container,
                 service, task and Compose `logs()`, the output `image.load()`
-                reads and the stderr a failed `image.save()` reads, never
+                reads and the stderr retained for `image.save()` failures, never
                 `stream=True` logs or archive payloads. A tighter observation
                 response limit still applies.
             post_exit_drain_idle_timeout: Positive finite seconds of idle pipe

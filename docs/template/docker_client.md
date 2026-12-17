@@ -113,16 +113,21 @@ environment transport is unchanged.
 `DockerClient(max_captured_output_bytes=1_048_576)` caps the combined stdout and
 stderr that one captured CLI launch may produce outside an `observation()` scope.
 It also caps the text that non-streamed `logs()` collects for containers, services,
-tasks and Compose projects, the output that `image.load()` reads and the stderr that
-a failed `image.save()` reads for its exception, counted over the raw bytes as they
-are read, so one unterminated line can't outgrow it. A path load counts stdout and
-stderr; byte input counts stdout, because its stderr is inherited or bounded by
-`max_total_archive_stderr_bytes`, which also bounds a failed save's stderr in place of
-the cap. The default `None` leaves all of it unbounded. When a launch exceeds the cap,
+tasks and Compose projects and the output that `image.load()` reads. The cap counts
+raw bytes before decoding, so one unterminated line can't outgrow it. A path load
+counts stdout and stderr; byte input counts stdout, because its stderr is inherited
+or bounded by `max_total_archive_stderr_bytes`. When a launch exceeds the cap,
 PyWhales kills and reaps the local CLI without waiting to drain it and raises
-`ObservationLimitError` with reason `response` and the cap as its limit; a failed save
-raises it instead of the CLI's own error. Telemetry records one `limit` completion with
-stop reason `response`.
+`ObservationLimitError` with reason `response` and the cap as its limit.
+
+A lazy `image.save()` keeps draining stderr even while you pause archive reads.
+The client cap limits only the diagnostics retained for a possible failure.
+If they exceed the cap, a successful save still succeeds; a failed save raises
+`ObservationLimitError` with reason `response` instead of the CLI error. An explicit
+`max_total_archive_stderr_bytes` limits actual reads instead, regardless of exit status.
+
+The default `None` imposes no client cap. Telemetry reports a client cap error
+as one `limit` completion with stop reason `response`.
 Inside an observation scope, the smaller of the cap and the policy's
 `max_response_bytes` applies; without a cap, collected logs, load output and a failed
 save's stderr stay outside that scope limit. The cap doesn't limit `stream=True` logs,
@@ -381,8 +386,8 @@ is a separate launch with its own attempt and child-slot charge.
 `max_total_archive_stderr_bytes` optionally bounds actual stderr reads for direct
 byte/iterator image loads and streamed image saves. It accepts a positive exact
 `int`, rejecting booleans; `None` preserves the existing transfer behavior.
-Enabled transfers drain load output during upload and save stderr independently
-of archive consumption, including while a save consumer is paused. Binary
+Enabling this allowance drains load output during upload. Lazy saves drain stderr
+independently of archive consumption with or without the allowance. Binary
 archive payloads retain their existing stdout and stdin accounting.
 
 Nested observations and copied contexts share the diagnostic allowance, and a
