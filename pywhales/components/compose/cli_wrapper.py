@@ -1272,9 +1272,13 @@ class ComposeCLI(DockerCLICaller):
 
         Returns:
             The `(host, port)` pair, or `(None, None)` when the CLI reports `:0`.
+            The host of a bracketed IPv6 binding comes back without brackets, so
+            `[::]:8080` gives `("::", 8080)`.
 
         Raises:
             ValueError: `service` or `private_port` is an empty string or starts with `-`.
+            ParsingError: The CLI printed no `<host>:<port>` pair with a numeric
+                port. The message never includes the output.
         """
         validate_operands([service, private_port])
         full_cmd = Command([*self.docker_compose_cmd, "port"])
@@ -1293,8 +1297,10 @@ class ComposeCLI(DockerCLICaller):
             # then result has default value for the both variables (str->empty string, int -> 0)
             return None, None
 
-        host, port = str(result).split(":")
-        return host, int(port)
+        host, separator, port = str(result).rpartition(":")
+        if not (separator and port.isascii() and port.isdigit()):
+            raise ParsingError("Unexpected compose port output")
+        return host.removeprefix("[").removesuffix("]"), int(port)
 
     @overload
     def ps(
