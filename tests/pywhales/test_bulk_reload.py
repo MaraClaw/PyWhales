@@ -4,6 +4,7 @@ from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import pytest
+from pydantic import JsonValue
 
 from pywhales import (
     Builder,
@@ -11,6 +12,7 @@ from pywhales import (
     Container,
     Context,
     Image,
+    InspectionPolicy,
     Network,
     Node,
     Plugin,
@@ -261,6 +263,83 @@ def test_bulk_reload_rejects_conflicting_duplicate_snapshots(payload: str) -> No
         bulk_reload(resources)
     assert all(resource._inspect_result is None for resource in resources)
     assert all(resource._last_refreshed_time == datetime.min for resource in resources)
+
+
+type SwarmHandle = Config | Node | Secret | Service
+
+SWARM_TYPES: list[type[SwarmHandle]] = [Config, Node, Secret, Service]
+POLICIES = [
+    pytest.param(None, id="unbounded"),
+    pytest.param(
+        InspectionPolicy(
+            max_references=5, max_argv_bytes=10000, max_response_bytes=10000
+        ),
+        id="bounded",
+    ),
+]
+
+
+def _swarm_record(identity: str, **labels: JsonValue) -> dict[str, JsonValue]:
+    return {"ID": identity, "Spec": {"Labels": labels}}
+
+
+def _swarm_labels(handle: SwarmHandle) -> dict[str, str] | dict[str, JsonValue]:
+    snapshot = handle._inspect_result
+    assert snapshot is not None
+    assert snapshot.spec is not None
+    assert snapshot.spec.labels is not None
+    return snapshot.spec.labels
+
+
+def _swarm_run(resource_type: type[SwarmHandle]) -> str:
+    return f"pywhales.components.{resource_type.__name__.lower()}.cli_wrapper.run"
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("resource_type", SWARM_TYPES)
+def test_bulk_reload_gives_repeated_swarm_identities_independent_snapshots(
+    resource_type: type[SwarmHandle], policy: InspectionPolicy | None
+) -> None:
+    config = ClientConfig(_client_call_with_path=["docker-test"])
+    handles = [
+        resource_type(config, identity, is_immutable_id=True)
+        for identity in ("same", "same", "other")
+    ]
+    response = json.dumps(
+        [_swarm_record("other"), _swarm_record("same"), _swarm_record("same")]
+    )
+    with patch(_swarm_run(resource_type), return_value=response) as command:
+        bulk_reload(handles, policy=policy)
+    command.assert_called_once()
+    for index, handle in enumerate(handles):
+        _swarm_labels(handle)["seen"] = str(index)
+    assert [_swarm_labels(handle)["seen"] for handle in handles] == ["0", "1", "2"]
+
+
+@pytest.mark.parametrize("policy", POLICIES)
+@pytest.mark.parametrize("resource_type", SWARM_TYPES)
+def test_bulk_reload_rejects_conflicting_duplicate_swarm_snapshots(
+    resource_type: type[SwarmHandle], policy: InspectionPolicy | None
+) -> None:
+    config = ClientConfig(_client_call_with_path=["docker-test"])
+    handles = [resource_type(config, "same", is_immutable_id=True) for _ in range(2)]
+    cached = json.dumps([_swarm_record("same", build="old")] * 2)
+    conflicting = json.dumps(
+        [_swarm_record("same", build="1"), _swarm_record("same", build="2")]
+    )
+    with patch(_swarm_run(resource_type), return_value=cached):
+        bulk_reload(handles, policy=policy)
+    before = [
+        (handle._inspect_result, handle._last_refreshed_time) for handle in handles
+    ]
+    with (
+        patch(_swarm_run(resource_type), return_value=conflicting),
+        pytest.raises(ParsingError),
+    ):
+        bulk_reload(handles, policy=policy)
+    for handle, (snapshot, refreshed) in zip(handles, before, strict=True):
+        assert handle._inspect_result is snapshot
+        assert handle._last_refreshed_time == refreshed
 
 
 @pytest.mark.parametrize(

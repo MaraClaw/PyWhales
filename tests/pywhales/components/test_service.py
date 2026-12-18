@@ -1094,3 +1094,72 @@ def test_flag_like_operands_are_rejected_before_lookup(call: _Call) -> None:
 
     assert "--bad" not in str(rejected.value)
     assert "--bad" not in repr(rejected.value.args)
+
+
+def _service_record(identity: str, name: str, **labels: str) -> dict[str, object]:
+    return {"ID": identity * 27, "Spec": {"Name": name, "Labels": labels}}
+
+
+def _service_labels(service: Service) -> dict[str, str]:
+    snapshot = service._inspect_result
+    assert snapshot is not None
+    assert snapshot.spec is not None
+    assert snapshot.spec.labels is not None
+    return snapshot.spec.labels
+
+
+def test_batch_inspect_gives_every_service_reference_its_own_snapshot() -> None:
+    client = DockerClient()
+    client.client_config._client_call_with_path = ["docker-test"]
+    alpha = _service_record("a", "alpha", tier="web")
+    bravo = _service_record("b", "bravo", tier="db")
+    references = ["alpha", "a" * 27, "a" * 8, "bravo"]
+    response = json.dumps([bravo, alpha, alpha, alpha]).encode()
+    with patch(
+        "subprocess.run", return_value=CompletedProcess([], 0, response, b"")
+    ) as command:
+        services = client.service.inspect(references)
+    command.assert_called_once()
+    assert [service._get_immutable_id() for service in services] == [
+        "a" * 27,
+        "a" * 27,
+        "a" * 27,
+        "b" * 27,
+    ]
+    for index, service in enumerate(services):
+        _service_labels(service)["seen"] = str(index)
+    assert [_service_labels(service)["seen"] for service in services] == [
+        "0",
+        "1",
+        "2",
+        "3",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("references", "records"),
+    [
+        (
+            ["alpha", "a" * 27],
+            [_service_record("a", "alpha"), _service_record("a", "alpha", tier="db")],
+        ),
+        (
+            ["alpha", "alpha"],
+            [_service_record("a", "alpha"), _service_record("b", "bravo")],
+        ),
+    ],
+    ids=["conflicting-payloads", "wrong-multiplicity"],
+)
+def test_batch_inspect_service_rejects_inconsistent_duplicate_identities(
+    references: list[str], records: list[dict[str, object]]
+) -> None:
+    client = DockerClient()
+    client.client_config._client_call_with_path = ["docker-test"]
+    response = json.dumps(records).encode()
+    with (
+        patch("subprocess.run", return_value=CompletedProcess([], 0, response, b"")),
+        patch.object(Service, "_set_inspect_result") as hydrate,
+        pytest.raises(ParsingError),
+    ):
+        client.service.inspect(references)
+    hydrate.assert_not_called()
