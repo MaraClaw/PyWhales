@@ -14,6 +14,7 @@ from pywhales.components.manifest.cli_wrapper import (
     ManifestListInspectResult,
 )
 from pywhales.test_utils import get_all_jsons, random_name
+from tests.pywhales.components.repr_fakes import assert_handle_reprs
 
 
 @pytest.fixture
@@ -133,6 +134,29 @@ def test_manifest_inspect_insecure_flag(
             assert "--insecure" in cmd
         else:
             assert "--insecure" not in cmd
+
+
+def test_manifest_repr_uses_the_stored_reference_without_inspecting() -> None:
+    reference = "registry.example/app:1"
+    config = ClientConfig(_client_call_with_path=["docker-test"])
+    handle = ManifestList(config, reference, is_immutable_id=True, insecure=True)
+    snapshot = ManifestListInspectResult(name=reference)
+    text = f"pywhales.ManifestList(name='{reference}')"
+    assert_handle_reprs(
+        handle,
+        snapshot,
+        lazy=text,
+        loaded=text,
+        partial="pywhales.ManifestList(name='None')",
+    )
+    assert (handle.reference, handle.insecure) == (reference, True)
+    assert handle._held_inspect_result() is snapshot
+
+    fresh = ManifestList(config, reference, is_immutable_id=True)
+    with patch("pywhales.components.manifest.cli_wrapper.run") as inspect:
+        inspect.return_value = "{}"
+        assert fresh.name == reference
+    inspect.assert_called_once()
 
 
 @pytest.mark.parametrize("timeout", [None, 2.5])
