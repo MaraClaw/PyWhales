@@ -230,7 +230,7 @@ class NetworkCLI(DockerCLICaller):
         try:
             run(full_cmd)
         finally:
-            release_pins([network])
+            release_pins([network, container])
 
     def create(
         self,
@@ -336,7 +336,7 @@ class NetworkCLI(DockerCLICaller):
         try:
             run(full_cmd)
         finally:
-            release_pins([network])
+            release_pins([network, container])
 
     def exists(
         self,
