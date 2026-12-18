@@ -140,6 +140,80 @@ def test_batch_inspect_empty_tasks_avoids_lookup() -> None:
     command.assert_not_called()
 
 
+_TASK_ID = "a" * 25
+
+
+def _task_client() -> DockerClient:
+    client = DockerClient(host="inventory-host")
+    client.client_config._client_call_with_path = ["docker-test"]
+    return client
+
+
+def _typed_inspect(reference: str) -> list[str]:
+    return [
+        "docker-test",
+        "--host",
+        "inventory-host",
+        "inspect",
+        "--type",
+        "task",
+        reference,
+    ]
+
+
+def _task_response(task_id: str) -> CompletedProcess[bytes]:
+    payload = json.dumps([{"ID": task_id, "Slot": 3}]).encode()
+    return CompletedProcess([], 0, payload, b"")
+
+
+def test_lazy_task_inspection_is_restricted_to_swarm_tasks() -> None:
+    client = _task_client()
+    with patch("subprocess.run", return_value=_task_response(_TASK_ID)) as command:
+        task = Task(client.client_config, _TASK_ID, is_immutable_id=True)
+        command.assert_not_called()
+        assert task.slot == 3
+        task.reload()
+    assert [call.args[0] for call in command.call_args_list] == [
+        _typed_inspect(_TASK_ID)
+    ] * 2
+
+
+def test_scalar_task_inspect_resolves_the_reference_as_a_swarm_task() -> None:
+    client = _task_client()
+    with patch("subprocess.run", return_value=_task_response(_TASK_ID)) as command:
+        task = client.task.inspect("service.1")
+    assert task.id == _TASK_ID
+    command.assert_called_once()
+    assert command.call_args.args[0] == _typed_inspect("service.1")
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (_task_response("b" * 25), ParsingError),
+        (CompletedProcess([], 1, b"", b"daemon unavailable"), DockerException),
+    ],
+    ids=["other-task", "cli-failure"],
+)
+def test_failed_task_reload_keeps_the_last_snapshot(
+    failure: CompletedProcess[bytes], expected: type[Exception]
+) -> None:
+    client = _task_client()
+    task = Task(client.client_config, _TASK_ID, is_immutable_id=True)
+    with patch(
+        "subprocess.run", side_effect=[_task_response(_TASK_ID), failure]
+    ) as command:
+        assert task.slot == 3
+        held, refreshed_at = task._held_inspect_result(), task._refreshed_at
+        with pytest.raises(expected):
+            task.reload()
+    assert task._held_inspect_result() is held
+    assert task._refreshed_at == refreshed_at
+    assert [call.args[0] for call in command.call_args_list] == [
+        _typed_inspect(_TASK_ID)
+    ] * 2
+
+
 def test_list_without_services_makes_no_service_ps_call() -> None:
     client = DockerClient()
     client.client_config._client_call_with_path = ["docker-test"]

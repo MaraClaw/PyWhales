@@ -48,7 +48,7 @@ class Task(ReloadableObjectFromJson[TaskInspectResult]):
 
     @override
     def _fetch_inspect_result_json(self, reference: str) -> dict[str, JsonValue]:
-        json_str = run([*self.docker_cmd, "inspect", reference])
+        json_str = run([*self.docker_cmd, "inspect", "--type", "task", reference])
         return self._parse_single_inspect_json(json_str)
 
     @override
