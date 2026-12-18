@@ -782,30 +782,40 @@ def test_hydrated_service_list_resolves_truncated_ids_then_inspects_per_chunk() 
     assert len(cli.launches) == launches
 
 
+@pytest.mark.parametrize("hydrate", [False, True], ids=["lazy", "hydrated"])
 @pytest.mark.parametrize(
     ("count", "chunks"), [(0, []), (100, [100]), (101, [100, 1])], ids=str
 )
-def test_hydrated_service_list_resolves_and_inspects_at_most_one_chunk_bound(
-    count: int, chunks: list[int]
+def test_service_list_resolves_and_inspects_at_most_one_chunk_bound(
+    count: int, chunks: list[int], hydrate: bool
 ) -> None:
     ids = _service_ids(count)
     cli = FakeCli("service", ids)
     with fake_daemon(cli) as client:
-        services = client.service.list(hydrate=True)
+        services = client.service.list(hydrate=hydrate)
     assert [service.id for service in services] == ids
     assert [len(batch) for batch in cli.resolves()] == chunks
-    assert [len(batch) for batch in cli.inspects()] == chunks
+    assert [len(batch) for batch in cli.inspects()] == (chunks if hydrate else [])
+    assert len(cli.launches) == 1 + len(chunks) * (2 if hydrate else 1)
 
 
-def test_default_service_list_stays_lazy_and_expiring() -> None:
+@pytest.mark.parametrize(
+    ("validity", "reads"), [(0.0, 2), (3600.0, 1)], ids=["expired", "fresh"]
+)
+def test_default_service_list_stays_lazy_unpinned_and_expiring(
+    validity: float, reads: int
+) -> None:
     ids = _service_ids(3)
     cli = FakeCli("service", ids)
-    with fake_daemon(cli) as client:
+    with fake_daemon(cli, validity=validity) as client:
         services = client.service.list([("name", "svc")])
         assert [service.id for service in services] == ids
+        assert all(s.client_config is client.client_config for s in services)
+        assert all(s._inspect_result is None and not s._pinned for s in services)
         assert cli.inspects() == []
         assert services[0].spec is not None
         assert services[0].spec is not None
+        assert not services[0]._pinned
         hydrate = inspect.signature(client.service.list).parameters["hydrate"]
         assert hydrate.kind is inspect.Parameter.KEYWORD_ONLY
         assert hydrate.default is False
@@ -820,8 +830,8 @@ def test_default_service_list_stays_lazy_and_expiring() -> None:
             "{{.ID}}",
         ],
     ]
-    assert cli.inspects() == [[ids[0]], [ids[0]]]
-    assert len(cli.launches) == 4
+    assert cli.inspects() == [[ids[0]]] * reads
+    assert len(cli.launches) == 2 + reads
 
 
 def test_hydrated_service_list_keeps_filters() -> None:
@@ -843,18 +853,24 @@ def test_hydrated_service_list_keeps_filters() -> None:
     ]
 
 
-def test_services_removed_before_resolution_reprobe_only_the_affected_chunk() -> None:
+@pytest.mark.parametrize("hydrate", [False, True], ids=["lazy", "hydrated"])
+def test_services_removed_before_resolution_reprobe_only_the_affected_chunk(
+    hydrate: bool,
+) -> None:
     ids = _service_ids(6)
     truncated = _truncated(ids)
     cli = FakeCli("service", ids)
     cli.vanish_on_list = {ids[4]}
     with fake_daemon(cli, chunk_size=3) as client:
-        services = client.service.list(hydrate=True)
+        services = client.service.list(hydrate=hydrate)
         launches = len(cli.launches)
         assert [service.id for service in services] == [
             identity for identity in ids if identity != ids[4]
         ]
-        assert all(service.spec is not None for service in services)
+        if hydrate:
+            assert all(service.spec is not None for service in services)
+        else:
+            assert all(service._inspect_result is None for service in services)
     assert len(cli.launches) == launches
     assert cli.resolves() == [
         truncated[:3],
@@ -864,7 +880,7 @@ def test_services_removed_before_resolution_reprobe_only_the_affected_chunk() ->
         truncated[4:5],
         truncated[5:],
     ]
-    assert cli.inspects() == [ids[:3], [ids[3], ids[5]]]
+    assert cli.inspects() == ([ids[:3], [ids[3], ids[5]]] if hydrate else [])
 
 
 def test_services_removed_before_inspection_reprobe_only_the_affected_chunk() -> None:
@@ -888,20 +904,36 @@ def test_services_removed_before_inspection_reprobe_only_the_affected_chunk() ->
     ]
 
 
-def test_hydrated_service_list_is_empty_when_every_service_vanished() -> None:
+@pytest.mark.parametrize("hydrate", [False, True], ids=["lazy", "hydrated"])
+def test_service_list_is_empty_when_every_service_vanished(hydrate: bool) -> None:
     ids = _service_ids(3)
     cli = FakeCli("service", ids)
     cli.vanish_on_list = set(ids)
     with fake_daemon(cli) as client:
-        assert client.service.list(hydrate=True) == []
+        assert client.service.list(hydrate=hydrate) == []
     assert [len(batch) for batch in cli.resolves()] == [3, 1, 2, 1, 1]
     assert cli.inspects() == []
 
 
-@pytest.mark.parametrize("formatted", [True, False], ids=["resolution", "inspection"])
+def test_lazy_service_list_hands_surviving_full_ids_to_task_list() -> None:
+    ids = _service_ids(3)
+    cli = FakeCli("service", ids)
+    cli.vanish_on_list = {ids[1]}
+    with fake_daemon(cli) as client:
+        client.task.list()
+    (ps,) = [launch for launch in cli.launches if launch[1:3] == ["service", "ps"]]
+    assert ps[3:] == ["--quiet", "--no-trunc", ids[0], ids[2]]
+    assert [len(batch) for batch in cli.resolves()] == [3, 1, 2, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("hydrate", "formatted"),
+    [(False, True), (True, True), (True, False)],
+    ids=["lazy-resolution", "resolution", "inspection"],
+)
 @pytest.mark.parametrize("failure", list(INSPECT_FAILURES))
-def test_hydrated_service_list_does_not_hide_other_failures(
-    failure: str, formatted: bool
+def test_service_list_does_not_hide_other_failures(
+    failure: str, hydrate: bool, formatted: bool
 ) -> None:
     ids = _service_ids(4)
     cli = FakeCli("service", ids)
@@ -914,10 +946,43 @@ def test_hydrated_service_list_does_not_hide_other_failures(
         ),
         pytest.raises(expected) as caught,
     ):
-        client.service.list(hydrate=True)
+        client.service.list(hydrate=hydrate)
     assert type(caught.value) is expected
     assert len(cli.resolves()) == 1
     assert len(cli.inspects()) == (0 if formatted else 1)
+
+
+_MALFORMED_ROWS: dict[str, Callable[[list[str]], list[str]]] = {
+    "missing": lambda rows: rows[:-1],
+    "extra": lambda rows: [*rows, rows[0]],
+    "mismatched": lambda rows: rows[::-1],
+}
+
+
+@pytest.mark.parametrize("hydrate", [False, True], ids=["lazy", "hydrated"])
+@pytest.mark.parametrize("rows", list(_MALFORMED_ROWS))
+def test_service_list_rejects_malformed_resolution_rows(
+    rows: str, hydrate: bool
+) -> None:
+    cli = FakeCli("service", _service_ids(3))
+
+    def answer(
+        argv: list[object], *args: object, **kwargs: object
+    ) -> CompletedProcess[bytes]:
+        response = cli(argv, *args, **kwargs)
+        if "--format" not in argv:
+            return response
+        resolved = _MALFORMED_ROWS[rows](response.stdout.decode().splitlines())
+        return CompletedProcess([], 0, "\n".join(resolved).encode(), b"")
+
+    with (
+        fake_daemon(cli) as client,
+        patch("subprocess.run", side_effect=answer),
+        pytest.raises(ParsingError),
+    ):
+        client.service.list(hydrate=hydrate)
+    assert len(cli.resolves()) == 1
+    assert cli.inspects() == []
 
 
 def test_hydrated_service_list_matches_results_by_exact_identity() -> None:

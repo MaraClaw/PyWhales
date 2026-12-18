@@ -228,7 +228,7 @@ def test_list_without_services_makes_no_service_ps_call() -> None:
 def test_list_passes_listed_services_to_one_service_ps() -> None:
     client = DockerClient()
     client.client_config._client_call_with_path = ["docker-test"]
-    responses = [b"short\n", b"full-id\n", b"task-id\n"]
+    responses = [b"full\n", b"full-id\n", b"task-id\n"]
     with patch(
         "subprocess.run",
         side_effect=[CompletedProcess([], 0, out, b"") for out in responses],
@@ -237,7 +237,7 @@ def test_list_passes_listed_services_to_one_service_ps() -> None:
     assert [task.id for task in tasks] == ["task-id"]
     assert [call.args[0] for call in command.call_args_list] == [
         ["docker-test", "service", "list", "--quiet"],
-        ["docker-test", "service", "inspect", "short", "--format", "{{.ID}}"],
+        ["docker-test", "service", "inspect", "full", "--format", "{{.ID}}"],
         ["docker-test", "service", "ps", "--quiet", "--no-trunc", "full-id"],
     ]
 
