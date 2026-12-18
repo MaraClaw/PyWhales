@@ -1204,10 +1204,14 @@ class ContainerCLI(DockerCLICaller):
 
         Alias: `docker.create(...)`
 
-        Start the returned handle with `.start()`. Image acquisition for
-        `pull="missing"` or `"always"` occurs before the create CLI. The shared
-        creation options follow [`docker.run`](#run). Although accepted by this
-        signature, `detach=True` is forwarded to the create CLI rather than
+        Start the returned handle with `.start()`. Options that can fail locally
+        (published ports, `stop_signal`, strict environment transport) are
+        checked first, then any `require_gpu` probe runs, then the image is
+        acquired before the create CLI. `pull="missing"` pulls once, and only
+        when inspection reports `NoSuchImage`; a timeout or any other inspection
+        failure propagates without a pull. `pull="always"` always pulls. The
+        shared creation options follow [`docker.run`](#run). Although accepted by
+        this signature, `detach=True` is forwarded to the create CLI rather than
         providing a separate return mode.
 
         `health_start_interval` accepts positive whole seconds as an integer or
@@ -1221,11 +1225,14 @@ class ContainerCLI(DockerCLICaller):
         Raises:
             TypeError: `command` is a shell string rather than an argv sequence.
             ValueError: `health_start_interval` is not positive whole seconds,
-                or `require_gpu` is set without a GPU request.
+                a `publish` tuple has other than one to three parts, a numeric
+                `stop_signal` is unknown, `strict_env_transport` rejects an
+                assignment, or `require_gpu` is set without a GPU request.
                 An operand starts with `-`.
             GpuSupportError: `require_gpu` found the daemon unable to serve it,
                 including a `gpus` count or selection naming unreported GPUs.
-            DockerException: Image acquisition or container creation fails.
+            DockerException: Image inspection fails for a reason other than a
+                missing image, or image acquisition or container creation fails.
         """
         start_interval_seconds = _health_start_interval_seconds(health_start_interval)
         if isinstance(command, str):
@@ -1240,6 +1247,11 @@ class ContainerCLI(DockerCLICaller):
             )
             raise TypeError(error_message)
         validate_operands(image)
+        # Format every option that can fail locally before the GPU probe or any
+        # image launch, consuming each iterable once.
+        published_ports = [format_port_arg(p) for p in publish]
+        stop_signal_name = format_signal_arg(stop_signal)
+        env_arguments, child_env = container_environment(envs, self.client_config)
         if require_gpu:
             requested_devices = tuple(devices)
             devices = requested_devices
@@ -1295,7 +1307,6 @@ class ContainerCLI(DockerCLICaller):
 
         full_cmd.add_simple_arg("--entrypoint", entrypoint)
 
-        env_arguments, child_env = container_environment(envs, self.client_config)
         full_cmd.add_args_iterable("--env", env_arguments)
         full_cmd.add_args_iterable_or_single("--env-file", env_files)
 
@@ -1362,7 +1373,7 @@ class ContainerCLI(DockerCLICaller):
         full_cmd.add_simple_arg("--platform", platform)
         full_cmd.add_flag("--privileged", privileged)
 
-        full_cmd.add_args_iterable("-p", (format_port_arg(p) for p in publish))
+        full_cmd.add_args_iterable("-p", published_ports)
         full_cmd.add_flag("--publish-all", publish_all)
 
         if pull == "never":
@@ -1380,7 +1391,7 @@ class ContainerCLI(DockerCLICaller):
         if sig_proxy is False:
             full_cmd += ["--sig-proxy", "false"]
 
-        full_cmd.add_simple_arg("--stop-signal", format_signal_arg(stop_signal))
+        full_cmd.add_simple_arg("--stop-signal", stop_signal_name)
         full_cmd.add_simple_arg("--stop-timeout", stop_timeout)
 
         full_cmd.add_args_iterable("--storage-opt", storage_options)
@@ -2500,7 +2511,10 @@ class ContainerCLI(DockerCLICaller):
                 the tuple to signify that you want a random free port on the host. For example:
                 `publish=[(80,)]`.
             publish_all: Publish all exposed ports to random ports.
-            pull: Pull image before running ("always"|"missing"|"never") (default "missing").
+            pull: Image policy, default `"missing"`. `"always"` pulls first;
+                `"missing"` pulls once, and only after inspection reports
+                `NoSuchImage`, so a timeout or any other inspection failure
+                propagates; `"never"` passes `--pull never`.
             quiet: Suppress the Docker CLI's pull output.
             read_only: Mount the container's root filesystem as read only.
             restart: Docker restart policy; None omits the option.
@@ -2559,8 +2573,11 @@ class ContainerCLI(DockerCLICaller):
         Raises:
             TypeError: If command is a shell command string.
             ValueError: If timeout or health_start_interval is invalid, detach
-                and stream are both true, or require_gpu is set without a GPU
-                request.
+                and stream are both true, a publish tuple has other than one to
+                three parts, a numeric stop_signal is unknown,
+                strict_env_transport rejects an assignment, or require_gpu is
+                set without a GPU request. All of these raise before any GPU
+                probe or image launch.
                 An operand starts with `-`.
             GpuSupportError: If require_gpu found the daemon unable to serve it,
                 including a `gpus` count or selection naming unreported GPUs.
@@ -2582,6 +2599,15 @@ class ContainerCLI(DockerCLICaller):
             )
             raise TypeError(error_message)
         validate_operands(image)
+        if detach and stream:
+            raise ValueError(
+                "It's not possible to stream and detach a container at the same time."
+            )
+        # Format every option that can fail locally before the GPU probe or any
+        # image launch, consuming each iterable once.
+        published_ports = [format_port_arg(p) for p in publish]
+        stop_signal_name = format_signal_arg(stop_signal)
+        env_arguments, child_env = container_environment(envs, self.client_config)
         if require_gpu:
             requested_devices = tuple(devices)
             devices = requested_devices
@@ -2639,7 +2665,6 @@ class ContainerCLI(DockerCLICaller):
 
         full_cmd.add_simple_arg("--entrypoint", entrypoint)
 
-        env_arguments, child_env = container_environment(envs, self.client_config)
         full_cmd.add_args_iterable("--env", env_arguments)
         full_cmd.add_args_iterable_or_single("--env-file", env_files)
 
@@ -2707,7 +2732,7 @@ class ContainerCLI(DockerCLICaller):
         full_cmd.add_simple_arg("--platform", platform)
         full_cmd.add_flag("--privileged", privileged)
 
-        full_cmd.add_args_iterable("-p", (format_port_arg(p) for p in publish))
+        full_cmd.add_args_iterable("-p", published_ports)
         full_cmd.add_flag("--publish-all", publish_all)
 
         if pull == "never":
@@ -2725,7 +2750,7 @@ class ContainerCLI(DockerCLICaller):
         if sig_proxy is False:
             full_cmd += ["--sig-proxy", "false"]
 
-        full_cmd.add_simple_arg("--stop-signal", format_signal_arg(stop_signal))
+        full_cmd.add_simple_arg("--stop-signal", stop_signal_name)
         full_cmd.add_simple_arg("--stop-timeout", stop_timeout)
 
         full_cmd.add_args_iterable("--storage-opt", storage_options)
@@ -2750,11 +2775,6 @@ class ContainerCLI(DockerCLICaller):
 
         full_cmd.append(image)
         full_cmd.extend(command)
-
-        if detach and stream:
-            raise ValueError(
-                "It's not possible to stream and detach a container at the same time."
-            )
 
         if detach:
             return Container(

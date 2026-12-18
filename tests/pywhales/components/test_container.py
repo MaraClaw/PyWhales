@@ -9,6 +9,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
+from operator import attrgetter
 from pathlib import Path
 from subprocess import CompletedProcess
 from types import TracebackType
@@ -2576,3 +2577,77 @@ def test_diff_maps_one_path_per_lf_record(tmp_path: Path, char: str) -> None:
     assert handle.diff() == expected
     assert "/etc/passwd" not in expected
     assert calls(log) == [["diff", "ctr"], ["diff", "ctr"]]
+
+
+SYSTEM_INFO = ["system", "info", "--format", "{{json .}}"]
+IMAGE_INSPECT = ["image", "inspect", "app"]
+IMAGE_PULL = ["image", "pull", "app"]
+PREFLIGHT_RULES = [
+    Rule(
+        match=("system", "info"),
+        stdout='{"OSType": "linux", "Runtimes": {"nvidia": {}}}',
+    ),
+    Rule(match=("image", "inspect"), stdout='[{"Id": "sha256:app"}]'),
+]
+IMAGE_SELECTION = {
+    "missing": [IMAGE_INSPECT],
+    "always": [IMAGE_PULL, IMAGE_INSPECT],
+    "never": [],
+}
+CREATE_INVALID: dict[str, dict[str, object]] = {
+    "port": {"publish": [(80, 80, "tcp", "extra")]},
+    "signal": {"stop_signal": 999},
+}
+RUN_INVALID = {**CREATE_INVALID, "detach_with_stream": {"detach": True, "stream": True}}
+INVALID_LAUNCHES = [
+    pytest.param(entry, options, id=f"{entry}-{name}")
+    for entry, invalid in (
+        ("create", CREATE_INVALID),
+        ("container.create", CREATE_INVALID),
+        ("run", RUN_INVALID),
+        ("container.run", RUN_INVALID),
+    )
+    for name, options in invalid.items()
+]
+
+
+@pytest.mark.parametrize("gpu", [False, True], ids=["plain", "require-gpu"])
+@pytest.mark.parametrize("pull", ["missing", "always"])
+@pytest.mark.parametrize(("entry", "options"), INVALID_LAUNCHES)
+def test_invalid_options_launch_nothing(
+    entry: str, options: dict[str, object], pull: str, gpu: bool, tmp_path: Path
+) -> None:
+    client, log = make_fake_cli(tmp_path, PREFLIGHT_RULES)
+    gpu_options = {"gpus": "all", "require_gpu": True} if gpu else {}
+
+    with pytest.raises(ValueError):
+        attrgetter(entry)(client)("app", pull=pull, **gpu_options, **options)
+
+    assert calls(log) == []
+
+
+@pytest.mark.parametrize("pull", IMAGE_SELECTION)
+@pytest.mark.parametrize(
+    "entry", ["create", "container.create", "run", "container.run"]
+)
+def test_valid_launch_selects_the_image_after_the_gpu_probe(
+    entry: str, pull: str, tmp_path: Path
+) -> None:
+    client, log = make_fake_cli(tmp_path, PREFLIGHT_RULES)
+
+    attrgetter(entry)(client)(
+        "app",
+        pull=pull,
+        gpus="all",
+        require_gpu=True,
+        publish=iter([(8080, 80)]),
+        stop_signal=15,
+    )
+
+    final = [
+        *(["create"] if entry.endswith("create") else ["container", "run"]),
+        *["--gpus", "all", "-p", "8080:80"],
+        *(["--pull", "never"] if pull == "never" else []),
+        *["--stop-signal", "SIGTERM", "app"],
+    ]
+    assert calls(log) == [SYSTEM_INFO, *IMAGE_SELECTION[pull], final]
