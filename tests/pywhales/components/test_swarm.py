@@ -7,10 +7,11 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from pywhales import DockerClient
+from pywhales import DockerClient, InspectionPolicy, observation
 from pywhales.client_config import ClientConfig
 from pywhales.components.system.models import SwarmSpec
 from pywhales.exceptions import NotASwarmManager
+from tests.pywhales.components.argv_fakes import Rule, calls, make_fake_cli
 
 
 @pytest.fixture
@@ -65,6 +66,21 @@ def test_ca_reads_certificate_only_when_attached(
     ]
     if not detach:
         assert calls[1].args[0] == ["fake-docker", "prefix", "swarm", "ca"]
+
+
+def test_ca_without_options_returns_the_certificate_of_one_launch(
+    tmp_path: Path,
+) -> None:
+    client, log = make_fake_cli(tmp_path, [Rule(stdout="certificate\n")])
+    policy = InspectionPolicy(
+        max_references=1,
+        max_argv_bytes=4096,
+        max_response_bytes=4096,
+        max_total_launch_attempts=1,
+    )
+    with observation(policy):
+        assert client.swarm.ca() == "certificate"
+    assert calls(log) == [["swarm", "ca"]]
 
 
 @pytest.mark.parametrize("expiry,expected", [(None, []), (0, ["--cert-expiry", "0s"])])
