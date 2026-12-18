@@ -6,7 +6,8 @@ Streaming ownership cases instead start real Python children, not Docker builds.
 
 import json
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from operator import attrgetter
 from pathlib import Path
 from subprocess import CompletedProcess
 from typing import Literal, assert_never
@@ -335,6 +336,103 @@ def test_docker_output_returns_loaded_image(
     assert isinstance(result, Image)
     recovery = "sha256:built" if driver == "docker" else "output:first"
     assert commands.call_args.args[0][-3:] == ["image", "inspect", recovery]
+
+
+def _launch_words(client: DockerClient, commands: Mock) -> list[tuple[str, ...]]:
+    """Name each recorded launch by the two words after the client's global options."""
+    skip = len(client.client_config.docker_cmd)
+    return [tuple(entry.args[0][skip : skip + 2]) for entry in commands.call_args_list]
+
+
+@pytest.fixture(params=["build", "image.build"])
+def build_entrypoint(
+    request: pytest.FixtureRequest, client: DockerClient
+) -> Callable[..., object]:
+    """Return each public entrypoint that routes to `BuildxCLI.build()`."""
+    return attrgetter(request.param)(client)
+
+
+@pytest.mark.parametrize(
+    "tags", [(), ("app:one", "app:two")], ids=["untagged", "tagged"]
+)
+@pytest.mark.parametrize(
+    "driver", ["docker", "docker-container", "remote", "kubernetes", "custom"]
+)
+def test_explicit_loads_recover_by_driver_and_first_tag(
+    client: DockerClient,
+    commands: Mock,
+    mocker: MockerFixture,
+    build_entrypoint: Callable[..., object],
+    driver: str,
+    tags: tuple[str, ...],
+) -> None:
+    mocker.patch.object(
+        buildx.Builder, "driver", new_callable=PropertyMock, return_value=driver
+    )
+
+    result = build_entrypoint(".", load=True, tags=tags)
+
+    recovery = "sha256:built" if driver == "docker" else (tags[0] if tags else None)
+    launches = [entry.args[0] for entry in commands.call_args_list]
+    iidfile = ["--iidfile", launches[2][-2]] if driver == "docker" else []
+    assert launches[2] == [
+        *client.client_config.docker_cmd,
+        "buildx",
+        "build",
+        "--load",
+        *[argument for tag in tags for argument in ("--tag", tag)],
+        *iidfile,
+        ".",
+    ]
+    if iidfile:
+        assert not Path(iidfile[1]).exists()
+    assert _launch_words(client, commands) == [
+        ("buildx", "inspect"),
+        ("buildx", "ls"),
+        ("buildx", "build"),
+        *([("image", "inspect")] if recovery is not None else []),
+    ]
+    if recovery is None:
+        assert result is None
+    else:
+        assert isinstance(result, Image)
+        assert result.client_config is client.client_config
+        assert launches[-1][-3:] == ["image", "inspect", recovery]
+
+
+@pytest.mark.parametrize(
+    ("driver", "tags"),
+    [("docker", ()), ("kubernetes", ("app:one",)), ("remote", ())],
+)
+def test_failed_loads_propagate_without_recovery_or_retry(
+    client: DockerClient,
+    commands: Mock,
+    mocker: MockerFixture,
+    build_entrypoint: Callable[..., object],
+    driver: str,
+    tags: tuple[str, ...],
+) -> None:
+    mocker.patch.object(
+        buildx.Builder, "driver", new_callable=PropertyMock, return_value=driver
+    )
+    simulated: Callable[..., CompletedProcess[bytes]] = commands.side_effect
+
+    def execute(args: list[str], **kwargs: object) -> CompletedProcess[bytes]:
+        if "buildx" in args and args[args.index("buildx") + 1] == "build":
+            return CompletedProcess(args, 7, b"", b"build failed\n")
+        return simulated(args, **kwargs)
+
+    commands.side_effect = execute
+
+    with pytest.raises(DockerException) as raised:
+        build_entrypoint(".", load=True, tags=tags)
+
+    assert raised.value.return_code == 7
+    assert _launch_words(client, commands) == [
+        ("buildx", "inspect"),
+        ("buildx", "ls"),
+        ("buildx", "build"),
+    ]
 
 
 @pytest.mark.parametrize("call", ["check", "outline", "targets"])
