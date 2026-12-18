@@ -30,6 +30,7 @@ from pywhales.components.container.models import (
 from pywhales.components.top import ContainerTopResult, TopParseError
 from pywhales.exceptions import (
     DockerException,
+    DockerTimeout,
     NoSuchContainer,
     NoSuchImage,
     NoSuchNetwork,
@@ -2651,3 +2652,98 @@ def test_valid_launch_selects_the_image_after_the_gpu_probe(
         *["--stop-signal", "SIGTERM", "app"],
     ]
     assert calls(log) == [SYSTEM_INFO, *IMAGE_SELECTION[pull], final]
+
+
+LOOKUP_DRIVER = """\
+import json, sys, time
+from pathlib import Path
+
+log, outcome, pulled, *argv = sys.argv[1:]
+with open(log, "a") as output:
+    output.write(json.dumps({"argv": argv}) + "\\n")
+if argv[:2] == ["image", "inspect"]:
+    if outcome == "timeout":
+        time.sleep(30)
+    if outcome == "generic":
+        sys.exit("Cannot connect to the Docker daemon. Is the docker daemon running?")
+    if outcome == "miss" and not Path(pulled).exists():
+        sys.exit("Error response from daemon: No such image: app")
+    print('[{"Id": "sha256:app"}]')
+elif argv[:2] == ["image", "pull"]:
+    Path(pulled).write_text("pulled")
+elif argv[:2] == ["container", "inspect"]:
+    print('[{"Id": "container-id", "State": {"Running": false}, "HostConfig": {"AutoRemove": false}}]')
+else:
+    print("container-id")
+"""
+type Launch = Callable[[DockerClient, Path], object]
+MISSING_POLICY_LAUNCHES: dict[str, tuple[Launch, list[str]]] = {
+    "create": (lambda client, _: client.container.create("app"), ["create", "app"]),
+    "run": (lambda client, _: client.container.run("app"), ["container", "run", "app"]),
+    "copy_from": (
+        lambda client, tmp_path: client.image.copy_from("app", "/src", tmp_path),
+        ["create", "app"],
+    ),
+}
+MISSING_POLICY_SELECTION = {
+    "hit": [IMAGE_INSPECT],
+    "miss": [IMAGE_INSPECT, IMAGE_PULL, IMAGE_INSPECT],
+}
+
+
+def lookup_cli(tmp_path: Path, outcome: str) -> tuple[DockerClient, Path]:
+    script = tmp_path / "lookup_cli.py"
+    script.write_text(LOOKUP_DRIVER)
+    log = tmp_path / "calls.jsonl"
+    client = DockerClient(
+        client_call=[
+            sys.executable,
+            str(script),
+            str(log),
+            outcome,
+            str(tmp_path / "pulled"),
+        ],
+        default_timeout=1.0 if outcome == "timeout" else None,
+    )
+    return client, log
+
+
+@pytest.mark.parametrize("outcome", ["hit", "miss"])
+@pytest.mark.parametrize("entry", MISSING_POLICY_LAUNCHES)
+def test_missing_policy_pulls_once_only_after_a_confirmed_miss(
+    entry: str, outcome: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, log = lookup_cli(tmp_path, outcome)
+    launch, container_command = MISSING_POLICY_LAUNCHES[entry]
+    # Keep the cleanup snapshot fresh between the host_config and state reads.
+    monkeypatch.setattr("pywhales.client_config.CACHE_VALIDITY_PERIOD", 60.0)
+
+    launch(client, tmp_path)
+
+    expected = [*MISSING_POLICY_SELECTION[outcome], container_command]
+    if entry == "copy_from":
+        expected.extend(
+            [
+                ["container", "cp", "container-id:/src", str(tmp_path)],
+                ["container", "inspect", "container-id"],
+                ["container", "rm", "--volumes", "container-id"],
+            ]
+        )
+    assert calls(log) == expected
+
+
+@pytest.mark.parametrize(
+    ("outcome", "failure"), [("timeout", DockerTimeout), ("generic", DockerException)]
+)
+@pytest.mark.parametrize("entry", MISSING_POLICY_LAUNCHES)
+def test_unconfirmed_inspection_failure_stops_before_pull_and_container_commands(
+    entry: str, outcome: str, failure: type[DockerException], tmp_path: Path
+) -> None:
+    client, log = lookup_cli(tmp_path, outcome)
+    launch, _ = MISSING_POLICY_LAUNCHES[entry]
+
+    with pytest.raises(failure) as raised:
+        launch(client, tmp_path)
+
+    assert type(raised.value) is failure
+    assert calls(log) == [IMAGE_INSPECT]
