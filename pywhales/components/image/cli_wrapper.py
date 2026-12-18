@@ -2224,12 +2224,27 @@ class ImageCLI(DockerCLICaller):
             release_pins([source_image])
 
     def _pull_if_necessary(self, image: ValidImage) -> Image:
+        """Return a local image, pulling it only after inspection finds it absent.
+
+        Args:
+            image: An image handle, which exists by construction and is returned
+                unchanged, or a reference to inspect.
+
+        Returns:
+            The handle, the inspected local image, or the image pulled after a
+            confirmed `NoSuchImage`.
+
+        Raises:
+            DockerException: Inspection failed for any other reason, including a
+                `DockerTimeout` or an unreachable daemon, and propagates without
+                a pull; or the pull itself failed.
+        """
         if isinstance(image, Image):
             # A docker image object must exist in the daemon to be defined.
             return image
         try:
             return self.inspect(image)
-        except DockerException:
+        except NoSuchImage:
             if self.client_config.raw_diagnostics:
                 print(f"Unable to find image '{image}' locally")
             return self.pull(image)
