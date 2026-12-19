@@ -148,7 +148,7 @@ def test_manifest_annotations_when_json_is_nested() -> None:
 
     assert result.annotations == payload
     assert result.model_dump(by_alias=True)["mediaType"] == "future-media"
-    assert Manifest.model_fields["media_type"].is_required()
+    assert not Manifest.model_fields["media_type"].is_required()
     assert Manifest.model_fields["schema_version"].is_required()
 
 

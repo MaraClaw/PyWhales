@@ -36,7 +36,7 @@ class ImageVariantManifest(pydantic.BaseModel):
 class Manifest(pydantic.BaseModel):
     """Manifest or index snapshot, not a daemon-local image or pull operation."""
 
-    media_type: Annotated[str | None, pydantic.Field(alias="mediaType")]
+    media_type: Annotated[str | None, pydantic.Field(alias="mediaType")] = None
     schema_version: Annotated[int | None, pydantic.Field(alias="schemaVersion")]
     layers: list[ManifestLayer] | None = None
     manifests: list[ImageVariantManifest] | None = None

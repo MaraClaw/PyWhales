@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.5
+
+### Behavior Changes And Fixes
+
+- `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
+  manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
+  is `None` in that case instead of the call raising `ParsingError`. An explicit
+  value and the `mediaType` alias are unchanged, `schemaVersion` is still
+  required, nested descriptors parse as before, and a wrongly typed field still
+  raises `ParsingError` with the same safe and raw diagnostics. Nothing is
+  inferred or pulled.
+
 ## 1.4.4
 
 ### Behavior Changes And Fixes

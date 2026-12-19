@@ -126,7 +126,7 @@ This guide also applies to `imagetools/`; paths below are relative to this direc
   `annotations` must be a mapping. Sources already exist in the registry.
 - `dry_run=True` parses the proposed manifest into `Manifest`; normal create returns `None`.
 - `imagetools/models.py` supports a manifest's `config`/`layers` and an index's `manifests` variants,
-  with explicit `mediaType` and `schemaVersion` aliases.
+  with explicit `mediaType` and `schemaVersion` aliases. An omitted top-level `mediaType` parses as `None` (nothing is inferred or pulled); `schemaVersion` stays required.
 
 ## Related tests
 
@@ -140,6 +140,6 @@ This guide also applies to `imagetools/`; paths below are relative to this direc
   `tests/pywhales/test_bulk_reload.py` and `test_bulk_reload_bounded.py`.
 - `tests/pywhales/test_buildx_modern_types.py`, `test_command_deadline_types.py`, and `test_type_contracts.py`:
   static return-type and deadline contracts, including dynamic flags and aliases.
-- Under `tests/pywhales/components/buildx/`: `imagetools/test_contracts.py` (mocked create defaults),
+- Under `tests/pywhales/components/buildx/`: `imagetools/test_contracts.py` (fake-CLI create defaults and manifests without a top-level `mediaType`),
   `imagetools/test_models.py` (manifest fixtures), and the integration files `test_buildx_cli_wrapper.py`
   and `imagetools/test_imagetools_cli_wrapper.py`. Global-client builder switches and pruning follow `tests/AGENTS.md`.
