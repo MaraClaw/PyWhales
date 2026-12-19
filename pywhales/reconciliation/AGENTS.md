@@ -78,7 +78,7 @@
 
 - `tests/pywhales/test_reconciliation.py` and `test_reconciliation_store.py`: controller flows, ownership, CAS, leases,
   and injected-clock renewal (`Clock` lives in `test_reconciliation.py`); no sleeps.
-- `tests/pywhales/test_reconciliation_recovery.py`: store faults, lease expiry, admission, no-replay recovery, renewal
+- `tests/pywhales/test_reconciliation_recovery.py`, `test_reconciliation_admission.py` and `test_reconciliation_leases.py` (`FaultStore` lives in `reconciliation_fakes.py`): store faults, lease expiry, admission, no-replay recovery, renewal
   outages and takeover after an observer stops renewing.
 - `tests/pywhales/test_reconciliation_ownership.py`: 64-character bounds round-trip through storage labels.
 - `test_reconciliation.py::test_real_cli_completion_failure_is_journaled_as_a_closed_reason` guards completion failure projection without raw payloads.

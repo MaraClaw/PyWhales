@@ -225,6 +225,8 @@ uv run --offline --locked pytest tests/pywhales/test_fleet_contract.py \
   tests/pywhales/test_fleet_report.py tests/pywhales/test_fleet_cli.py \
   tests/pywhales/test_fleet_invariants.py tests/pywhales/test_fleet_harness.py \
   tests/pywhales/test_fleet_harness_cli.py \
+  tests/pywhales/test_fleet_harness_cli_errors.py \
+  tests/pywhales/test_fleet_harness_cli_scheduled.py \
   tests/pywhales/test_docker_overhead_benchmark.py \
   tests/pywhales/test_client_config.py tests/pywhales/test_docker_client.py \
   -m 'not docker' -q

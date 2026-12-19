@@ -117,7 +117,7 @@
 ## Matching Tests
 
 Paths below are relative to the repository root.
-- `tests/pywhales/components/test_container.py`: mocked top, batch inspection, cleanup races,
+- `tests/pywhales/components/test_container.py` and the `test_container_{batch_inspect,batch_reload,cleanup,run,logs,state,wait_exec,attach_prune,pull,pull_existence,hydration,pins,observed_hydration,observed_launches,launch_policy}.py` modules split from it (`observed_fakes.py` holds the recording-launch helpers): mocked top, batch inspection, cleanup races,
   eager-log decoding cleanup, streaming-log ownership, and fake-CLI hydrated listings, pin release and cleanup refresh; also contains live component tests.
 - `tests/pywhales/components/test_container_cli29.py`, `test_checkpoint.py` and `test_container_removed_options.py`: Docker 29
   option argv, `port()` parsing, sized inspect pins, checkpoint commands and removed keywords, all with the recording fake CLI.

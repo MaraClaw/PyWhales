@@ -35,7 +35,7 @@ Registry imagetools has a separate contract in [the Buildx guide](../buildx/AGEN
 ## Regression References And Selection
 
 Paths are relative to `tests/pywhales/`; [the test guide](../../../tests/AGENTS.md) owns shared fixture cautions.
-- `test_inventory.py`: `test_strict_manifest_inspect_binds_the_reference_as_the_name`,
+- `test_inventory_manifests.py`: `test_strict_manifest_inspect_binds_the_reference_as_the_name`,
   `test_public_manifest_inspect_stays_lenient`, malformed responses, insecure forwarding and detached duplicates.
 - `test_inventory_cli.py`: one launch per reference, handle-only insecure flags, later-group failure
   preserving original caches, and distinct-handle bulk publication through a fake local Python CLI.

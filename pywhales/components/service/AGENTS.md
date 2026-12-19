@@ -69,7 +69,7 @@ Paths are relative to `tests/pywhales/`; read [test-selection hazards](../../../
 - `components/test_task_logs.py`: task logs argv, ownership, validation and deadline against the fake CLI.
 - `test_service_cli29_types.py` and `test_task_logs_types.py`: static `ty` contracts, not pytest execution.
 - `test_service_rollout_types.py`: static `ty` contracts, not pytest execution.
-- `components/test_service.py`: mocked inspect/cleanup/log cases and fake-CLI hydrated listings (`hydration_fakes.py`) mixed with real Swarm operations.
+- `components/test_service.py` and the `test_service_{cleanup,cli,hydration,hydration_failures,logs,observed_listings,pins}.py` modules split from it: mocked inspect/cleanup/log cases and fake-CLI hydrated listings (`hydration_fakes.py`) mixed with real Swarm operations.
 - `components/test_deadline_forwarding.py`: service budget forwarding, scale preflight and validation order.
 - `components/test_service_rollout_live.py` needs `PYWHALES_LIVE_SERVICE_ROLLOUT=1` and an explicitly
   selected disposable manager; it creates/removes a service. Never use it as a workstation smoke test.

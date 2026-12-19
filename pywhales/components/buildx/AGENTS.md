@@ -136,10 +136,10 @@ This guide also applies to `imagetools/`; paths below are relative to this direc
   their static contracts.
 - Deadlines, daemon-free: `tests/pywhales/components/test_deadline_forwarding.py` mocks launches (for example
   `test_build_inspections_are_unbudgeted_and_iidfile_is_cleaned`); sibling `test_command_deadlines.py` uses a local CLI.
-- Strict listing, all mocked: `test_builder_*` in `tests/pywhales/test_inventory.py`, plus builder cases in
-  `tests/pywhales/test_bulk_reload.py` and `test_bulk_reload_bounded.py`.
+- Strict listing, all mocked: `test_builder_*` in `tests/pywhales/test_inventory_builders.py`, plus builder cases in
+  `tests/pywhales/test_bulk_reload.py` and `test_bulk_reload_listings.py`.
 - `tests/pywhales/test_buildx_modern_types.py`, `test_command_deadline_types.py`, and `test_type_contracts.py`:
   static return-type and deadline contracts, including dynamic flags and aliases.
-- Under `tests/pywhales/components/buildx/`: `imagetools/test_contracts.py` (fake-CLI create defaults and manifests without a top-level `mediaType`),
+- Under `tests/pywhales/components/buildx/`: `imagetools/test_contracts.py`, `test_contracts_media_type.py` and `test_contracts_operands.py` (fake-CLI create defaults, manifests without a top-level `mediaType`, and operands refused before launch),
   `imagetools/test_models.py` (manifest fixtures), and the integration files `test_buildx_cli_wrapper.py`
   and `imagetools/test_imagetools_cli_wrapper.py`. Global-client builder switches and pruning follow `tests/AGENTS.md`.
