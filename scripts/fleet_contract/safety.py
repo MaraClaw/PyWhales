@@ -1,5 +1,6 @@
 """Operator-supplied criteria and authorization records without authority checks."""
 
+import fractions
 from typing import Literal, Self
 
 from pydantic import model_validator
@@ -58,6 +59,25 @@ class Budgets(Contract):
     early_stop_unknown_count: PositiveCount
     cleanup_timeout_seconds: Positive
 
+    def _polls_fit_window(self) -> bool:
+        """Return whether every stable observation fits the stability window.
+
+        The product stays in float arithmetic while the count converts to a float. A
+        count beyond float range is compared exactly, so a tiny interval can still
+        fit and no count raises.
+        """
+        try:
+            return (
+                self.polling_interval_seconds * self.stable_observations
+                <= self.stability_window_seconds
+            )
+        except OverflowError:
+            return fractions.Fraction(
+                self.polling_interval_seconds
+            ) * self.stable_observations <= fractions.Fraction(
+                self.stability_window_seconds
+            )
+
     @model_validator(mode="after")
     def coherent(self) -> Self:
         """Reject contradictory polling, stop durations and duplicate criteria."""
@@ -65,8 +85,7 @@ class Budgets(Contract):
             len({budget.boundary for budget in self.latency}) != len(self.latency)
             or len({budget.resource for budget in self.resources})
             != len(self.resources)
-            or self.polling_interval_seconds * self.stable_observations
-            > self.stability_window_seconds
+            or not self._polls_fit_window()
             or self.sustained_duration_seconds > self.early_stop_duration_seconds
             or self.stability_window_seconds > self.sustained_duration_seconds
             or self.early_stop_error_fraction < self.maximum_error_fraction

@@ -99,6 +99,15 @@
   to equal `submitted` and each sample's number to match its position, so a
   missing, repeated or reordered ID is rejected. Both commands return the
   existing sanitized rejection with exit status 2.
+- A fleet manifest with an enormous `stable_observations` no longer escapes
+  validation as a traceback. A JSON integer such as `2**1024` raised
+  `OverflowError` in the polling-interval check. The check keeps its float
+  arithmetic while the count converts to a float and compares exactly beyond
+  that, so no count limit is imposed, a window that fits exactly is still
+  accepted and an impossible one is rejected through the existing budget
+  validation. `scripts.fleet_contract` and `scripts.fleet_harness` print their
+  existing machine-readable error and exit with status 2 without echoing input
+  values.
 
 ## 1.4.4
 

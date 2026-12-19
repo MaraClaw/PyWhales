@@ -29,6 +29,8 @@ This guide maps edits; `../AGENTS.md` covers the surrounding contributor tooling
   `common.check_decisions` and the unresolved-runnable rejection in `manifest.py`.
 - Keep `results.py` input consistency distinct from `assessment.py` and `report.py` judgments.
   A schema-valid, complete, passing report still has `qualification="unqualified"`.
+- `Budgets` checks poll interval times stable observations against the stability window in float arithmetic, and compares exactly only when the count can't convert to a float.
+  Keep no count limit and no leaked `OverflowError`: interval and window decide which counts fit, so a tiny interval can fit a count beyond float range.
 - `safe_errors` may expose only fixed codes, schema-known field names, and numeric indices.
   Don't echo unknown keys, input values, paths, validator context, or Pydantic messages.
 - Successful normalized output retains supplied data. Keep credentials and private endpoints
@@ -43,7 +45,7 @@ Tests live under `tests/pywhales/`, relative to the repository root:
 
 | Test | Contract |
 | --- | --- |
-| `test_fleet_contract.py` | Strict parsing, decisions, unsafe-input rejection before external contact |
+| `test_fleet_contract.py` | Strict parsing, decisions, unsafe-input rejection before external contact, polling-window arithmetic |
 | `test_fleet_invariants.py` | Cross-field and cross-group contradictions |
 | `test_fleet_report.py` | Complete/incomplete evidence and all-outcome assessment |
 | `test_fleet_cli.py` | Actual CLI with Docker absent from `PATH`, closed errors, unqualified reports |

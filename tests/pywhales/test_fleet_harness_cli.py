@@ -428,6 +428,44 @@ def test_decision_cli_when_submission_numbers_are_malformed_rejects_without_laun
     assert json.loads(output.stderr) == {
         "errors": [{"code": "invalid", "path": f"$.comparison.{route}"}]
     }
+
+
+@pytest.mark.parametrize("command", ["run", "export"])
+def test_cli_when_stable_observations_overflow_float_rejects_before_any_call(
+    command: str, tmp_path: Path
+) -> None:
+    # Given a runnable manifest whose stability count is the decimal value of 2**1024.
+    raw = json.loads((FIXTURES / "manifest.json").read_text())
+    raw["budgets"]["stable_observations"] = 2**1024
+    declaration = tmp_path / "secret-manifest.json"
+    declaration.write_text(json.dumps(raw))
+    report_path = tmp_path / "report.json"
+    report_path.write_text(run(manifest(), plan()).model_dump_json())
+    recipe = FIXTURES / "plan.json" if command == "run" else report_path
+
+    # When the actual command loads it with Docker absent from PATH.
+    output = invoke(
+        [command, "--manifest", str(declaration), "--input", str(recipe)], tmp_path
+    )
+
+    # Then the fixed budget error replaces the arithmetic one, before any provider call.
+    assert output.returncode == 2
+    assert json.loads(output.stderr) == {
+        "errors": [{"code": "invalid", "path": "$.budgets"}]
+    }
+    if command == "run":
+        assert json.loads(output.stdout) == {
+            "provider_calls": 0,
+            "connections": 0,
+            "status": "rejected",
+            "simulation": True,
+        }
+    else:
+        assert output.stdout == ""
+    assert "secret" not in output.stderr
+    assert str(2**1024) not in output.stdout + output.stderr
+
+
 def scheduled_inputs(tmp_path: Path) -> tuple[Path, Path]:
     """Write a fictional overlapping manifest and plan for the actual CLI."""
     declaration, recipe = tmp_path / "manifest.json", tmp_path / "plan.json"
