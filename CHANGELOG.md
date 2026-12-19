@@ -74,6 +74,16 @@
   neither the journal nor an adapter. An owner for another endpoint still raises
   `IdentityConflict` first. Each pass still activates a fresh request, rechecks
   the lease after waiting and marks the outcome unknown before mutation.
+- `PressureGate.check()` now runs one at a time per gate. The provider sample,
+  clock reading, assessment and latch update happen under one lock, so a stale
+  decision can't overwrite a newer low-space reading when threads share a gate.
+  A reading between the thresholds keeps pressure latched until recovery, and a
+  provider or clock error leaves the latch as it was. `call()` still holds no
+  lock while it creates the request, waits in the queue or runs the operation,
+  so a call that queued before the latch was set fails its post-grant check while
+  pressure stays latched, and counts as failed work, not queue saturation. The
+  provider and clock run inside the lock and must not call the gate. The latch
+  lives in memory only, reserves no capacity and doesn't survive a restart.
 - `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
   manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
   is `None` in that case instead of the call raising `ParsingError`. An explicit

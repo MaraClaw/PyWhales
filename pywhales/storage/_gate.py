@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from threading import Lock
 from typing import override
 
 from pywhales.admission import AdmissionRequest
@@ -28,10 +29,13 @@ class StoragePressureRejected(Exception):
 
 
 class PressureGate:
-    """Application-owned pressure latch; callers serialize its use externally.
+    """Application-owned pressure latch shared by every thread that uses the gate.
 
-    This is not a quota reservation or atomic fence. Provider, clock and deferred
-    request factory are trusted operator inputs for the same selected endpoint.
+    Each `check` runs alone, so concurrent callers see one latch and a stale
+    decision cannot overwrite a newer low reading. The latch lives in memory for the
+    life of the gate. This is not a quota reservation or atomic fence. Provider,
+    clock and deferred request factory are trusted operator inputs for the same
+    selected endpoint.
     """
 
     def __init__(
@@ -45,15 +49,24 @@ class PressureGate:
         self.provider = provider
         self.clock = clock
         self._latched = False
+        self._lock = Lock()
 
     def check(self) -> PressureDecision:
-        """Observe once and preserve pressure until fresh recovery evidence."""
-        sample = self.provider.read()
-        decision = assess_pressure(
-            self.policy, sample, PressureContext(self.clock(), self._latched)
-        )
-        self._latched = decision.latched
-        return decision
+        """Observe once and preserve pressure until fresh recovery evidence.
+
+        The provider sample, clock reading, assessment and latch update happen
+        under this gate's lock, so checks on one gate run one at a time while
+        separate gates stay independent. The provider and clock run inside that
+        lock: keep them short and never call back into the gate from them. If either
+        raises, or assessment does, the latch is left as it was.
+        """
+        with self._lock:
+            sample = self.provider.read()
+            decision = assess_pressure(
+                self.policy, sample, PressureContext(self.clock(), self._latched)
+            )
+            self._latched = decision.latched
+            return decision
 
     def call[T](
         self,
@@ -62,9 +75,12 @@ class PressureGate:
     ) -> T:
         """Check before creating admission, then again after the permit is granted.
 
-        On rejection the SDK operation never starts. A post-grant rejection is
-        counted by AdmissionOwner as failed work, not queue saturation. No active
-        operation cancellation, mutation rollback or deletion is provided.
+        No gate lock is held while the request is created, while it waits in the
+        queue or while the operation runs, so other threads keep checking and a
+        queued call sees pressure that latched meanwhile. On rejection the SDK
+        operation never starts. A post-grant rejection is counted by AdmissionOwner
+        as failed work, not queue saturation. No active operation cancellation,
+        mutation rollback or deletion is provided.
         """
         self._require_ready()
 
