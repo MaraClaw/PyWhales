@@ -400,7 +400,8 @@ possibly-changing discovery.
 `capture_service(client, service_id, *, policy, timeout, cancel=None, approved_node_ids=None)`
 returns a `ServiceTarget`, or a typed `Failure`/`Deadline`/`Cancelled`
 outcome. It records the service's version, its job iteration for job modes, and
-a fingerprint of its desired task template and mode at that instant. Replicated
+a fingerprint of its desired generation at that instant: a job's mode and task
+template, or every other service's complete `Spec`. Replicated
 services need an explicit nonnegative replica count; Global services need
 `approved_node_ids`, a nonempty tuple of distinct node IDs, at capture time,
 since there's no automatic discovery of "eligible" nodes. Supplying
@@ -416,9 +417,12 @@ service/task data fails closed.
 `ServiceTarget`, a `StackTarget(services=(...))`, a `NodeTarget`, a `ComposeTarget`, or a
 `ContainerTarget` and returns `Success`, `Failure`, `Deadline`, or `Cancelled`. For ordinary
 (Replicated and Global) Swarm targets, only current desired-running tasks count;
-a changed service `Version` or template fingerprint returns `superseded`;
-`paused`/`failed`/rollback `UpdateStatus` states are terminal `update_failed`
-failures. Jobs follow their own rules, described next. Snapshot collection isn't
+a changed desired service `Spec` returns `superseded`, while a `Version` bump
+that only reports rollout progress doesn't; `paused`/`failed`/rollback
+`UpdateStatus` states are terminal `update_failed`
+failures, except that a rollback restores the previous `Spec` as the desired one,
+so waiting on the update that was rolled back ends as `superseded`. Jobs follow
+their own rules, described next. Snapshot collection isn't
 an atomic Swarm transaction, so a final generation recheck reduces, but can't
 remove, races from concurrent changes. A successful result proves the captured
 task-generation conditions, not application health or readiness.

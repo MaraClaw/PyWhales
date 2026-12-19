@@ -4,6 +4,23 @@
 
 ### Behavior Changes And Fixes
 
+- Waiting on a Swarm service or stack no longer ends as `superseded` when the
+  manager only advances `Version.Index` to record rollout progress. Replicated
+  and Global targets fenced that revision, so each status update, even a
+  completed, paused or failed one, ended the wait with `superseded` instead of
+  letting it succeed, stay pending or return `update_failed`. They now
+  fingerprint the complete desired service `Spec`, unknown fields included, so a
+  change to labels, update configuration, endpoint settings or any other field
+  outside the task template is `superseded` too, in each polling cycle and in
+  the final recheck, for single services and stacks. An omitted `Runtime` and
+  `Runtime: "container"` are still equivalent and nothing else is normalized.
+  `ServiceTarget.version` still records the revision seen at capture but is
+  never compared, and the waiter never recaptures the desired state. Because
+  only observed specs are compared, an update that rewrites the same values
+  can't be told apart from no update. A rollback restores the previous spec as the
+  desired one, so waiting on the update that was rolled back is `superseded`, as
+  before. Job targets keep their mode and task template fingerprint and the job
+  iteration fence.
 - `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
   manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
   is `None` in that case instead of the call raising `ParsingError`. An explicit

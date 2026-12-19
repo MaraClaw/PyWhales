@@ -52,7 +52,9 @@ class JobStatus(BaseModel):
 
 
 class Spec(BaseModel):
-    model_config = ConfigDict(strict=True)
+    """The desired service spec: Mode and TaskTemplate by name, all else kept raw."""
+
+    model_config = ConfigDict(strict=True, extra="allow")
     mode: dict[str, JsonValue] = Field(alias="Mode")
     template: dict[str, JsonValue] = Field(alias="TaskTemplate")
 
@@ -215,17 +217,36 @@ def canonical(value: dict[str, JsonValue], *, template: bool = False) -> str:
     )
 
 
+_JOB_MODES = frozenset({"ReplicatedJob", "GlobalJob"})
+
+
 def fingerprint(service: ServiceWire) -> str:
-    """Fingerprint the complete mode and normalized task template."""
-    template = canonical(service.spec.template, template=True)
+    """Fingerprint the desired generation, never the manager's revision or status.
+
+    A job covers its mode and normalized task template. Any other service covers its
+    complete spec, unknown fields included, so a change outside the task template is
+    a new generation too. Omitting the default container runtime is the only
+    normalization.
+    """
+    spec = service.spec
+    rest = spec.model_extra if _JOB_MODES.isdisjoint(spec.mode) else None
     generation = canonical(
-        {"Mode": service.spec.mode, "TaskTemplate": loads_compat(template)}
+        {
+            **(rest or {}),
+            "Mode": spec.mode,
+            "TaskTemplate": loads_compat(canonical(spec.template, template=True)),
+        }
     )
     return hashlib.sha256(generation.encode()).hexdigest()
 
 
 def same_generation(target: ServiceTarget, service: ServiceWire) -> bool:
-    """Compare the generation fence appropriate to the captured mode."""
+    """Compare the generation fence appropriate to the captured mode.
+
+    The revision takes no part: the manager also advances it to report rollout
+    status. Only another fingerprint or, for a job, another iteration is a new
+    generation, so a rewrite to identical values can't be told apart.
+    """
     if fingerprint(service) != target.fingerprint:
         return False
     if target.mode in {"replicated_job", "global_job"}:
@@ -233,7 +254,7 @@ def same_generation(target: ServiceTarget, service: ServiceWire) -> bool:
             service.job_status is not None
             and service.job_status.iteration.index == target.job_iteration
         )
-    return service.version.index == target.version
+    return True
 
 
 def inspect_service(config: ClientConfig, service_id: str) -> ServiceWire:
