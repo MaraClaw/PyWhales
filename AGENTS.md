@@ -51,7 +51,7 @@ Bounded observation sits on top of the command groups:
 | `pywhales/_stream_buffer.py` | Thread-safe output buffering and byte accounting |
 | `pywhales/_environment.py` | Effective child environments and safe container `envs` forwarding |
 | `pywhales/telemetry/` | Admission decision, launch, completion and refusal records plus the bounded exporter; no child guide, covered by `pywhales/AGENTS.md` |
-| `pywhales/convergence/` | Swarm service/node, Compose, and standalone container convergence: `_wait.py` entry points, `_service.py`, `_node.py`, `_compose.py`, `_container.py`, `_wire.py`, `_types.py` |
+| `pywhales/convergence/` | Swarm service/node, Compose, and standalone container convergence: `_capture.py`, `_capture_groups.py` and `_wait.py` entry points, `_service.py`, `_node.py`, `_compose.py`, `_container.py`, `_groups.py`, the wire and inspect path (`_wire.py`, `_inspect.py`, `_chunks.py`, `_walk.py`, `_generation.py`), `_types.py` |
 | `pywhales/admission/` | Application-owned synchronous admission: class limits, saturation policy, queueing, admitted streams |
 | `pywhales/profiles/` | Application create policy, including startup health-interval approval: `plan_create` builds a plan, `create_from_plan` applies it |
 | `pywhales/reconciliation/` | Desired-state controller, operation journal, adapters; only an in-memory store ships |
