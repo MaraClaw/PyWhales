@@ -58,25 +58,17 @@ from pywhales.reconciliation import (
     StoreConflict,
     StoreUnavailable,
 )
-from tests.pywhales.test_convergence import (
+from tests.pywhales.convergence_fakes import capture, service, task
+from tests.pywhales.convergence_fakes import fake_cli as fake_cli
+from tests.pywhales.convergence_fakes import policy as policy
+from tests.pywhales.convergence_fakes import store as store_cli
+from tests.pywhales.convergence_group_fakes import (
     A,
     B,
-    capture,
     compose_target,
     container,
-    service,
     snapshot,
     store_compose,
-    task,
-)
-from tests.pywhales.test_convergence import (
-    fake_cli as fake_cli,
-)
-from tests.pywhales.test_convergence import (
-    policy as policy,
-)
-from tests.pywhales.test_convergence import (
-    store as store_cli,
 )
 
 
