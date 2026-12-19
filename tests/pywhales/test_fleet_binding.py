@@ -18,7 +18,7 @@ from tests.pywhales.test_fleet_harness import (
     overlap_plan,
     plan,
 )
-from tests.pywhales.test_transport_experiment import semantics
+from tests.pywhales.transport_fakes import semantics
 
 
 def test_binding_uses_canonical_json_for_completed_and_rejected_runs() -> None:

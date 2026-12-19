@@ -35,7 +35,7 @@ from tests.pywhales.test_fleet_harness import (
     receipts,
     schedule,
 )
-from tests.pywhales.test_transport_experiment import semantics
+from tests.pywhales.transport_fakes import semantics
 
 POLICY = {
     "queue_lease_seconds": 1.0,

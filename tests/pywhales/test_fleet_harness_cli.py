@@ -23,7 +23,7 @@ from tests.pywhales.test_fleet_harness import (
     overlapped,
     plan,
 )
-from tests.pywhales.test_transport_experiment import Population, malformed, semantics
+from tests.pywhales.transport_fakes import Population, malformed, semantics
 
 
 def invoke(arguments: list[str], tmp_path: Path) -> subprocess.CompletedProcess[str]:
