@@ -2723,11 +2723,18 @@ def test_copy_from_and_to_directory(ctr_client: DockerClient, tmp_path: Path) ->
     assert (tmp_path / "some_path" / "dodo.txt").read_text() == "Hello world!"
 
 
-def test_prune(ctr_client: DockerClient) -> None:
-    ctr_client.pull("busybox")
-    ctr_client.image.prune(all=True)
-    with pytest.raises(DockerException):
-        ctr_client.image.inspect("busybox")
+def test_prune(ctr_client: DockerClient, tmp_path: Path) -> None:
+    # Prune a private image: a shared one like busybox may still be referenced
+    # by containers or images that earlier tests left behind, and prune skips it.
+    label = random_name()
+    tag = random_name()
+    (tmp_path / "marker.txt").write_text("prune me")
+    (tmp_path / "Dockerfile").write_text("FROM scratch\nCOPY marker.txt /marker.txt\n")
+    ctr_client.build(tmp_path, tags=tag, labels={"pywhales.prune": label}, load=True)
+    assert ctr_client.image.exists(tag)
+
+    ctr_client.image.prune(all=True, filters=[("label", f"pywhales.prune={label}")])
+    assert not ctr_client.image.exists(tag)
 
 
 def test_remove_nothing(ctr_client: DockerClient) -> None:
