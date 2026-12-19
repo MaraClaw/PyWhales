@@ -91,6 +91,14 @@
   required, nested descriptors parse as before, and a wrongly typed field still
   raises `ParsingError` with the same safe and raw diagnostics. Nothing is
   inferred or pulled.
+- Offline fleet report validation no longer scales with the claimed `submitted`
+  count. `RunReport` compared the queue-wait samples with
+  `range(1, submitted + 1)`, so a tiny report claiming `sys.maxsize + 1`
+  submissions raised `OverflowError` in `export` and `decide`, and a smaller
+  count could exhaust memory. It now requires the number of queue-wait samples
+  to equal `submitted` and each sample's number to match its position, so a
+  missing, repeated or reordered ID is rejected. Both commands return the
+  existing sanitized rejection with exit status 2.
 
 ## 1.4.4
 

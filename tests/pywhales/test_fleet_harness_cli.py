@@ -23,7 +23,7 @@ from tests.pywhales.test_fleet_harness import (
     overlapped,
     plan,
 )
-from tests.pywhales.test_transport_experiment import semantics
+from tests.pywhales.test_transport_experiment import Population, malformed, semantics
 
 
 def invoke(arguments: list[str], tmp_path: Path) -> subprocess.CompletedProcess[str]:
@@ -374,6 +374,60 @@ def test_decision_cli_when_imported_report_is_incoherent_rejects_without_launche
     }
 
 
+@pytest.mark.parametrize("defect", ["count", "gap", "repeated", "reordered"])
+def test_export_cli_when_submission_numbers_are_malformed_rejects_safely(
+    defect: Population, tmp_path: Path
+) -> None:
+    # Given a tiny report claiming a count beyond any range, or with malformed numbers.
+    raw = json.loads(run(manifest(), plan()).model_dump_json())
+    malformed(raw, defect)
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(raw))
+
+    # When the actual export command imports it.
+    output = invoke(
+        [
+            "export",
+            "--manifest",
+            str(FIXTURES / "manifest.json"),
+            "--input",
+            str(report_path),
+        ],
+        tmp_path,
+    )
+
+    # Then nothing is exported and one fixed error names no field.
+    assert output.returncode == 2 and output.stdout == ""
+    assert json.loads(output.stderr) == {"errors": [{"code": "invalid", "path": "$"}]}
+
+
+@pytest.mark.parametrize("route", ["cli", "candidate"])
+@pytest.mark.parametrize("defect", ["count", "gap", "repeated", "reordered"])
+def test_decision_cli_when_submission_numbers_are_malformed_rejects_without_launches(
+    route: str, defect: Population, tmp_path: Path
+) -> None:
+    # Given a matched comparison whose one route carries a malformed population.
+    result = run(manifest(), plan())
+    comparison = Comparison(
+        cli=result,
+        candidate=result,
+        cli_contract=semantics(),
+        candidate_contract=semantics(),
+    )
+    raw = json.loads(Experiment(comparison=comparison).model_dump_json())
+    malformed(raw["comparison"][route], defect)
+    path = tmp_path / "malformed.json"
+    path.write_text(json.dumps(raw))
+
+    # When the actual decide command loads it.
+    output = invoke(["decide", "--input", str(path)], tmp_path)
+
+    # Then validation rejects it before any decision, naming only that route.
+    assert output.returncode == 2
+    assert json.loads(output.stdout)["candidate_launches"] == 0
+    assert json.loads(output.stderr) == {
+        "errors": [{"code": "invalid", "path": f"$.comparison.{route}"}]
+    }
 def scheduled_inputs(tmp_path: Path) -> tuple[Path, Path]:
     """Write a fictional overlapping manifest and plan for the actual CLI."""
     declaration, recipe = tmp_path / "manifest.json", tmp_path / "plan.json"

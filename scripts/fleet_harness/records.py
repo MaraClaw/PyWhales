@@ -252,11 +252,20 @@ class RunReport(Contract):
 
     @model_validator(mode="after")
     def coherent_outcomes(self) -> Self:
-        """Reject imported populations that contradict their terminal samples."""
+        """Reject imported populations that contradict their terminal samples.
+
+        Work is bounded by the samples supplied: the claimed count is compared with
+        them, never expanded into a sequence.
+        """
         queued = [sample for sample in self.samples if sample.boundary == "queue_wait"]
-        if [sample.submission for sample in queued] != list(
-            range(1, self.submitted + 1)
-        ) or self.outcomes != terminal_outcomes(self.samples):
+        if (
+            len(queued) != self.submitted
+            or any(
+                sample.submission != number
+                for number, sample in enumerate(queued, start=1)
+            )
+            or self.outcomes != terminal_outcomes(self.samples)
+        ):
             raise PydanticCustomError("outcome_population", "outcome_population")
         submissions = {sample.submission: sample for sample in queued}
         for sample in self.samples:

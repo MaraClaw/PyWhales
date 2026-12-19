@@ -3,7 +3,8 @@
 import json
 import socket
 import subprocess
-from typing import Literal, assert_never
+import sys
+from typing import Any, Literal, assert_never
 from unittest.mock import patch
 
 import pytest
@@ -47,6 +48,35 @@ def semantics() -> Semantics:
         ambiguous_mutation="unknown_no_retry_no_rollback",
         confidentiality="no_credentials_argv_or_payloads",
     )
+
+
+type Population = Literal["count", "gap", "repeated", "reordered"]
+
+
+def malformed(raw: dict[str, Any], defect: Population) -> None:
+    """Break the claimed count or the submission numbers of a three-submission report.
+
+    Renumbered samples keep agreeing with the rest of their submission, so only the
+    ordered-number check can notice. The count exceeds every `range` length.
+    """
+    samples = raw["samples"]
+    match defect:
+        case "count":
+            raw["submitted"] = sys.maxsize + 1
+        case "gap":
+            for sample in samples:
+                if sample["submission"] == 3:
+                    sample["submission"] = 4
+        case "repeated":
+            for sample in samples:
+                if sample["submission"] == 2:
+                    sample.update(submission=1, scenario="lifecycle")
+        case "reordered":
+            for sample in samples:
+                if sample["submission"] in (1, 2):
+                    sample["submission"] = 3 - sample["submission"]
+        case unreachable:
+            assert_never(unreachable)
 
 
 def test_no_go_when_baseline_is_absent_contacts_nothing() -> None:
@@ -338,3 +368,50 @@ def test_experiment_rejects_when_imported_scheduled_report_is_tampered() -> None
     assert [(error["loc"], error["type"]) for error in caught.value.errors()] == [
         (("comparison", "candidate", "schedule"), "schedule_peaks")
     ]
+
+
+@pytest.mark.parametrize("route", ["cli", "candidate"])
+@pytest.mark.parametrize("defect", ["count", "gap", "repeated", "reordered"])
+def test_experiment_rejects_when_imported_submission_numbers_are_malformed(
+    route: str, defect: Population
+) -> None:
+    # Given a tiny comparison whose one route claims a count beyond any range or
+    # carries a missing, repeated or reordered submission number.
+    result = run(manifest(), plan())
+    comparison = Comparison(
+        cli=result,
+        candidate=result,
+        cli_contract=semantics(),
+        candidate_contract=semantics(),
+    )
+    raw = json.loads(Experiment(comparison=comparison).model_dump_json())
+    malformed(raw["comparison"][route], defect)
+
+    # When the serialized experiment is imported.
+    with pytest.raises(ValidationError) as caught:
+        Experiment.model_validate_json(json.dumps(raw))
+
+    # Then validation rejects only that route with the fixed population code.
+    assert [(error["loc"], error["type"]) for error in caught.value.errors()] == [
+        (("comparison", route), "outcome_population")
+    ]
+
+
+def test_experiment_imports_when_both_reports_have_no_submissions() -> None:
+    # Given two reports of a run that never started, so their population is empty.
+    empty = run(manifest(), plan().model_copy(update={"opt_in": False}))
+    comparison = Comparison(
+        cli=empty,
+        candidate=empty,
+        cli_contract=semantics(),
+        candidate_contract=semantics(),
+    )
+
+    # When the serialized experiment is imported.
+    imported = Experiment.model_validate_json(
+        Experiment(comparison=comparison).model_dump_json()
+    )
+
+    # Then zero submissions stay a coherent population.
+    assert empty.submitted == 0 and not empty.samples
+    assert imported.comparison == comparison
