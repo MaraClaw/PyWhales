@@ -5,13 +5,14 @@ from contextlib import AbstractContextManager
 from pywhales._observation import ObservationState, check_observation
 from pywhales.client_config import ClientConfig
 from pywhales.convergence._compose import (
-    _INTERRUPTIONS,
+    INTERRUPTIONS,
     Selection,
-    _outcome,
-    _restarts,
     evaluate_groups,
+    outcome,
+    restarts,
     wait_groups,
 )
+from pywhales.convergence._inspect import resolve_container
 from pywhales.convergence._types import (
     Cancelled,
     ContainerTarget,
@@ -20,12 +21,8 @@ from pywhales.convergence._types import (
     Failure,
     Outcome,
 )
-from pywhales.convergence._wire import (
-    ContainerWire,
-    StandaloneContainerWire,
-    inspect_standalones,
-    resolve_container,
-)
+from pywhales.convergence._walk import inspect_standalones
+from pywhales.convergence._wire import ContainerWire, StandaloneContainerWire
 from pywhales.exceptions import NoSuchContainer
 
 
@@ -48,7 +45,7 @@ def capture_selected(
                 if reference in selection.completion:
                     completed.append(member.id)
                 elif selection.max_restarts is not None:
-                    _restarts(member)
+                    restarts(member)
             return ContainerTarget(
                 client_config=config,
                 container_ids=tuple(ids),
@@ -58,8 +55,8 @@ def capture_selected(
                 fail_on_unhealthy=selection.fail_on_unhealthy,
                 fail_on_restart_budget=selection.fail_on_restart_budget,
             )
-    except _INTERRUPTIONS as error:
-        return _outcome(error, None)
+    except INTERRUPTIONS as error:
+        return outcome(error, None)
 
 
 def check_containers(target: ContainerTarget) -> DeadlineDetail | Failure:

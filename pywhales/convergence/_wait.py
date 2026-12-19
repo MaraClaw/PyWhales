@@ -10,15 +10,17 @@ from pydantic import ValidationError
 
 from pywhales._observation import check_observation, observation
 from pywhales.client_config import ClientNotFoundError, ParsingError
+from pywhales.convergence._chunks import size_hints
 from pywhales.convergence._compose import (
     Selection,
     capture_project,
-    pause_on_signal,
     validate_selection,
     wait_compose,
-    wakes_on_cancel,
 )
 from pywhales.convergence._container import capture_selected, wait_containers
+from pywhales.convergence._generation import same_generation, target_from_wire
+from pywhales.convergence._groups import pause_on_signal, wakes_on_cancel
+from pywhales.convergence._inspect import inspect_service
 from pywhales.convergence._node import capture_selected as capture_selected_nodes
 from pywhales.convergence._node import wait_nodes
 from pywhales.convergence._service import (
@@ -40,14 +42,8 @@ from pywhales.convergence._types import (
     StackTarget,
     Success,
 )
-from pywhales.convergence._wire import (
-    ServiceWire,
-    inspect_service,
-    inspect_services,
-    same_generation,
-    size_hints,
-    target_from_wire,
-)
+from pywhales.convergence._walk import inspect_services
+from pywhales.convergence._wire import ServiceWire
 from pywhales.docker_client import DockerClient
 from pywhales.exceptions import (
     DockerException,

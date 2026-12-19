@@ -13,7 +13,8 @@ import orjson
 import pytest
 from pydantic import JsonValue
 
-from pywhales.convergence._wire import ServiceWire, canonical, fingerprint
+from pywhales.convergence._generation import canonical, fingerprint
+from pywhales.convergence._wire import ServiceWire
 from pywhales.reconciliation import DesiredDescription, InputReference, SecretReference
 from pywhales.reconciliation._intent import ResourceClass
 

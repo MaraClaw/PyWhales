@@ -3,7 +3,7 @@
 from contextlib import AbstractContextManager
 
 from pywhales._observation import ObservationState
-from pywhales.convergence._compose import _INTERRUPTIONS, _outcome, wait_groups
+from pywhales.convergence._compose import INTERRUPTIONS, outcome, wait_groups
 from pywhales.convergence._types import (
     Cancelled,
     Deadline,
@@ -12,7 +12,8 @@ from pywhales.convergence._types import (
     NodeTarget,
     Outcome,
 )
-from pywhales.convergence._wire import NodeMissing, NodeWire, inspect_nodes
+from pywhales.convergence._walk import inspect_nodes
+from pywhales.convergence._wire import NodeMissing, NodeWire
 
 
 def _leader_valid(target: NodeTarget, node: NodeWire) -> bool:
@@ -37,8 +38,8 @@ def capture_selected(
             return target
     except NodeMissing as error:
         return Failure(reason="observation", cause=error.cause)
-    except _INTERRUPTIONS as error:
-        return _outcome(error, None)
+    except INTERRUPTIONS as error:
+        return outcome(error, None)
 
 
 def check_nodes(target: NodeTarget) -> DeadlineDetail | Failure:

@@ -2406,7 +2406,7 @@ def test_compose_cancel_is_noticed_within_sleep_slices(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
 
     store_compose(tmp_path, snapshot(container(A, health="starting")))
     target = compose_target(fake_cli, policy)
@@ -2418,7 +2418,7 @@ def test_compose_cancel_is_noticed_within_sleep_slices(
         cancel.set()
 
     clock = SimpleNamespace(monotonic=time.monotonic, sleep=sleep)
-    monkeypatch.setattr(compose_module, "time", clock)
+    monkeypatch.setattr(groups_module, "time", clock)
     result = wait(target, policy=policy, timeout=30, poll_interval=20, cancel=cancel)
     assert result == Cancelled()
     assert slices == [0.05]
@@ -2439,7 +2439,7 @@ class PauseWaits:
 @pytest.fixture
 def pause_waits(monkeypatch: pytest.MonkeyPatch) -> PauseWaits:
     """Record each wake-event wait of a signalled pause; blocked is set when one starts."""
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
 
     record = PauseWaits()
 
@@ -2454,14 +2454,14 @@ def pause_waits(monkeypatch: pytest.MonkeyPatch) -> PauseWaits:
             record.now += timeout
             return self.is_set()
 
-    monkeypatch.setattr(compose_module, "Event", Recording)
+    monkeypatch.setattr(groups_module, "Event", Recording)
     return record
 
 
 def use_virtual_clock(monkeypatch: pytest.MonkeyPatch, record: PauseWaits) -> None:
     """Run the convergence modules on a clock that only pauses and sleeps advance."""
     import pywhales._observation as observation_module
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     import pywhales.convergence._wait as wait_module
 
     def monotonic() -> float:
@@ -2475,7 +2475,7 @@ def use_virtual_clock(monkeypatch: pytest.MonkeyPatch, record: PauseWaits) -> No
 
     clock = SimpleNamespace(monotonic=monotonic, sleep=sleep)
     record.virtual = True
-    for module in (compose_module, observation_module, wait_module):
+    for module in (groups_module, observation_module, wait_module):
         monkeypatch.setattr(module, "time", clock)
 
 
@@ -2534,7 +2534,7 @@ def test_a_plain_event_in_scope_keeps_the_timer_slices(
     pause_waits: PauseWaits,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
 
     target = pending_target("compose", fake_cli, policy, tmp_path)
     plain = Event()
@@ -2545,7 +2545,7 @@ def test_a_plain_event_in_scope_keeps_the_timer_slices(
         plain.set()
 
     clock = SimpleNamespace(monotonic=time.monotonic, sleep=sleep)
-    monkeypatch.setattr(compose_module, "time", clock)
+    monkeypatch.setattr(groups_module, "time", clock)
     results: list[Outcome] = []
     with pytest.raises(ObservationCancelled), observation(policy, cancel=plain):
         results.append(
@@ -2567,14 +2567,14 @@ def test_pause_without_a_token_keeps_the_timer_slices(
     pause_waits: PauseWaits,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
 
     use_virtual_clock(monkeypatch, pause_waits)
     with observation(policy) as state:
-        compose_module._pause(state, 0.2)
+        groups_module._pause(state, 0.2)
     assert pause_waits.timeouts == []
     assert len(pause_waits.slept) >= 4
-    assert max(pause_waits.slept) <= compose_module.SLEEP_SLICE
+    assert max(pause_waits.slept) <= groups_module.SLEEP_SLICE
     assert sum(pause_waits.slept) == pytest.approx(0.2)
 
 
@@ -2646,7 +2646,7 @@ def test_signalled_compose_pause_honors_an_earlier_enclosing_deadline(
 def test_signalled_pause_keeps_a_huge_wait_under_the_os_limit(
     policy: InspectionPolicy, pause_waits: PauseWaits
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
 
     token = CancelToken()
     raised: list[type[Exception]] = []
@@ -2654,7 +2654,7 @@ def test_signalled_pause_keeps_a_huge_wait_under_the_os_limit(
     def pause() -> None:
         try:
             with observation(policy, cancel=token) as state:
-                compose_module._pause(state, 1e300)
+                groups_module._pause(state, 1e300)
         except (ObservationCancelled, OverflowError) as error:
             raised.append(type(error))
 
@@ -2729,12 +2729,12 @@ def test_compose_every_launch_runs_under_the_observation_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._wire as wire_module
+    import pywhales.convergence._inspect as inspect_module
     from pywhales._observation import get_observation
 
     cancel = Event()
     scoped: list[bool] = []
-    launch = wire_module.run
+    launch = inspect_module.run
 
     def spy(args: Sequence[object]) -> str:
         state = get_observation()
@@ -2746,7 +2746,7 @@ def test_compose_every_launch_runs_under_the_observation_scope(
         )
         return launch(args)
 
-    monkeypatch.setattr(wire_module, "run", spy)
+    monkeypatch.setattr(inspect_module, "run", spy)
     store_compose(tmp_path, snapshot(container(A)))
     captured = capture_compose(
         fake_cli, ("web",), policy=policy, timeout=5, cancel=cancel
@@ -3325,7 +3325,7 @@ def test_standalone_deadline_counts_health_restart_and_unfinished(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     db = standalone(A, restarts=2)
@@ -3340,7 +3340,7 @@ def test_standalone_deadline_counts_health_restart_and_unfinished(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     assert wait(target, policy=policy, timeout=5, poll_interval=1) == Deadline(
         DeadlineDetail(
             2,
@@ -3372,7 +3372,7 @@ def test_standalone_final_pass_must_stay_ready(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     ready = standalone(A, health="healthy")
@@ -3384,7 +3384,7 @@ def test_standalone_final_pass_must_stay_ready(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     assert wait(target, policy=policy, timeout=5, poll_interval=1) == Deadline(
         DeadlineDetail(1, unhealthy_containers=1)
     )
@@ -3408,8 +3408,8 @@ def test_standalone_deadline_discards_partial_later_cycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
     import pywhales.convergence._container as container_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.client_config import ClientConfig
     from pywhales.convergence._wire import StandaloneContainerWire
     from pywhales.exceptions import ObservationTimeout
@@ -3435,7 +3435,7 @@ def test_standalone_deadline_discards_partial_later_cycle(
     monkeypatch.setattr(
         container_module, "inspect_standalones", expire_during_second_cycle
     )
-    monkeypatch.setattr(compose_module, "_pause", lambda state, interval: None)
+    monkeypatch.setattr(groups_module, "_pause", lambda state, interval: None)
     assert wait(target, policy=policy, timeout=5, poll_interval=1) == Deadline(
         DeadlineDetail(2, unhealthy_containers=1)
     )
@@ -3549,7 +3549,7 @@ def test_fail_on_exit_preserves_restart_blockers(
     kind: str,
     blocker: str,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     member = container(
@@ -3580,7 +3580,7 @@ def test_fail_on_exit_preserves_restart_blockers(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     result = wait(target, policy=policy, timeout=5, poll_interval=1)
     assert result == Deadline(
         DeadlineDetail(
@@ -3810,7 +3810,7 @@ def test_unhealthy_policy_eligibility_and_defaults(
     enabled: bool,
     expected: Outcome,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     member = container(
@@ -3863,7 +3863,7 @@ def test_unhealthy_policy_eligibility_and_defaults(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     assert wait(target, policy=policy, timeout=5, poll_interval=1) == expected
 
 
@@ -4100,7 +4100,7 @@ def test_restart_budget_blocker_is_unchanged_without_the_failure_flag(
     kind: str,
     status: str,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     member = container(A, status=status, restarts=2)
@@ -4124,7 +4124,7 @@ def test_restart_budget_blocker_is_unchanged_without_the_failure_flag(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     assert wait(target, policy=policy, timeout=5, poll_interval=1) == Deadline(
         DeadlineDetail(
             1,
@@ -4390,7 +4390,7 @@ def test_nodes_leader_mismatch_is_bounded_aggregate(
     monkeypatch: pytest.MonkeyPatch,
     leaders: tuple[bool | None, bool],
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     first, second = node("node-a", manager=True), node("node-b", manager=True)
@@ -4417,7 +4417,7 @@ def test_nodes_leader_mismatch_is_bounded_aggregate(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     result = wait(target, policy=policy, timeout=5, poll_interval=1)
     assert result == Deadline(DeadlineDetail(3, leader_mismatch_managers=2))
     assert "node-a" not in repr(result) and "node-b" not in repr(result)
@@ -4469,7 +4469,7 @@ def test_nodes_missing_or_demoted_manager_remains_pending_with_leadership(
     monkeypatch: pytest.MonkeyPatch,
     missing: bool,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     manager = node("node-a", manager=True)
@@ -4492,7 +4492,7 @@ def test_nodes_missing_or_demoted_manager_remains_pending_with_leadership(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     assert wait(target, policy=policy, timeout=5, poll_interval=1) == Deadline(
         DeadlineDetail(
             1,
@@ -4509,7 +4509,7 @@ def test_nodes_leader_loss_on_confirming_pass_blocks_success(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     leader, follower = node("node-a", manager=True), node("node-a", manager=True)
@@ -4528,7 +4528,7 @@ def test_nodes_leader_loss_on_confirming_pass_blocks_success(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     assert wait(target, policy=policy, timeout=5, poll_interval=1) == Deadline(
         DeadlineDetail(1, leader_mismatch_managers=1)
     )
@@ -4544,7 +4544,7 @@ def test_nodes_blockers_are_bounded_counts_without_identity(
     monkeypatch: pytest.MonkeyPatch,
     blocker: str,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     manager, worker = node("node-a", manager=True), node("node-b")
@@ -4565,7 +4565,7 @@ def test_nodes_blockers_are_bounded_counts_without_identity(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     result = wait(target, policy=policy, timeout=5, poll_interval=1)
     assert result == Deadline(
         DeadlineDetail(
@@ -4655,7 +4655,7 @@ def test_nodes_confirming_pass_regression_replaces_candidate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     ready, down = node("node-a"), node("node-a")
@@ -4667,7 +4667,7 @@ def test_nodes_confirming_pass_regression_replaces_candidate(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
     assert wait(target, policy=policy, timeout=5, poll_interval=1) == Deadline(
         DeadlineDetail(1, non_ready_nodes=1)
     )
@@ -4686,7 +4686,7 @@ def test_nodes_hung_child_is_reaped_and_partial_cycle_not_published(
     require_leader: bool,
 ) -> None:
     import pywhales._bounded_capture as capture_module
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales.exceptions import ObservationTimeout
 
     manager, worker = node("node-a", manager=True), node("node-b")
@@ -4725,7 +4725,7 @@ def test_nodes_hung_child_is_reaped_and_partial_cycle_not_published(
         original_check(state)
 
     monkeypatch.setattr(capture_module, "check_observation", check)
-    monkeypatch.setattr(compose_module, "_pause", lambda state, interval: None)
+    monkeypatch.setattr(groups_module, "_pause", lambda state, interval: None)
     results: list[Outcome] = []
     worker_thread = Thread(
         target=lambda: results.append(
@@ -5377,7 +5377,7 @@ def test_only_a_response_overflow_lowers_the_chunk_size(
     reason: str | None,
     lowers: bool,
 ) -> None:
-    import pywhales.convergence._wire as wire_module
+    import pywhales.convergence._inspect as inspect_module
     from pywhales.exceptions import ObservationLimitError
 
     ids = many(3)
@@ -5390,7 +5390,7 @@ def test_only_a_response_overflow_lowers_the_chunk_size(
         else ObservationLimitError(reason, 1, 2)
     )
     batches: list[Sequence[object]] = []
-    launch = wire_module.run
+    launch = inspect_module.run
 
     def spy_run(args: Sequence[object]) -> str:
         operands = (
@@ -5402,7 +5402,7 @@ def test_only_a_response_overflow_lowers_the_chunk_size(
                 raise failure
         return launch(args)
 
-    monkeypatch.setattr(wire_module, "run", spy_run)
+    monkeypatch.setattr(inspect_module, "run", spy_run)
     assert wait(target, policy=size_three, timeout=5, poll_interval=0.01) == Success()
     assert len(batches) == (1 if lowers else 2)
 
@@ -5817,12 +5817,13 @@ def test_every_chunk_launch_is_preceded_by_an_observation_checkpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._wire as wire_module
+    import pywhales.convergence._inspect as inspect_module
+    import pywhales.convergence._walk as walk_module
 
     store_compose(tmp_path, container_set(many(5)))
     target = compose_target(fake_cli, batched(policy, 2))
     events: list[str] = []
-    launch, check = wire_module.run, wire_module.check_observation
+    launch, check = inspect_module.run, walk_module.check_observation
 
     def spy_run(args: Sequence[object]) -> str:
         events.append("inspect" if "--type" in args else "other")
@@ -5832,8 +5833,8 @@ def test_every_chunk_launch_is_preceded_by_an_observation_checkpoint(
         events.append("check")
         check()
 
-    monkeypatch.setattr(wire_module, "run", spy_run)
-    monkeypatch.setattr(wire_module, "check_observation", spy_check)
+    monkeypatch.setattr(inspect_module, "run", spy_run)
+    monkeypatch.setattr(walk_module, "check_observation", spy_check)
     result = wait(target, policy=batched(policy, 2), timeout=5, poll_interval=0.01)
     assert result == Success()
     inspections = [index for index, event in enumerate(events) if event == "inspect"]
@@ -6431,7 +6432,8 @@ def test_node_and_service_chunks_are_preceded_by_an_observation_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
-    import pywhales.convergence._wire as wire_module
+    import pywhales.convergence._inspect as inspect_module
+    import pywhales.convergence._walk as walk_module
 
     size_two = batched(policy, 2)
     target: NodeTarget | StackTarget
@@ -6450,7 +6452,7 @@ def test_node_and_service_chunks_are_preceded_by_an_observation_checkpoint(
         )
         target, expected = stack_of(fake_cli, policy, names), 4
     events: list[str] = []
-    launch, check = wire_module.run, wire_module.check_observation
+    launch, check = inspect_module.run, walk_module.check_observation
 
     def spy_run(args: Sequence[object]) -> str:
         pair = "inspect" in args and ("node" in args or "service" in args)
@@ -6461,8 +6463,8 @@ def test_node_and_service_chunks_are_preceded_by_an_observation_checkpoint(
         events.append("check")
         check()
 
-    monkeypatch.setattr(wire_module, "run", spy_run)
-    monkeypatch.setattr(wire_module, "check_observation", spy_check)
+    monkeypatch.setattr(inspect_module, "run", spy_run)
+    monkeypatch.setattr(walk_module, "check_observation", spy_check)
     assert wait(target, policy=size_two, timeout=5, poll_interval=0.01) == Success()
     inspections = [index for index, event in enumerate(events) if event == "inspect"]
     assert len(inspections) == expected

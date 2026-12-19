@@ -763,7 +763,7 @@ def test_real_cli_unhealthy_failure_clears_deadline_without_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales._observation import ObservationState
     from pywhales.exceptions import ObservationTimeout
 
@@ -776,7 +776,7 @@ def test_real_cli_unhealthy_failure_clears_deadline_without_replay(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
 
     class CLIEndpoint(Endpoint):
         @override
