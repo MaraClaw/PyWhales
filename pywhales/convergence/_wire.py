@@ -1,9 +1,11 @@
 """Preserve complete wire templates while validating required observation fields."""
 
 import hashlib
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from itertools import groupby
 from typing import Literal
 
@@ -23,7 +25,7 @@ from pywhales._environment import (
 )
 from pywhales._execution_policy import get_execution_policy
 from pywhales._json import dumps_compat, loads_compat
-from pywhales._launch_limits import LaunchMeasurement, LaunchPlanner
+from pywhales._launch_limits import LaunchPlanner
 from pywhales._observation import check_observation, get_observation
 from pywhales.client_config import ClientConfig, ParsingError
 from pywhales.convergence._types import Failure, ServiceTarget
@@ -390,6 +392,42 @@ _STANDALONES = _Kind(
 _SERVICES = _Kind(("service", "inspect"), ServiceWire, "ID", inspect_service)
 _NODES = _Kind(("node", "inspect"), NodeWire, "ID", inspect_node)
 
+_hints: ContextVar[dict[tuple[int, tuple[str, ...]], int] | None] = ContextVar(
+    "size_hints", default=None
+)
+
+
+@contextmanager
+def size_hints() -> Generator[None]:
+    """Remember, for one wait, which chunk sizes already overflowed a response.
+
+    While entered, a multi-ID inspect chunk whose reply exceeds the per-response
+    limit halves the largest chunk that later chunks of the same walk and every
+    later walk may hold, down to single probes. A hint belongs to one inspect
+    command and one client configuration object, so other kinds and clients keep
+    their own. Only that size is kept, never an ID or a reply, and it is forgotten
+    on exit, so nothing carries over to another wait. Outside the scope nothing is
+    remembered and chunks keep the policy's ``max_references``.
+    """
+    token = _hints.set({})
+    try:
+        yield
+    finally:
+        _hints.reset(token)
+
+
+def _chunk_limit(config: ClientConfig, command: tuple[str, ...], limit: int) -> int:
+    """Return the most IDs a chunk may hold: ``limit``, or less after an overflow."""
+    hints = _hints.get()
+    return limit if hints is None else hints.get((id(config), command), limit)
+
+
+def _note_overflow(config: ClientConfig, command: tuple[str, ...], size: int) -> None:
+    """Halve the chunk size that overflowed a response, when a wait is remembering."""
+    hints = _hints.get()
+    if hints is not None:
+        hints[(id(config), command)] = size // 2
+
 
 def _batch_items[Wire: BaseModel](
     config: ClientConfig, kind: _Kind[Wire], chunk: Sequence[str]
@@ -425,13 +463,20 @@ def _batch_prefix[Wire: BaseModel](
     The launch uses the planned ``environment`` when one is given. A failed launch
     or reply yields nothing. A malformed item ends the iteration before itself, so
     earlier items are still delivered and the caller re-probes the rest singly.
-    Cancellation and deadline propagate; they would recur on re-probe.
+    A reply over the per-response limit also halves the chunk size that later chunks
+    of this wait may hold, see ``size_hints``; aggregate budgets and every other
+    failure leave it alone. Cancellation and deadline propagate; they would recur
+    on re-probe.
     """
     try:
         with _frozen(config, environment):
             items = _batch_items(config, kind, chunk)
     except ObservationCancelled, ObservationTimeout:
         raise
+    except ObservationLimitError as error:
+        if error.reason == "response":
+            _note_overflow(config, kind.command, len(chunk))
+        return
     except Exception:
         return
     for item in items:
@@ -460,53 +505,20 @@ def _frozen(
     return frozen_environment_scope(config, environment)
 
 
-def _fitting(
-    measurement: LaunchMeasurement, identities: Sequence[str], size: int
-) -> Iterator[slice]:
-    """Yield consecutive runs of at most ``size`` IDs, each as long as fits.
-
-    A run of two or more IDs passes ``measurement``, so its launch is never refused
-    for argv or native size. An ID that cannot launch even alone becomes a run of
-    its own, so its single probe refuses it exactly as a single-ID walk would,
-    refusal telemetry included. Runs are measured only as they are requested.
-
-    Args:
-        measurement: Launch prefix and environment that every run is measured with.
-        identities: IDs to cover, in launch order.
-        size: Largest run; at least two.
-
-    Yields:
-        Slices of ``identities`` that cover it in order.
-    """
-    start = 0
-    while start < len(identities):
-        offset = start
-        try:
-            for part in measurement.chunks(identities[offset:], size):
-                start = offset + part.stop
-                yield slice(offset + part.start, start)
-        except ObservationLimitError, UnicodeEncodeError:
-            pass
-        else:
-            return
-        # chunks() refuses identities[start] alone only after yielding every run
-        # before it; give it a run of its own and plan the rest afresh.
-        yield slice(start, start + 1)
-        start += 1
-
-
 def _plan(
-    config: ClientConfig, command: Sequence[str], identities: Sequence[str]
+    config: ClientConfig, command: tuple[str, ...], identities: Sequence[str]
 ) -> tuple[Mapping[str, str] | None, Iterator[slice]]:
     """Plan a walk's chunks and the environment that each of its launches uses.
 
-    Outside an observation, or with fewer than two IDs or a ``max_references``
-    below two, every chunk holds one ID and nothing is frozen. Otherwise the launch
-    environment is resolved once, as ``run`` resolves it, and chunks are the
-    longest runs of at most ``max_references`` IDs whose launch with that
-    environment fits ``max_argv_bytes`` and the native limits. If the command or
-    environment cannot be resolved, every chunk holds one ID again, so each probe
-    raises that failure itself, as in a single-ID walk.
+    Outside an observation, or with fewer than two IDs or a chunk limit below two,
+    every chunk holds one ID and nothing is frozen. That limit is ``max_references``,
+    or less once this wait has seen a chunk overflow the response limit, see
+    ``size_hints``. Otherwise the launch environment is resolved once, as ``run``
+    resolves it, and chunks are the longest runs of at most that limit, read again
+    before each chunk, whose launch with that environment fits ``max_argv_bytes``
+    and the native limits. If the command or environment cannot be resolved, every
+    chunk holds one ID again, so each probe raises that failure itself, as in a
+    single-ID walk.
 
     Args:
         config: Client settings for every launch in the walk.
@@ -519,7 +531,10 @@ def _plan(
     """
     singles = (slice(index, index + 1) for index in range(len(identities)))
     state = get_observation()
-    if state is None or state.policy.max_references < 2 or len(identities) < 2:
+    if state is None or len(identities) < 2:
+        return None, singles
+    ceiling = partial(_chunk_limit, config, command, state.policy.max_references)
+    if ceiling() < 2:
         return None, singles
     try:
         docker_cmd = config.docker_cmd
@@ -533,7 +548,7 @@ def _plan(
         # Every single probe meets this failure again and raises it in walk order.
         return None, singles
     measurement = LaunchPlanner(state.policy).measure(prefix, environment)
-    return environment, _fitting(measurement, identities, state.policy.max_references)
+    return environment, measurement.fitting(identities, ceiling)
 
 
 def _inspect_many[Wire: BaseModel](
@@ -542,8 +557,9 @@ def _inspect_many[Wire: BaseModel](
     """Inspect exact IDs in planned chunks, yielding wires in request order.
 
     A chunk is one multi-ID launch preceded by an observation checkpoint. Under an
-    observation it holds at most the active policy's ``max_references`` IDs and is
-    as long as fits ``max_argv_bytes`` and the native limits, measured with the
+    observation it holds at most the active policy's ``max_references`` IDs, fewer
+    once ``size_hints`` has seen a chunk overflow the response limit, and is as
+    long as fits ``max_argv_bytes`` and the native limits, measured with the
     environment resolved once for the walk and frozen around each of its launches.
     An ID that cannot launch even alone is probed singly, so it is refused exactly
     as in a single-ID walk. Outside an observation every chunk holds one ID. The

@@ -45,6 +45,7 @@ from pywhales.convergence._wire import (
     inspect_service,
     inspect_services,
     same_generation,
+    size_hints,
     target_from_wire,
 )
 from pywhales.docker_client import DockerClient
@@ -313,6 +314,10 @@ def wait(
     a listed task that can never count again is inspected only once, and a task the
     daemon reports not found when probed alone is skipped for that cycle.
 
+    Within one call, once a multi-ID inspection's reply exceeds the per-response
+    limit, later inspections of that kind through the same client plan chunks of
+    half as many IDs, down to single probes; nothing carries over to another call.
+
     Args:
         target: Captured service generation, explicitly fixed stack membership, or
             Compose services, standalone containers, or Swarm nodes. Nodes must be
@@ -350,17 +355,26 @@ def wait(
     _positive(poll_interval)
     deadline = time.monotonic() + timeout
     if isinstance(target, ComposeTarget):
-        return wait_compose(
-            target, observation(policy, deadline=deadline, cancel=cancel), poll_interval
-        )
+        with size_hints():
+            return wait_compose(
+                target,
+                observation(policy, deadline=deadline, cancel=cancel),
+                poll_interval,
+            )
     if isinstance(target, ContainerTarget):
-        return wait_containers(
-            target, observation(policy, deadline=deadline, cancel=cancel), poll_interval
-        )
+        with size_hints():
+            return wait_containers(
+                target,
+                observation(policy, deadline=deadline, cancel=cancel),
+                poll_interval,
+            )
     if isinstance(target, NodeTarget):
-        return wait_nodes(
-            target, observation(policy, deadline=deadline, cancel=cancel), poll_interval
-        )
+        with size_hints():
+            return wait_nodes(
+                target,
+                observation(policy, deadline=deadline, cancel=cancel),
+                poll_interval,
+            )
     targets = (target,) if isinstance(target, ServiceTarget) else target.services
     current: str | None = None
     last_complete: DeadlineDetail | None = None
@@ -368,6 +382,7 @@ def wait(
         with (
             observation(policy, deadline=deadline, cancel=cancel) as state,
             task_history(),
+            size_hints(),
         ):
             batched = state.policy.max_references > 1
             while True:

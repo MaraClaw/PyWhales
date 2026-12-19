@@ -32,6 +32,16 @@
   member that disappears never relists, and a listing that still names the ID, a
   second missing container, a failed batch, a malformed reply and every other
   error behave as before.
+- `wait()` no longer repeats a multi-ID `inspect` batch that already exceeded
+  the per-response limit (`ObservationLimitError` with reason `response`).
+  Within one wait, later chunks of that inspection kind for the same client hold
+  half as many IDs, down to single probes, for Compose projects, standalone
+  containers, nodes, Swarm tasks and stack service rechecks. Reference, argv and
+  native limits still apply, aggregate budget exhaustion and unrelated failures
+  never change the size, a failed batch still falls back to ordered single
+  probes with the same first failure, and every launch attempt and byte read is
+  still counted. The size is kept only for that call, so the next `wait()`
+  starts fresh.
 - `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
   manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
   is `None` in that case instead of the call raising `ParsingError`. An explicit

@@ -345,3 +345,22 @@ def test_planner_reads_native_limits_once_per_planning_call() -> None:
         ]
         LaunchPlanner(policy(100000)).measure(["cmd"], {}).check()
     assert sysconf.call_count == 4
+
+
+def test_fitting_reads_the_ceiling_before_every_run() -> None:
+    measurement = LaunchPlanner(policy(12)).measure(["cmd"], {})
+    references = [str(index) for index in range(7)]
+    ceilings = iter([3, 2, 1, 1])
+
+    runs = list(measurement.fitting(references, lambda: next(ceilings)))
+
+    assert runs == [slice(0, 3), slice(3, 5), slice(5, 6), slice(6, 7)]
+
+
+def test_fitting_gives_an_argument_that_cannot_launch_alone_a_run_of_its_own() -> None:
+    measurement = LaunchPlanner(policy(12)).measure(["cmd"], {})
+    references = ["0", "1", "x" * 20, "3", "4"]
+
+    runs = list(measurement.fitting(references, lambda: 4))
+
+    assert runs == [slice(0, 2), slice(2, 3), slice(3, 5)]

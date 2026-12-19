@@ -768,7 +768,10 @@ same client configuration object, and the ready-time recheck is a fresh batch.
 Failed or malformed batches fall back to ordered single-ID probes; cancellation
 and scope deadline expiry stop immediately. This preserves failure reasons,
 causes, node removal as `superseded`, and earlier-task precedence, but a failed
-batch costs one extra launch attempt. Scalar `capture_service` and standalone
+batch costs one extra launch attempt. Within one `wait()`, once a multi-ID reply
+exceeds the per-response limit, later chunks of that inspection kind and client
+halve, down to single probes, so later polls skip the shape that overflowed;
+nothing carries over to another wait. Scalar `capture_service` and standalone
 name/prefix resolution stay single-call.
 The confirming all-clear pass still runs in full, and interrupted cycles publish
 no partial detail. Size response and launch budgets for the selected resources;

@@ -92,7 +92,12 @@ affected services, not nodes or tasks: `missing_ready_nodes`,
 Replicated services. The detail contains no node IDs or templates and describes
 the latest complete observation cycle, not necessarily the state at expiry.
 
-The policy limits each CLI invocation; task inspections use one reference at a time.
+The policy limits each CLI invocation. Inside an observation, inspections batch up
+to `max_references` IDs per launch and fall back to ordered single probes when a
+batch fails. Within one `wait()`, once a multi-ID reply exceeds the per-response
+limit, later chunks of that inspection kind and client hold half as many IDs, down
+to single probes, so later polls skip the shape that overflowed. The size is not
+kept after the wait returns.
 Capture and wait each start their own positive finite monotonic timeout. Cancellation
 or deadline terminates and reaps an owned local CLI child; cleanup can outlast the
 deadline and does not cancel remote daemon work. No mutation is retried or rolled

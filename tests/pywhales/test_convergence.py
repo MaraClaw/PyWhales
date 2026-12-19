@@ -5226,6 +5226,11 @@ def test_compose_batch_failures_match_single_probes_in_listing_order(
         assert shapes[0][0] in {"malformed", "observation"}
 
 
+def reply_size(*wires: dict[str, Any]) -> int:
+    """Return the bytes the fake CLI prints for one inspect reply, newline included."""
+    return len(json.dumps(list(wires))) + 1
+
+
 def test_compose_response_over_the_limit_falls_back_to_single_probes(
     fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path
 ) -> None:
@@ -5233,12 +5238,266 @@ def test_compose_response_over_the_limit_falls_back_to_single_probes(
     store_compose(tmp_path, container_set(ids))
     target = compose_target(fake_cli, policy)
     (tmp_path / "calls").unlink()
-    one = len(json.dumps([container(ids[0])])) + 1
-    tight = batched(policy, 3, max_response_bytes=one + 40)
+    tight = batched(policy, 3, max_response_bytes=reply_size(container(ids[0])) + 40)
     assert wait(target, policy=tight, timeout=5, poll_interval=0.01) == Success()
-    assert launches(tmp_path, CONTAINER)[:4] == [
-        [*CONTAINER, *ids],
-        *([*CONTAINER, identity] for identity in ids),
+    singles = [[*CONTAINER, identity] for identity in ids]
+    assert launches(tmp_path, CONTAINER) == [[*CONTAINER, *ids], *singles, *singles]
+
+
+@pytest.mark.parametrize("ending", ["success", "failure"])
+def test_overflowed_batch_is_probed_again_only_by_the_next_wait(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path, ending: str
+) -> None:
+    ids = many(3)
+    failing = ending == "failure"
+    scripted = container_set(ids)
+    if failing:
+        scripted["containers"][ids[1]]["State"]["Status"] = "exited"
+    store_compose(tmp_path, scripted)
+    target = capture_compose(
+        fake_cli, ("web",), fail_on_exit=failing, policy=policy, timeout=5
+    )
+    assert isinstance(target, ComposeTarget)
+    tight = batched(policy, 3, max_response_bytes=reply_size(container(ids[0])) + 40)
+    singles = [[*CONTAINER, identity] for identity in ids]
+    expected = [[*CONTAINER, *ids], *singles, *([] if failing else singles)]
+    for _ in range(2):
+        (tmp_path / "calls").unlink()
+        result = wait(target, policy=tight, timeout=5, poll_interval=0.01)
+        assert result == (Failure(reason="exited") if failing else Success())
+        assert launches(tmp_path, CONTAINER) == expected
+
+
+def exits(wire: dict[str, Any]) -> None:
+    wire["State"]["Status"] = "exited"
+
+
+def stateless(wire: dict[str, Any]) -> None:
+    del wire["State"]
+
+
+@pytest.mark.parametrize(
+    "mutate,reason",
+    [pytest.param(exits, "exited", id="exits"), pytest.param(stateless, "malformed")],
+)
+def test_skipping_an_overflowed_batch_still_detects_the_next_polls_change(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    mutate: Callable[[dict[str, Any]], None],
+    reason: str,
+) -> None:
+    ids = many(3)
+    healthy, changed = container_set(ids), container_set(ids)
+    mutate(changed["containers"][ids[1]])
+    store_compose(tmp_path, healthy)
+    target = capture_compose(
+        fake_cli, ("web",), fail_on_exit=True, policy=policy, timeout=5
+    )
+    assert isinstance(target, ComposeTarget)
+    tight = batched(policy, 3, max_response_bytes=reply_size(container(ids[0])) + 40)
+    shapes: list[object] = []
+    traces: list[list[list[str]]] = []
+    for limits in (tight, batched(tight, 1)):
+        store_compose(tmp_path, healthy, changed)
+        result = wait(target, policy=limits, timeout=5, poll_interval=0.01)
+        shapes.append(shape_of(result))
+        traces.append(launches(tmp_path, CONTAINER))
+    assert shapes[0] == shapes[1]
+    assert isinstance(shapes[0], tuple) and shapes[0][0] == reason
+    assert traces[0] == [[*CONTAINER, *ids], *traces[1]]
+
+
+@pytest.mark.parametrize("fit", [2, 1])
+def test_overflow_lowers_the_chunk_size_for_the_rest_of_the_walk_and_later_walks(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path, fit: int
+) -> None:
+    ids = many(8)
+    store_compose(tmp_path, container_set(ids))
+    target = compose_target(fake_cli, policy)
+    (tmp_path / "calls").unlink()
+    wires = [container(identity) for identity in ids]
+    tight = batched(policy, 4, max_response_bytes=reply_size(*wires[:fit]) + 40)
+    assert wait(target, policy=tight, timeout=5, poll_interval=0.01) == Success()
+
+    def runs(*bounds: tuple[int, int]) -> list[list[str]]:
+        return [[*CONTAINER, *ids[start:stop]] for start, stop in bounds]
+
+    singles = runs(*((index, index + 1) for index in range(8)))
+    pairs = runs((0, 2), (2, 4), (4, 6), (6, 8))
+    first_walk = [*runs((0, 4)), *singles[:4]]
+    if fit == 2:
+        first_walk += pairs[2:]
+        second_walk = pairs
+    else:
+        first_walk += [*runs((4, 6)), *singles[4:]]
+        second_walk = singles
+    assert launches(tmp_path, CONTAINER) == [*first_walk, *second_walk]
+
+
+@pytest.mark.parametrize(
+    "budget", ["max_total_launch_attempts", "max_total_response_bytes"]
+)
+def test_overflow_fallback_leaves_the_budget_for_the_confirming_pass(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path, budget: str
+) -> None:
+    ids = many(3)
+    store_compose(tmp_path, container_set(ids))
+    target = compose_target(fake_cli, policy)
+    (tmp_path / "calls").unlink()
+    one = reply_size(container(ids[0]))
+    cap = one + 40
+    pass_launches = 1 + len(ids)
+    pass_bytes = len("\n".join(ids)) + 1 + len(ids) * one
+    failed_batch_bytes = cap + 1
+    needed = {
+        "max_total_launch_attempts": 2 * pass_launches + 1,
+        "max_total_response_bytes": 2 * pass_bytes + failed_batch_bytes,
+    }
+    tight = batched(policy, 3, max_response_bytes=cap, **{budget: needed[budget]})
+    assert wait(target, policy=tight, timeout=5, poll_interval=0.01) == Success()
+
+
+@pytest.mark.parametrize(
+    "reason,lowers",
+    [
+        pytest.param("response", True, id="response"),
+        pytest.param("total_response", False, id="total-response"),
+        pytest.param("total_io", False, id="total-io"),
+        pytest.param("total_launch_attempts", False, id="launch-attempts"),
+        pytest.param("concurrent_children", False, id="concurrent-children"),
+        pytest.param(None, False, id="launch-failure"),
+    ],
+)
+def test_only_a_response_overflow_lowers_the_chunk_size(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str | None,
+    lowers: bool,
+) -> None:
+    import pywhales.convergence._wire as wire_module
+    from pywhales.exceptions import ObservationLimitError
+
+    ids = many(3)
+    store_compose(tmp_path, container_set(ids))
+    size_three = batched(policy, 3)
+    target = compose_target(fake_cli, size_three)
+    failure = (
+        OSError("launch failed")
+        if reason is None
+        else ObservationLimitError(reason, 1, 2)
+    )
+    batches: list[Sequence[object]] = []
+    launch = wire_module.run
+
+    def spy_run(args: Sequence[object]) -> str:
+        operands = (
+            list(args)[list(args).index("--type") + 2 :] if "--type" in args else []
+        )
+        if len(operands) > 1:
+            batches.append(operands)
+            if len(batches) == 1:
+                raise failure
+        return launch(args)
+
+    monkeypatch.setattr(wire_module, "run", spy_run)
+    assert wait(target, policy=size_three, timeout=5, poll_interval=0.01) == Success()
+    assert len(batches) == (1 if lowers else 2)
+
+
+@pytest.mark.parametrize("kind", ["standalone", "nodes"])
+def test_confirming_pass_skips_the_batch_that_overflowed_the_response_limit(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path, kind: str
+) -> None:
+    target: ContainerTarget | NodeTarget
+    if kind == "standalone":
+        names, prefix, sample = many(3), CONTAINER, standalone
+        store_standalone(tmp_path, {name: [[standalone(name)]] for name in names})
+        containers = capture_containers(
+            fake_cli, tuple(names), policy=policy, timeout=5
+        )
+        assert isinstance(containers, ContainerTarget)
+        target = containers
+    else:
+        names, prefix, sample = many_nodes(3), NODE, node
+        store_nodes(tmp_path, {name: [[node(name)]] for name in names})
+        nodes = capture_nodes(fake_cli, tuple(names), policy=policy, timeout=5)
+        assert isinstance(nodes, NodeTarget)
+        target = nodes
+    (tmp_path / "calls").unlink()
+    tight = batched(policy, 3, max_response_bytes=reply_size(sample(names[0])) + 40)
+    assert wait(target, policy=tight, timeout=5, poll_interval=0.01) == Success()
+    singles = [[*prefix, name] for name in names]
+    assert launches(tmp_path, prefix) == [[*prefix, *names], *singles, *singles]
+
+
+def bulky_service(identity: str) -> dict[str, Any]:
+    wire = service(identity)
+    wire["Padding"] = "x" * 1000
+    return wire
+
+
+def test_overflow_ceilings_are_kept_per_client_config(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "docker.py").write_text((tmp_path / "docker.py").read_text())
+    other = DockerClient(client_call=[sys.executable, str(elsewhere / "docker.py")])
+    names = many_services(4)
+    homes, others = names[:2], names[2:]
+    for path, build, members in (
+        (tmp_path, bulky_service, homes),
+        (elsewhere, service, others),
+    ):
+        store(
+            path,
+            [build(name) for name in members],
+            [task(f"task-{name}", name) for name in members],
+        )
+    clients = (fake_cli, fake_cli, other, other)
+    target = StackTarget(
+        services=tuple(
+            capture(client, policy, name)
+            for client, name in zip(clients, names, strict=True)
+        )
+    )
+    bulky = [bulky_service(name) for name in homes]
+    cap = reply_size(bulky[0]) + 40
+    assert reply_size(*bulky) > cap >= reply_size(*(service(name) for name in others))
+    for path in (tmp_path, elsewhere):
+        (path / "calls").unlink()
+    tight = batched(policy, 2, max_response_bytes=cap)
+    assert wait(target, policy=tight, timeout=5, poll_interval=0.01) == Success()
+    singles = [[*SERVICE, name] for name in homes]
+    assert launches(tmp_path, SERVICE) == [[*SERVICE, *homes], *singles, *singles]
+    assert launches(elsewhere, SERVICE) == [[*SERVICE, *others]] * 2
+
+
+def test_overflow_ceilings_are_kept_per_inspect_kind(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path
+) -> None:
+    names = many_services(2)
+    tasks = [
+        task(f"task-{index}-{slot}", name, slot)
+        for index, name in enumerate(names)
+        for slot in (1, 2)
+    ]
+    services = [service(name, replicas=2) for name in names]
+    store(tmp_path, services, tasks)
+    target = stack_of(fake_cli, policy, names)
+    cap = reply_size(*services) + 40
+    assert reply_size(*tasks[:2]) > cap >= reply_size(tasks[0])
+    (tmp_path / "calls").unlink()
+    tight = batched(policy, 2, max_response_bytes=cap)
+    assert wait(target, policy=tight, timeout=5, poll_interval=0.01) == Success()
+    ids = [item["ID"] for item in tasks]
+    assert launches(tmp_path, SERVICE) == [[*SERVICE, *names]] * 2
+    assert launches(tmp_path, TASK) == [
+        [*TASK, *ids[:2]],
+        *([*TASK, identity] for identity in ids),
     ]
 
 
