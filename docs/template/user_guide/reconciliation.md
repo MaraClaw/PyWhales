@@ -208,9 +208,14 @@ check as authorization for the whole workflow.
 
 Optional `AdmittedReconciliation(owner, pressure, queue_timeout)` wraps the entire
 deferred pass with existing `AdmissionOwner.request(...).call(...)`. Its endpoint
-must match the adapters. The lease is rechecked **after** admission grants the
-permit, so queue delay cannot authorize expired work. Admission remains a local
-pressure boundary, not a distributed lease or remote fence.
+must match the adapters. `Controller` also validates the pressure class and queue
+timeout when you construct it, so a misspelled class or an invalid timeout raises
+`ValueError` immediately instead of after a worker has claimed an operation and
+held its lease. That check takes no capacity and consumes none of the timeout;
+each pass still requests admission afresh. The lease is rechecked **after**
+admission grants the permit, so queue delay cannot authorize expired work.
+Admission remains a local pressure boundary, not a distributed lease or remote
+fence.
 
 ## Conformance And Limits
 

@@ -65,6 +65,15 @@
   launches don't change. Conflicts, aliases and Swarm associations are still
   checked before any cache is published, so a late failure leaves every original
   handle unchanged.
+- `Controller` now rejects an unconfigured pressure class or an invalid queue
+  timeout in its `AdmittedReconciliation` when you construct it, with
+  `ValueError`, instead of when `reconcile` first claims an entry. A worker with
+  a bad setting used to hold the claim until its lease expired. Construction
+  builds one inert request through `AdmissionOwner.request`, which takes no
+  pending or active capacity, consumes none of the queue timeout and touches
+  neither the journal nor an adapter. An owner for another endpoint still raises
+  `IdentityConflict` first. Each pass still activates a fresh request, rechecks
+  the lease after waiting and marks the outcome unknown before mutation.
 - `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
   manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
   is `None` in that case instead of the call raising `ParsingError`. An explicit

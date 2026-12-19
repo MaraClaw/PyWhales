@@ -63,7 +63,7 @@
   `ValidationError`. Never catch broadly: store, identity and description errors, the lease-renewal `RuntimeError` and
   `AdmissionError` subclasses propagate unchanged. Store conflicts and outages halt the pass with no
   further adapter action. `AdmittedReconciliation` defers the whole pass; adapters must not nest admission. A spec for
-  another endpoint fails in `submit` and `claim`; an admission owner for another endpoint fails at construction.
+  another endpoint fails in `submit` and `claim`; an admission owner for another endpoint fails at construction. Construction also builds one inert `owner.request(pressure, queue_timeout)` and drops it, so an unconfigured class or invalid queue timeout raises `ValueError` before any entry is claimed, takes no capacity, consumes no timeout and touches neither journal nor adapters; `reconcile` still activates a fresh request each pass.
 
 ## Adapters
 
