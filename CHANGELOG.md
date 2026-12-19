@@ -42,6 +42,19 @@
   probes with the same first failure, and every launch attempt and byte read is
   still counted. The size is kept only for that call, so the next `wait()`
   starts fresh.
+- Hydrated listings and task lookups now size their inspect launches to the
+  active `observation()`. `list(hydrate=True)` on containers, images, networks,
+  volumes, nodes, services, configs and secrets, every Swarm task producer
+  (`service.ps()`, `node.ps()`, `stack.ps()`, `task.list()` and the handle
+  `ps()` methods), the ID expansion in `stack.services()` and the node lookup
+  behind `service.create(require_gpu=True)` plan their chunks with the launch
+  planner. Each launch fits `max_argv_bytes` and the native limits for its
+  complete argv, including a long client prefix and the format argument, using
+  the launch environment resolved once for the call. A chunk still holds at most
+  `max_references` and 100 references. A reference that can't launch alone gets
+  the existing limit error. Only the resource kind's missing error bisects a
+  chunk, and cancellation, deadlines and exhausted budgets propagate. Outside an
+  observation, batching is unchanged.
 - `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
   manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
   is `None` in that case instead of the call raising `ParsingError`. An explicit

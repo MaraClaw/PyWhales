@@ -253,9 +253,11 @@ class SecretCLI(DockerCLICaller):
         secrets = [Secret(self.client_config, id_, is_immutable_id=True) for id_ in ids]
         if not hydrate:
             return secrets
+        command = [*self.docker_cmd, "secret", "inspect"]
         return hydrate_handles(
             secrets,
-            lambda ids: run([*self.docker_cmd, "secret", "inspect", *ids]),
+            command,
+            lambda ids: run([*command, *ids]),
             NoSuchSecret,
         )
 

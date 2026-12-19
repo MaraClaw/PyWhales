@@ -459,9 +459,11 @@ class NetworkCLI(DockerCLICaller):
         ]
         if not hydrate:
             return networks
+        command = [*self.docker_cmd, "network", "inspect"]
         return hydrate_handles(
             networks,
-            lambda ids: run([*self.docker_cmd, "network", "inspect", *ids]),
+            command,
+            lambda ids: run([*command, *ids]),
             NoSuchNetwork,
         )
 

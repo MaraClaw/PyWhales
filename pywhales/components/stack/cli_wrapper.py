@@ -330,21 +330,13 @@ class StackCLI(DockerCLICaller):
         full_cmd = Command([*self.docker_cmd, "stack", "services", "--quiet"])
         full_cmd.add_args_iterable("--filter", filter_args)
         full_cmd.append(stack)
+        command = [*self.docker_cmd, "service", "inspect"]
+
+        def launch(args: Sequence[str]) -> str:
+            return run([*command, *args])
+
         full_ids = resolve_identities(
-            run(full_cmd).splitlines(),
-            lambda ids: run(
-                Command(
-                    [
-                        *self.docker_cmd,
-                        "service",
-                        "inspect",
-                        *ids,
-                        "--format",
-                        "{{.ID}}",
-                    ]
-                )
-            ),
-            NoSuchService,
+            run(full_cmd).splitlines(), command, launch, NoSuchService
         )
         services = [
             pywhales.components.service.cli_wrapper.Service(
@@ -354,11 +346,7 @@ class StackCLI(DockerCLICaller):
         ]
         if not hydrate:
             return services
-        return hydrate_handles(
-            services,
-            lambda ids: run(Command([*self.docker_cmd, "service", "inspect", *ids])),
-            NoSuchService,
-        )
+        return hydrate_handles(services, command, launch, NoSuchService)
 
 
 def _add_tristate_flag(command: Command, flag: str, value: bool | None) -> None:

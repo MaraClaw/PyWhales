@@ -1165,12 +1165,14 @@ class ImageCLI(DockerCLICaller):
             return run(full_cmd)
         ids = run(full_cmd).splitlines()
         if hydrate:
+            command = [*self.docker_cmd, "image", "inspect"]
             return hydrate_handles(
                 [
                     Image(self.client_config, x, is_immutable_id=True)
                     for x in dict.fromkeys(ids)
                 ],
-                lambda refs: run([*self.docker_cmd, "image", "inspect", *refs]),
+                command,
+                lambda refs: run([*command, *refs]),
                 NoSuchImage,
             )
         # the list of tags is bigger than the number of images. We uniquify

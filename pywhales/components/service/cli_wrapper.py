@@ -1018,23 +1018,18 @@ class ServiceCLI(DockerCLICaller):
         if ids_truncated == []:
             return []
 
-        full_ids = resolve_identities(
-            ids_truncated,
-            lambda ids: run(
-                [*self.docker_cmd, "service", "inspect", *ids, "--format", "{{.ID}}"]
-            ),
-            NoSuchService,
-        )
+        command = [*self.docker_cmd, "service", "inspect"]
+
+        def launch(args: Sequence[str]) -> str:
+            return run([*command, *args])
+
+        full_ids = resolve_identities(ids_truncated, command, launch, NoSuchService)
         services = [
             Service(self.client_config, id_, is_immutable_id=True) for id_ in full_ids
         ]
         if not hydrate:
             return services
-        return hydrate_handles(
-            services,
-            lambda ids: run([*self.docker_cmd, "service", "inspect", *ids]),
-            NoSuchService,
-        )
+        return hydrate_handles(services, command, launch, NoSuchService)
 
     def ps(
         self,

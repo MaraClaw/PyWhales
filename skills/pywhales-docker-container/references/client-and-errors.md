@@ -383,6 +383,10 @@ one list command and one inspect per chunk of at most 100 resources. Results
 match exact full IDs (exact names for volumes), and vanished resources are
 omitted by re-probing only affected chunks. Other inspection failures propagate.
 Each chunk is its own snapshot, not an atomic snapshot of the whole daemon.
+Inside `observation()`, a chunk also holds at most `max_references` resources and
+is sized so its complete launch, client prefix and format argument included, fits
+`max_argv_bytes` and the native limits. A resource that can't launch even alone
+raises the existing `ObservationLimitError`.
 
 Swarm listings need a manager endpoint; `NotASwarmManager`, timeouts and
 malformed responses propagate rather than producing an empty or partial list.
@@ -397,7 +401,8 @@ ID; there is no `NoSuchNode` exception.
 Keyword-only `hydrate=True` is also accepted by `service.ps()`, `node.ps()`,
 `stack.ps()` and `task.list()`, and by the `ps()` methods on `Service`, `Node` and
 `Stack` handles. A hydrated call returns the same tasks in the same order, with
-pinned snapshots from one inspect launch per 100 tasks instead of one per task.
+pinned snapshots from one inspect launch per 100 tasks, fewer inside an
+observation as above, instead of one per task.
 `task.list(hydrate=True)` hydrates across all services in one pass after its
 single `service ps` launch. Defaults keep their launches and lazy handles. A task
 removed mid-listing is omitted; timeouts, `NotASwarmManager` and malformed

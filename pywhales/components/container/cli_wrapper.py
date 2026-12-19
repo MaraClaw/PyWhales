@@ -1990,9 +1990,11 @@ class ContainerCLI(DockerCLICaller):
         ]
         if not hydrate:
             return containers
+        command = [*self.docker_cmd, "container", "inspect"]
         return hydrate_handles(
             containers,
-            lambda ids: run([*self.docker_cmd, "container", "inspect", *ids]),
+            command,
+            lambda ids: run([*command, *ids]),
             NoSuchContainer,
         )
 

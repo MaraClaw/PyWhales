@@ -14,7 +14,6 @@ from pywhales._inspect_validation import parse_namespace_inspect_results
 from pywhales.client_config import (
     _NOT_LOADED,
     ClientConfig,
-    Command,
     DockerCLICaller,
     ReloadableObjectFromJson,
 )
@@ -143,12 +142,11 @@ def _listed_tasks(
     ]
     if not hydrate:
         return tasks
+    command = [*client_config.docker_cmd, "inspect", "--type", "task"]
 
     def inspect_json(ids: Sequence[str]) -> str:
         try:
-            return run(
-                Command([*client_config.docker_cmd, "inspect", "--type", "task", *ids])
-            )
+            return run([*command, *ids])
         except DockerException as error:
             stderr = error.stderr
             if type(error) is DockerException and stderr is not None and stderr != "":
@@ -159,7 +157,7 @@ def _listed_tasks(
                     raise _TaskGone(error.docker_command, error.return_code) from error
             raise
 
-    return hydrate_handles(tasks, inspect_json, _TaskGone)
+    return hydrate_handles(tasks, command, inspect_json, _TaskGone)
 
 
 class TaskCLI(DockerCLICaller):

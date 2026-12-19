@@ -1,26 +1,39 @@
 import contextlib
 import inspect
 import json
+import os
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from itertools import accumulate, pairwise
 from operator import attrgetter
 from pathlib import Path
 from subprocess import CompletedProcess
 from types import TracebackType
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 from pytest_mock import MockerFixture
 
 import pywhales
-from pywhales import DockerClient, Image, docker
-from pywhales.client_config import ClientConfig, ParsingError
+from pywhales import (
+    CancelToken,
+    DockerClient,
+    Image,
+    InspectionPolicy,
+    docker,
+    observation,
+)
+from pywhales._launch_limits import argv_size
+from pywhales.client_config import ClientConfig, ParsingError, ReloadableObject
 from pywhales.components.container import cli_wrapper as container_cli
 from pywhales.components.container.cli_wrapper import ContainerStats
 from pywhales.components.container.models import (
@@ -35,14 +48,28 @@ from pywhales.exceptions import (
     NoSuchImage,
     NoSuchNetwork,
     NoSuchVolume,
+    ObservationCancelled,
+    ObservationLimitError,
+)
+from pywhales.telemetry import (
+    CompletionRecord,
+    LaunchRecord,
+    RefusalRecord,
+    TelemetryRecord,
 )
 from pywhales.test_utils import get_all_jsons, random_name
 from pywhales.utils import stream_stdout_and_stderr
-from tests.pywhales.components.argv_fakes import Rule, calls, make_fake_cli
+from tests.pywhales.components.argv_fakes import (
+    Rule,
+    calls,
+    fake_cli_call,
+    make_fake_cli,
+)
 from tests.pywhales.components.hydration_fakes import (
     FakeCli,
     fake_daemon,
     identity_of,
+    snapshot_of,
 )
 from tests.pywhales.components.line_breaks import NON_LF_BREAK_IDS, NON_LF_BREAKS
 from tests.pywhales.components.log_cap_fakes import (
@@ -2487,6 +2514,423 @@ def test_context_exit_refreshes_a_pinned_snapshot_before_choosing_stop(
     verbs = [launch[2] for launch in cli.launches[launched:]]
     assert verbs == ["inspect", *(["stop"] if daemon_running else []), "rm"]
     assert identity not in cli.present
+
+
+SENTINEL = "PYWHALES_TEST_SENTINEL"
+CONTAINER_INSPECT = ("container", "inspect")
+
+type Observer = Callable[[TelemetryRecord], None]
+type Reply = Callable[[Sequence[str]], Rule]
+type Lister = Callable[[DockerClient], Sequence[ReloadableObject[Any]]]
+
+
+def spans(*sizes: int) -> list[tuple[int, int]]:
+    """Return the `(start, stop)` spans of consecutive chunks of the given sizes."""
+    return list(pairwise(accumulate(sizes, initial=0)))
+
+
+def window_rules(
+    prefix: Sequence[str],
+    identities: Sequence[str],
+    chosen: Sequence[tuple[int, int]],
+    reply: Reply,
+) -> list[Rule]:
+    """Return a rule per chosen span answering a launch of exactly its identities.
+
+    A rule matches every launch that holds all of its tokens, so the longest spans
+    come first and the rule of a launch's own identities precedes those of its
+    subsets. Every rule records `SENTINEL`, the value the child inherited. The four
+    inputs vary independently from test to test.
+
+    Args:
+        prefix: Tokens every launch of the kind holds, such as its command words.
+        identities: Every identity the test may launch, in listing order.
+        chosen: `(start, stop)` spans of `identities`, one per expected launch.
+        reply: Builds the response for the identities of one span.
+
+    Returns:
+        The rules, longest span first.
+    """
+    ordered = sorted(chosen, key=lambda span: span[0] - span[1])
+    return [
+        replace(
+            reply(identities[start:stop]),
+            match=(*prefix, *identities[start:stop]),
+            env=(SENTINEL,),
+        )
+        for start, stop in ordered
+    ]
+
+
+def snapshots(kind: str, gone: Mapping[str, str] | None = None) -> Reply:
+    """Answer with the inspect objects of the identities, or fail on a gone one."""
+    failures = gone or {}
+
+    def reply(window: Sequence[str]) -> Rule:
+        for identity in window:
+            if identity in failures:
+                return Rule(stderr=failures[identity], exit_code=1)
+        return Rule(
+            stdout=json.dumps([snapshot_of(kind, identity) for identity in window])
+        )
+
+    return reply
+
+
+def listing(tokens: Sequence[str], printed: Sequence[str]) -> Rule:
+    """Answer a listing launch with one printed identity per line."""
+    return Rule(
+        match=tuple(tokens),
+        stdout="".join(f"{identity}\n" for identity in printed),
+        env=(SENTINEL,),
+    )
+
+
+def observed_client(
+    tmp_path: Path, rules: Sequence[Rule], observer: Observer | None = None
+) -> tuple[DockerClient, Path]:
+    """Return a client whose launches are real children of the recording fake CLI.
+
+    Args:
+        tmp_path: Directory receiving the fake CLI's script, rules and call log.
+        rules: Ordered responses of the fake CLI.
+        observer: Receives every launch, completion and refusal record, if given.
+
+    Returns:
+        The client and the path of the call log.
+    """
+    client_call, log = fake_cli_call(tmp_path, rules)
+    return DockerClient(client_call=client_call, telemetry_observer=observer), log
+
+
+def after_completions(
+    count: int, action: Callable[[], None], telemetry: list[TelemetryRecord]
+) -> Observer:
+    """Return an observer that stores each record and acts on one completion.
+
+    Args:
+        count: Which completion, counting from one, triggers `action`.
+        action: Runs inside the observer, on the launching thread.
+        telemetry: Receives every record.
+    """
+
+    def observe(record: TelemetryRecord) -> None:
+        telemetry.append(record)
+        done = sum(isinstance(kept, CompletionRecord) for kept in telemetry)
+        if isinstance(record, CompletionRecord) and done == count:
+            action()
+
+    return observe
+
+
+def policy_of(
+    references: int = 100, argv: int = 1 << 20, attempts: int | None = None
+) -> InspectionPolicy:
+    """Return limits that bind only the chosen references, argv bytes or attempts."""
+    return InspectionPolicy(
+        max_references=references,
+        max_argv_bytes=argv,
+        max_response_bytes=1 << 20,
+        max_total_launch_attempts=attempts,
+    )
+
+
+def argv_bytes(
+    client: DockerClient, command: Sequence[str], arguments: Sequence[str]
+) -> int:
+    """Return the argv bytes of one launch of `command` followed by `arguments`."""
+    prefix = [str(argument) for argument in client.client_config.docker_cmd]
+    return argv_size([*prefix, *command, *arguments])
+
+
+def inspected(log: Path, command: Sequence[str]) -> list[list[str]]:
+    """Return the arguments after `command` of every launch that began with it."""
+    width = len(command)
+    return [call[width:] for call in calls(log) if call[:width] == list(command)]
+
+
+def sentinels(log: Path) -> list[str]:
+    """Return the `SENTINEL` value each launch inherited, in launch order."""
+    return [json.loads(line)["env"][SENTINEL] for line in log.read_text().splitlines()]
+
+
+def container_rules(
+    ids: Sequence[str],
+    chosen: Sequence[tuple[int, int]],
+    reply: Reply | None = None,
+) -> list[Rule]:
+    """Return rules listing `ids` and answering the chosen container inspects.
+
+    The span of every container is answered too, so an unplanned launch naming
+    them all fails on its launch list instead of on a parse error.
+    """
+    return [
+        listing(("container", "list"), ids),
+        *window_rules(
+            CONTAINER_INSPECT,
+            ids,
+            [(0, len(ids)), *chosen],
+            reply or snapshots("container"),
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fit", "shortfall", "sizes"),
+    [(3, 0, (3, 2)), (3, 1, (2, 2, 1)), (2, 1, (1, 1, 1, 1, 1))],
+    ids=["exact-fit", "one-byte-short", "one-argument-per-launch"],
+)
+def test_observed_hydration_chunks_fit_the_argv_limit(
+    tmp_path: Path, fit: int, shortfall: int, sizes: tuple[int, ...]
+) -> None:
+    ids = _container_ids(5)
+    telemetry: list[TelemetryRecord] = []
+    client, log = observed_client(
+        tmp_path, container_rules(ids, spans(*sizes)), telemetry.append
+    )
+    limit = argv_bytes(client, CONTAINER_INSPECT, ids[:fit]) - shortfall
+    with observation(policy_of(argv=limit)):
+        containers = client.container.list(hydrate=True)
+    assert [container.id for container in containers] == ids
+    assert inspected(log, CONTAINER_INSPECT) == [ids[a:b] for a, b in spans(*sizes)]
+    assert not any(isinstance(record, RefusalRecord) for record in telemetry)
+    launched = [record for record in telemetry if isinstance(record, LaunchRecord)]
+    assert len(launched) == 1 + len(sizes)
+
+
+@pytest.mark.parametrize(
+    ("count", "references", "sizes"),
+    [(5, 2, (2, 2, 1)), (5, 1, (1, 1, 1, 1, 1)), (101, 1000, (100, 1))],
+    ids=["two", "one", "ceiling"],
+)
+def test_observed_hydration_chunks_respect_max_references_and_the_ceiling(
+    tmp_path: Path, count: int, references: int, sizes: tuple[int, ...]
+) -> None:
+    ids = _container_ids(count)
+    telemetry: list[TelemetryRecord] = []
+    client, log = observed_client(
+        tmp_path, container_rules(ids, spans(*sizes)), telemetry.append
+    )
+    with observation(policy_of(references=references)):
+        containers = client.container.list(hydrate=True)
+    assert [container.id for container in containers] == ids
+    assert inspected(log, CONTAINER_INSPECT) == [ids[a:b] for a, b in spans(*sizes)]
+
+
+def test_observed_hydration_refuses_a_reference_that_cannot_launch_alone(
+    tmp_path: Path,
+) -> None:
+    ids = ["a" * 64, "b" * 64, "c" * 400, "d" * 64]
+    telemetry: list[TelemetryRecord] = []
+    client, log = observed_client(
+        tmp_path, container_rules(ids, [(0, 2)]), telemetry.append
+    )
+    limit = argv_bytes(client, CONTAINER_INSPECT, ids[2:3]) - 1
+    with (
+        observation(policy_of(argv=limit)),
+        pytest.raises(ObservationLimitError) as caught,
+    ):
+        client.container.list(hydrate=True)
+    refusal = caught.value
+    assert (refusal.reason, refusal.limit, refusal.measured) == (
+        "argv",
+        limit,
+        limit + 1,
+    )
+    assert inspected(log, CONTAINER_INSPECT) == [ids[:2]]
+    assert sum(isinstance(record, RefusalRecord) for record in telemetry) == 1
+
+
+def test_observed_hydration_reprobes_a_vanished_container_in_the_planned_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _container_ids(4)
+    gone = {ids[2]: f"Error: No such container: {ids[2]}"}
+    telemetry: list[TelemetryRecord] = []
+    observer = after_completions(
+        2, lambda: monkeypatch.setenv(SENTINEL, "changed"), telemetry
+    )
+    rules = container_rules(
+        ids, [*spans(2, 2), (2, 3), (3, 4)], snapshots("container", gone)
+    )
+    client, log = observed_client(tmp_path, rules, observer)
+    monkeypatch.setenv(SENTINEL, "planned")
+    with observation(policy_of(references=4)):
+        containers = client.container.list(hydrate=True)
+    assert [container.id for container in containers] == [ids[0], ids[1], ids[3]]
+    assert inspected(log, CONTAINER_INSPECT) == [
+        ids,
+        ids[:2],
+        ids[2:],
+        ids[2:3],
+        ids[3:],
+    ]
+    assert sentinels(log) == ["planned"] * 6
+
+
+def test_observed_hydration_does_not_reprobe_a_cancelled_chunk(tmp_path: Path) -> None:
+    ids = _container_ids(5)
+    token = CancelToken()
+    telemetry: list[TelemetryRecord] = []
+    observer = after_completions(2, token.set, telemetry)
+    client, log = observed_client(
+        tmp_path, container_rules(ids, spans(2, 2, 1)), observer
+    )
+    with observation(policy_of(references=2), cancel=token):
+        with pytest.raises(ObservationCancelled):
+            client.container.list(hydrate=True)
+        token.clear()
+    assert inspected(log, CONTAINER_INSPECT) == [ids[:2]]
+    refusals = [record for record in telemetry if isinstance(record, RefusalRecord)]
+    assert [refusal.outcome for refusal in refusals] == ["cancelled"]
+
+
+def test_observed_hydration_does_not_reprobe_spent_launch_attempts(
+    tmp_path: Path,
+) -> None:
+    ids = _container_ids(5)
+    telemetry: list[TelemetryRecord] = []
+    client, log = observed_client(
+        tmp_path, container_rules(ids, spans(2, 2, 1)), telemetry.append
+    )
+    with (
+        observation(policy_of(references=2, attempts=2)),
+        pytest.raises(ObservationLimitError) as caught,
+    ):
+        client.container.list(hydrate=True)
+    assert caught.value.reason == "total_launch_attempts"
+    assert inspected(log, CONTAINER_INSPECT) == [ids[:2]]
+    assert sum(isinstance(record, RefusalRecord) for record in telemetry) == 1
+
+
+@pytest.mark.parametrize("fault", ["malformed", "mismatched"])
+def test_observed_hydration_rejects_a_bad_chunk_without_retrying(
+    tmp_path: Path, fault: str
+) -> None:
+    ids = _container_ids(5)
+    stranger = snapshot_of("container", identity_of("container", 99))
+    bad = {
+        "malformed": Rule(stdout="not json"),
+        "mismatched": Rule(
+            stdout=json.dumps([snapshot_of("container", ids[0]), stranger])
+        ),
+    }[fault]
+    healthy = snapshots("container")
+
+    def reply(window: Sequence[str]) -> Rule:
+        return bad if list(window) == ids[:2] else healthy(window)
+
+    telemetry: list[TelemetryRecord] = []
+    client, log = observed_client(
+        tmp_path, container_rules(ids, spans(2, 2, 1), reply), telemetry.append
+    )
+    with observation(policy_of(references=2)), pytest.raises(ParsingError):
+        client.container.list(hydrate=True)
+    assert inspected(log, CONTAINER_INSPECT) == [ids[:2]]
+
+
+def test_observed_hydration_pins_by_identity_and_pinned_reads_launch_nothing(
+    tmp_path: Path,
+) -> None:
+    ids = _container_ids(5)
+    healthy = snapshots("container")
+    telemetry: list[TelemetryRecord] = []
+    client, log = observed_client(
+        tmp_path,
+        container_rules(ids, spans(2, 2, 1), lambda window: healthy(window[::-1])),
+        telemetry.append,
+    )
+    with patch("pywhales.client_config.CACHE_VALIDITY_PERIOD", 0.0):
+        with observation(policy_of(references=2)):
+            containers = client.container.list(hydrate=True)
+        launched = len(calls(log))
+        names = [container.name for container in containers]
+    assert [container.id for container in containers] == ids
+    assert names == [f"c-{identity[:6]}" for identity in ids]
+    assert len(calls(log)) == launched
+    assert inspected(log, CONTAINER_INSPECT) == [ids[:2], ids[2:4], ids[4:]]
+
+
+def test_observed_default_list_launches_only_the_listing(tmp_path: Path) -> None:
+    ids = _container_ids(3)
+    telemetry: list[TelemetryRecord] = []
+    client, log = observed_client(
+        tmp_path, container_rules(ids, spans(3)), telemetry.append
+    )
+    with observation(policy_of(references=2)):
+        containers = client.container.list()
+    assert [container.id for container in containers] == ids
+    assert all(container._inspect_result is None for container in containers)
+    assert calls(log) == [["container", "list", "-q", "--no-trunc"]]
+
+
+_OTHER_PRODUCERS: dict[str, tuple[Sequence[str], Lister]] = {
+    "image": (("image", "list"), lambda client: client.image.list(hydrate=True)),
+    "network": (("network", "ls"), lambda client: client.network.list(hydrate=True)),
+    "volume": (("volume", "list"), lambda client: client.volume.list(hydrate=True)),
+    "config": (("config", "list"), lambda client: client.config.list(hydrate=True)),
+    "secret": (("secret", "list"), lambda client: client.secret.list(hydrate=True)),
+    "node": (("node", "list"), lambda client: client.node.list(hydrate=True)),
+}
+
+
+@pytest.mark.parametrize("kind", list(_OTHER_PRODUCERS))
+def test_observed_hydration_uses_each_producers_inspect_command(
+    tmp_path: Path, kind: str
+) -> None:
+    list_tokens, hydrate = _OTHER_PRODUCERS[kind]
+    ids = [identity_of(kind, index) for index in range(5)]
+    command = (kind, "inspect")
+    rules = [
+        listing(list_tokens, ids),
+        *window_rules(command, ids, [(0, 5), *spans(2, 2, 1)], snapshots(kind)),
+    ]
+    telemetry: list[TelemetryRecord] = []
+    client, log = observed_client(tmp_path, rules, telemetry.append)
+    limit = argv_bytes(client, command, ids[:2])
+    with observation(policy_of(argv=limit)):
+        resources = hydrate(client)
+    assert [resource._get_immutable_id() for resource in resources] == ids
+    assert all(resource._pinned for resource in resources)
+    assert inspected(log, command) == [ids[:2], ids[2:4], ids[4:]]
+    assert not any(isinstance(record, RefusalRecord) for record in telemetry)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX native argv and environment budget")
+@pytest.mark.parametrize(
+    ("shortfall", "sizes"),
+    [(0, (2, 1)), (1, (1, 1, 1))],
+    ids=["exact-fit", "one-byte-short"],
+)
+def test_observed_hydration_counts_the_launch_environment_against_the_native_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shortfall: int,
+    sizes: tuple[int, ...],
+) -> None:
+    ids = _container_ids(3)
+    client_call, log = fake_cli_call(tmp_path, container_rules(ids, spans(*sizes)))
+    padding = {"PYWHALES_TEST_PAD": "x" * 1000}
+    client = DockerClient(
+        client_call=client_call, environment=padding, inherited_environment_names=()
+    )
+    argv = [str(part) for part in client.client_config.docker_cmd]
+    argv += [*CONTAINER_INSPECT, *ids[:2]]
+    strings = [*argv, *(f"{key}={value}" for key, value in padding.items())]
+    native_total = sum(len(os.fsencode(text)) + 1 for text in strings)
+    native_total += (len(argv) + len(padding) + 2) * struct.calcsize("P")
+    real_sysconf = os.sysconf
+    monkeypatch.setattr(
+        os,
+        "sysconf",
+        lambda name: (
+            native_total - shortfall if name == "SC_ARG_MAX" else real_sysconf(name)
+        ),
+    )
+    with observation(policy_of()):
+        containers = client.container.list(hydrate=True)
+    assert [container.id for container in containers] == ids
+    assert inspected(log, CONTAINER_INSPECT) == [ids[a:b] for a, b in spans(*sizes)]
 
 
 FLAG_LIKE = "--volumes"

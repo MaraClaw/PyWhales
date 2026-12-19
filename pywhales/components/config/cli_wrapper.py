@@ -263,9 +263,11 @@ class ConfigCLI(DockerCLICaller):
         configs = [Config(self.client_config, id_, is_immutable_id=True) for id_ in ids]
         if not hydrate:
             return configs
+        command = [*self.docker_cmd, "config", "inspect"]
         return hydrate_handles(
             configs,
-            lambda ids: run([*self.docker_cmd, "config", "inspect", *ids]),
+            command,
+            lambda ids: run([*command, *ids]),
             NoSuchConfig,
         )
 
