@@ -1,5 +1,114 @@
 # Changelog
 
+## 1.4.5
+
+### Behavior Changes And Fixes
+
+- Waiting on a Swarm service or stack no longer ends as `superseded` when the
+  manager only advances `Version.Index` to record rollout progress. Replicated
+  and Global targets fenced that revision, so each status update, even a
+  completed, paused or failed one, ended the wait with `superseded` instead of
+  letting it succeed, stay pending or return `update_failed`. They now
+  fingerprint the complete desired service `Spec`, unknown fields included, so a
+  change to labels, update configuration, endpoint settings or any other field
+  outside the task template is `superseded` too, in each polling cycle and in
+  the final recheck, for single services and stacks. An omitted `Runtime` and
+  `Runtime: "container"` are still equivalent and nothing else is normalized.
+  `ServiceTarget.version` still records the revision seen at capture but is
+  never compared, and the waiter never recaptures the desired state. Because
+  only observed specs are compared, an update that rewrites the same values
+  can't be told apart from no update. A rollback restores the previous spec as the
+  desired one, so waiting on the update that was rolled back is `superseded`, as
+  before. Job targets keep their mode and task template fingerprint and the job
+  iteration fence.
+- `capture_compose()` and `wait()` on a Compose target no longer fail or end as
+  `superseded` when a one-off container, such as a `docker compose run --rm`
+  helper, exits between the project listing and its inspection. A single probe
+  that reports exactly that listed ID missing now triggers one fresh listing and
+  inspection inside the same observation, with the same deadline, limits and
+  cancellation and no new timeout. Only a complete view of every selected
+  service counts, with one-offs dropped. A lost, replaced or added member, or a
+  changed service label or config hash, is still `superseded`. A captured
+  member that disappears never relists, and a listing that still names the ID, a
+  second missing container, a failed batch, a malformed reply and every other
+  error behave as before.
+- `wait()` no longer repeats a multi-ID `inspect` batch that already exceeded
+  the per-response limit (`ObservationLimitError` with reason `response`).
+  Within one wait, later chunks of that inspection kind for the same client hold
+  half as many IDs, down to single probes, for Compose projects, standalone
+  containers, nodes, Swarm tasks and stack service rechecks. Reference, argv and
+  native limits still apply, aggregate budget exhaustion and unrelated failures
+  never change the size, a failed batch still falls back to ordered single
+  probes with the same first failure, and every launch attempt and byte read is
+  still counted. The size is kept only for that call, so the next `wait()`
+  starts fresh.
+- Hydrated listings and task lookups now size their inspect launches to the
+  active `observation()`. `list(hydrate=True)` on containers, images, networks,
+  volumes, nodes, services, configs and secrets, every Swarm task producer
+  (`service.ps()`, `node.ps()`, `stack.ps()`, `task.list()` and the handle
+  `ps()` methods), the ID expansion in `stack.services()` and the node lookup
+  behind `service.create(require_gpu=True)` plan their chunks with the launch
+  planner. Each launch fits `max_argv_bytes` and the native limits for its
+  complete argv, including a long client prefix and the format argument, using
+  the launch environment resolved once for the call. A chunk still holds at most
+  `max_references` and 100 references. A reference that can't launch alone gets
+  the existing limit error. Only the resource kind's missing error bisects a
+  chunk, and cancellation, deadlines and exhausted budgets propagate. Outside an
+  observation, batching is unchanged.
+- `capture_inventory()` and bounded `bulk_reload()` staging copy less. The first
+  occurrence of each identity takes its freshly inspected snapshot instead of a
+  deep copy, so a capture of distinct identities makes no payload copies, apart
+  from builders, and holds one live payload per result at the final checkpoint
+  instead of two. Repeated references still get independent copies, results
+  stay independent of the client's resource cache and of each other, detached
+  handles keep their configuration with freshness and pins cleared, and the
+  launches don't change. Conflicts, aliases and Swarm associations are still
+  checked before any cache is published, so a late failure leaves every original
+  handle unchanged.
+- `Controller` now rejects an unconfigured pressure class or an invalid queue
+  timeout in its `AdmittedReconciliation` when you construct it, with
+  `ValueError`, instead of when `reconcile` first claims an entry. A worker with
+  a bad setting used to hold the claim until its lease expired. Construction
+  builds one inert request through `AdmissionOwner.request`, which takes no
+  pending or active capacity, consumes none of the queue timeout and touches
+  neither the journal nor an adapter. An owner for another endpoint still raises
+  `IdentityConflict` first. Each pass still activates a fresh request, rechecks
+  the lease after waiting and marks the outcome unknown before mutation.
+- `PressureGate.check()` now runs one at a time per gate. The provider sample,
+  clock reading, assessment and latch update happen under one lock, so a stale
+  decision can't overwrite a newer low-space reading when threads share a gate.
+  A reading between the thresholds keeps pressure latched until recovery, and a
+  provider or clock error leaves the latch as it was. `call()` still holds no
+  lock while it creates the request, waits in the queue or runs the operation,
+  so a call that queued before the latch was set fails its post-grant check while
+  pressure stays latched, and counts as failed work, not queue saturation. The
+  provider and clock run inside the lock and must not call the gate. The latch
+  lives in memory only, reserves no capacity and doesn't survive a restart.
+- `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
+  manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
+  is `None` in that case instead of the call raising `ParsingError`. An explicit
+  value and the `mediaType` alias are unchanged, `schemaVersion` is still
+  required, nested descriptors parse as before, and a wrongly typed field still
+  raises `ParsingError` with the same safe and raw diagnostics. Nothing is
+  inferred or pulled.
+- Offline fleet report validation no longer scales with the claimed `submitted`
+  count. `RunReport` compared the queue-wait samples with
+  `range(1, submitted + 1)`, so a tiny report claiming `sys.maxsize + 1`
+  submissions raised `OverflowError` in `export` and `decide`, and a smaller
+  count could exhaust memory. It now requires the number of queue-wait samples
+  to equal `submitted` and each sample's number to match its position, so a
+  missing, repeated or reordered ID is rejected. Both commands return the
+  existing sanitized rejection with exit status 2.
+- A fleet manifest with an enormous `stable_observations` no longer escapes
+  validation as a traceback. A JSON integer such as `2**1024` raised
+  `OverflowError` in the polling-interval check. The check keeps its float
+  arithmetic while the count converts to a float and compares exactly beyond
+  that, so no count limit is imposed, a window that fits exactly is still
+  accepted and an impossible one is rejected through the existing budget
+  validation. `scripts.fleet_contract` and `scripts.fleet_harness` print their
+  existing machine-readable error and exit with status 2 without echoing input
+  values.
+
 ## 1.4.4
 
 ### Behavior Changes And Fixes

@@ -1,7 +1,7 @@
 """Ordered, bounded resource inspection without publishing original caches."""
 
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from typing import get_args
 
@@ -135,13 +135,28 @@ def _chunks(
     ]
 
 
+def _first_record(
+    group: _Group, identity: str, resource: InventoryResource, payload: InventoryPayload
+) -> InventoryRecord:
+    """Return a record holding the staged snapshot itself."""
+    return InventoryRecord(kind=group.kind, id=identity, payload=payload)
+
+
 def _record(
     group: _Group, identity: str, resource: InventoryResource, payload: InventoryPayload
 ) -> InventoryRecord:
     """Return a record holding a deep copy of the staged snapshot."""
-    return InventoryRecord(
-        kind=group.kind, id=identity, payload=payload.model_copy(deep=True)
-    )
+    return _first_record(group, identity, resource, payload.model_copy(deep=True))
+
+
+def _first_handle(
+    group: _Group, identity: str, resource: InventoryResource, payload: InventoryPayload
+) -> InventoryResource:
+    """Return a copy of the staged handle sharing its snapshot and configuration.
+
+    The copy clears freshness and any pin, as every detached handle does.
+    """
+    return copy(resource)
 
 
 def _handle(
@@ -151,10 +166,23 @@ def _handle(
     return deepcopy(resource, {id(group.config): group.config})
 
 
+@dataclass(frozen=True, slots=True)
+class _Detach[Detached]:
+    """How an occurrence of an identity becomes a returned value.
+
+    `first` serves the first occurrence in its group and takes the staged snapshot
+    as it is: staging only compares it from then on and drops it on return.
+    `repeat` serves every later occurrence and shares nothing with its arguments.
+    """
+
+    first: Callable[[_Group, str, InventoryResource, InventoryPayload], Detached]
+    repeat: Callable[[_Group, str, InventoryResource, InventoryPayload], Detached]
+
+
 def _stage[Detached](
     items: Sequence[InventoryRequest | InventoryResource],
     policy: InspectionPolicy,
-    detach: Callable[[_Group, str, InventoryResource, InventoryPayload], Detached],
+    detach: _Detach[Detached],
 ) -> list[Detached]:
     """Inspect every item and return one detached value per reference in order.
 
@@ -162,7 +190,9 @@ def _stage[Detached](
         items: Requests and handles; references keep their input order.
         policy: Limits for the observation enclosing planning and every launch.
         detach: Builds each returned value from a validated staged handle and its
-            snapshot; staging keeps neither once it returns.
+            snapshot. The first occurrence of an identity in its group takes them
+            as they are and every later one a copy, so staging keeps neither once
+            it returns.
 
     Returns:
         One value per reference, including duplicates, in input order.
@@ -183,8 +213,8 @@ def _stage[Detached](
         for group in groups:
             check_observation(state)
             command = group.config.docker_cmd
+            execution_policy = get_execution_policy(command)
             try:
-                execution_policy = get_execution_policy(command)
                 environment = resolve_environment(
                     execution_policy.environment,
                     frozen=execution_policy.frozen_environment,
@@ -244,10 +274,11 @@ def _stage[Detached](
                         and aliases[entry.reference] != identity
                     ):
                         raise ParsingError("Inconsistent inspect identity")
-                    if identity in snapshots and snapshots[identity] != payload:
+                    repeated = identity in snapshots
+                    if repeated and snapshots[identity] != payload:
                         raise ParsingError("Inconsistent inspect snapshot")
                     aliases[entry.reference] = identity
-                    snapshots[identity] = payload
+                    snapshots.setdefault(identity, payload)
                     group_ids.append(identity)
                     if isinstance(
                         payload,
@@ -257,7 +288,8 @@ def _stage[Detached](
                         | ServiceInspectResult,
                     ):
                         swarm_models.append(payload)
-                    detached[entry.index] = detach(group, identity, resource, payload)
+                    build = detach.repeat if repeated else detach.first
+                    detached[entry.index] = build(group, identity, resource, payload)
             if swarm_models:
                 resolved = associate_swarm_inspect_results(
                     swarm_models,
@@ -274,11 +306,11 @@ def stage_records(
     items: Sequence[InventoryRequest | InventoryResource], policy: InspectionPolicy
 ) -> list[InventoryRecord]:
     """Return detached records in input order without changing input handles."""
-    return _stage(items, policy, _record)
+    return _stage(items, policy, _Detach(_first_record, _record))
 
 
 def stage_resources(
     resources: Sequence[InventoryResource], policy: InspectionPolicy
 ) -> list[InventoryResource]:
     """Return newly hydrated handles in input order without changing originals."""
-    return _stage(resources, policy, _handle)
+    return _stage(resources, policy, _Detach(_first_handle, _handle))

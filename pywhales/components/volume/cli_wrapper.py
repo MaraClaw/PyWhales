@@ -408,9 +408,11 @@ class VolumeCLI(DockerCLICaller):
         ]
         if not hydrate:
             return volumes
+        command = [*self.docker_cmd, "volume", "inspect"]
         return hydrate_handles(
             volumes,
-            lambda names: run([*self.docker_cmd, "volume", "inspect", *names]),
+            command,
+            lambda names: run([*command, *names]),
             NoSuchVolume,
         )
 

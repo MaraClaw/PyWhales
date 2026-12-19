@@ -1,12 +1,14 @@
 import json
+import os
 import subprocess
 import sys
 import threading
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 
 import pytest
@@ -458,6 +460,60 @@ def test_concurrent_streams_charge_one_shared_account() -> None:
     assert state.stream_accounts[0].consumed == workers * size
 
 
+@pytest.mark.parametrize("extra", [b"", b"x"])
+def test_waiting_stream_distinguishes_eof_after_a_sibling_overflows(
+    extra: bytes,
+) -> None:
+    code = "import os; print('abc', flush=True); os.write(1, input().encode())"
+    with (
+        observation(budget(5), deadline=monotonic() + 10) as state,
+        stream_of(code, pipe_stdin=True) as first,
+    ):
+        assert next(first) == ("stdout", b"abc\n")
+        with (
+            copy_context().run(stream_of, STALLED_FLOOD) as sibling,
+            pytest.raises(ObservationLimitError) as overflow,
+        ):
+            list(sibling)
+        assert (overflow.value.reason, overflow.value.measured) == ("total_stream", 6)
+        assert first.stdin is not None
+        first.stdin.write(extra + b"\n")
+        first.stdin.flush()
+        if extra:
+            with pytest.raises(ObservationLimitError) as refused:
+                list(first)
+            assert (refused.value.reason, refused.value.measured) == ("total_stream", 6)
+        else:
+            assert list(first) == []
+        assert state.stream_accounts[0].consumed == 6
+
+
+@pytest.mark.parametrize("stderr_limit", [None, 8])
+def test_paused_save_reaches_eof_after_a_sibling_overflows(
+    stderr_limit: int | None,
+) -> None:
+    client = DockerClient(
+        client_call=[sys.executable, "-c", "import os; os.write(1, b'abcd')"]
+    )
+    policy = replace(budget(5), max_total_archive_stderr_bytes=stderr_limit)
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(policy, deadline=monotonic() + 10) as state,
+    ):
+        archive = client.image.save("sample")
+        assert next(archive) == b"abcd"
+        with (
+            copy_context().run(stream_of, STALLED_FLOOD) as sibling,
+            pytest.raises(ObservationLimitError) as overflow,
+        ):
+            list(sibling)
+        assert (overflow.value.reason, overflow.value.measured) == ("total_stream", 6)
+
+    # Only EOF remains, and the paused save retains the launch's account.
+    assert list(archive) == []
+    assert state.stream_accounts[0].consumed == 6
+
+
 def test_captured_output_is_never_charged_to_the_stream_budget() -> None:
     with observation(replace(budget(1), max_response_bytes=64)) as state:
         assert run([sys.executable, "-c", "print('x'*20, end='')"]) == "x" * 20
@@ -701,3 +757,190 @@ def test_aggregate_only_scope_outlives_its_block_without_a_timer_or_direct_stdin
         assert_reaped(stream)
     finally:
         stream.close()
+
+
+FLOOD = "import os; os.write(1,b'x'*50)"
+ARCHIVE_CLI = (
+    "import os, sys\n"
+    "if sys.argv[1:3] == ['image', 'load']:\n"
+    "    sys.stdin.buffer.read()\n"
+    "os.write(1, b'abcd')\n"
+)
+
+
+@pytest.fixture
+def payload_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Measure real reads, excluding the archive watchdog's unbudgeted 64 KiB drains."""
+    sizes: list[int] = []
+    read = os.read
+
+    def measure(fd: int, size: int) -> bytes:
+        chunk = read(fd, size)
+        if chunk and size != 65536:
+            sizes.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(os, "read", measure)
+    return sizes
+
+
+def test_an_overflowed_stream_account_is_never_spent_again() -> None:
+    with observation(budget(10)) as state:
+        with (
+            stream_of(STALLED_FLOOD) as first,
+            pytest.raises(ObservationLimitError) as stopped,
+        ):
+            list(first)
+        with (
+            stream_of(STALLED_FLOOD) as later,
+            pytest.raises(ObservationLimitError) as refused,
+        ):
+            list(later)
+
+    for failure in (stopped, refused):
+        assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+            "total_stream",
+            10,
+            11,
+        )
+    assert state.stream_accounts[0].consumed == 11
+    assert_reaped(first)
+    assert_reaped(later)
+
+
+def test_an_overflowed_response_account_is_never_spent_again() -> None:
+    flood = [sys.executable, "-c", FLOOD]
+    with observation(replace(BASE, max_total_response_bytes=10)) as state:
+        with pytest.raises(ObservationLimitError) as first:
+            run(flood)
+        with pytest.raises(ObservationLimitError) as later:
+            run(flood)
+        assert run([sys.executable, "-c", "pass"]) == ""
+
+    for failure in (first, later):
+        assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+            "total_response",
+            10,
+            11,
+        )
+    assert state.response_accounts[0].consumed == 11
+
+
+def test_streams_outliving_their_scope_share_one_detection_byte() -> None:
+    with observation(budget(10)) as state:
+        streams = [stream_of(STALLED_FLOOD) for _ in range(4)]
+
+    failures: list[ObservationLimitError] = []
+    for stream in streams:
+        with stream, pytest.raises(ObservationLimitError) as failure:
+            list(stream)
+        failures.append(failure.value)
+
+    assert {(error.reason, error.limit, error.measured) for error in failures} == {
+        ("total_stream", 10, 11)
+    }
+    assert state.stream_accounts[0].consumed == 11
+    for stream in streams:
+        assert_reaped(stream)
+
+
+def test_concurrent_captures_in_copied_contexts_share_one_detection_byte(
+    payload_reads: list[int],
+) -> None:
+    workers, limit = 4, 10
+    start = threading.Barrier(workers)
+    failures: list[ObservationLimitError] = []
+
+    def capture(fd: int) -> None:
+        start.wait(timeout=5)
+        try:
+            run([sys.executable, "-c", f"import os; os.write({fd}, b'x'*50)"])
+        except ObservationLimitError as error:
+            failures.append(error)
+
+    with observation(replace(BASE, max_total_response_bytes=limit)) as state:
+        threads = [
+            threading.Thread(target=copy_context().run, args=(capture, 1 + index % 2))
+            for index in range(workers)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+
+    assert len(failures) == workers
+    assert {(error.reason, error.limit, error.measured) for error in failures} == {
+        ("total_response", limit, limit + 1)
+    }
+    assert sum(payload_reads) == state.response_accounts[0].consumed == limit + 1
+
+
+def test_a_stream_and_archives_in_copied_contexts_share_one_detection_byte(
+    payload_reads: list[int],
+) -> None:
+    limit = 7
+    client = DockerClient(client_call=[sys.executable, "-c", ARCHIVE_CLI])
+    start = threading.Barrier(3)
+    outcomes: dict[str, object] = {}
+
+    def streamed() -> object:
+        with stream_stdout_and_stderr(client.docker_cmd) as stream:
+            return list(stream)
+
+    work: dict[str, Callable[[], object]] = {
+        "stream": streamed,
+        "load": lambda: client.image.load(b"abcd"),
+        "save": lambda: b"".join(client.image.save("sample")),
+    }
+
+    def compete(name: str) -> None:
+        start.wait(timeout=10)
+        try:
+            outcomes[name] = work[name]()
+        except ObservationLimitError as error:
+            outcomes[name] = error
+
+    before = set(threading.enumerate())
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(replace(BASE, max_total_stream_bytes=limit)) as state,
+    ):
+        workers = [
+            threading.Thread(target=copy_context().run, args=(compete, name))
+            for name in work
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+            assert not worker.is_alive()
+
+    failures = [o for o in outcomes.values() if isinstance(o, ObservationLimitError)]
+    # Twelve bytes were demanded of seven: some operation lost, none read past one
+    # detection byte.
+    assert len(outcomes) == 3 and failures
+    assert {(error.reason, error.limit, error.measured) for error in failures} == {
+        ("total_stream", limit, limit + 1)
+    }
+    assert sum(payload_reads) == state.stream_accounts[0].consumed == limit + 1
+    for thread in set(threading.enumerate()) - before:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_captured_total_response_limit_wins_a_same_read_tie_with_the_other_limits() -> (
+    None
+):
+    bounds = aggregate(5, max_response_bytes=5, max_total_response_bytes=5)
+    with observation(bounds) as state, pytest.raises(ObservationLimitError) as failure:
+        run([sys.executable, "-c", FLOOD])
+
+    assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
+        "total_response",
+        5,
+        6,
+    )
+    assert [
+        account.consumed for account in (*state.response_accounts, *state.io_accounts)
+    ] == [6, 6]

@@ -127,10 +127,9 @@ Counts measure raw bytes captured or read from each local pipe, before decoding,
 newline removal, or application transforms. They include read bytes discarded by
 a stream close or a response, stream, or buffer limit, plus any bytes a background watchdog
 thread drains in a single final pass after killing an expired or closed child.
-A failed lazy `image.save()` also counts the stderr it reads after the CLI exited;
-under a client output cap that read stops one byte past the cap, or past the
-scope's smaller `max_response_bytes`, which an overflow reports as `stderr_bytes`.
-They can be partial on timeout, failure, or early closure and do not assert how
+For a lazy `image.save()`, `stderr_bytes` counts all diagnostics read, including
+bytes read after CLI exit or discarded beyond the client retention cap.
+Counts can be partial on timeout, failure, or early closure and do not assert how
 much the child or remote workload wrote. A pipe that was read but produced no
 bytes reports `0`; inherited/uncaptured output or an unavailable capture reports
 `None`, never a fabricated zero. Totals publish only after local process and
@@ -184,7 +183,7 @@ The application must choose a positive integer `capacity` and the explicit
 `drop_policy="drop_newest"`. Admission never calls the sink: when full, the newest
 record is discarded and `dropped` increases. Launch and completion records can
 be dropped independently, so exported pairs are not guaranteed. `queued` counts
-pending records; `export_errors` counts sink failures discarded without retry.
+pending records; `export_errors` counts ordinary sink exceptions.
 `stop_reason_counts` returns a detached immutable mapping with every
 `StopReason`, zeros included. A completion or refusal offer with a `stop_reason`
 is counted before an overflow or shutdown drop, so dropped records still count,
@@ -213,9 +212,17 @@ The capacity above is illustrative, not a recommended production budget.
 `flush()` exports one finite snapshot and returns the number of successful sink
 calls. New arrivals wait for a later flush. One snapshot of at most `capacity`
 records may coexist with at most `capacity` queued records. Concurrent flushes
-are serialized. A sink's ordinary exceptions are counted and contained without
-rendering them; failed records are not retried. A sink must not recursively call
-`flush()` or `shutdown()`.
+are serialized. If the sink raises an ordinary `Exception`, the exporter
+increments `export_errors` and continues with the next record without a retry.
+A sink must not recursively call `flush()` or `shutdown()`.
+
+If the sink raises `KeyboardInterrupt`, `SystemExit` or another `BaseException`
+outside `Exception`, `flush()` and `shutdown()` count the interrupted record
+and the unattempted rest of the snapshot as `dropped` once, then re-raise the
+original exception. Unlike a record dropped on overflow, the interrupted record
+may already have been written by the sink. The exporter never replays it or
+recounts `stop_reason_counts`. Offers accepted during `flush()` remain queued
+for the next flush. An interrupted `shutdown()` leaves the exporter closed.
 
 The application owns flush scheduling, sink I/O timeouts and shutdown. `flush()`
 and `shutdown()` can block on the sink: a finite queue is not a sink-latency

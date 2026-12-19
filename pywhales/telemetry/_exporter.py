@@ -24,8 +24,12 @@ class BoundedExporter:
     No worker, timer, network connection, or automatic shutdown is created.
     The application owns calling flush and shutdown, and bounding sink latency.
     Concurrent flushes are serialized. A flush processes a finite snapshot;
-    arrivals during export remain queued for a later flush. Sink failures are
-    counted, discarded without retry, and never rendered or propagated.
+    arrivals during export remain queued for a later flush. Ordinary sink
+    exceptions are counted, discarded without retry, and never rendered or
+    propagated. A process-control BaseException, such as KeyboardInterrupt,
+    propagates unchanged after the interrupted record and the rest of its
+    snapshot are counted as dropped; the sink may already have delivered the
+    interrupted record.
     """
 
     def __init__(
@@ -79,7 +83,7 @@ class BoundedExporter:
 
     @property
     def dropped(self) -> int:
-        """Return overflow, post-shutdown, and explicit shutdown-discard counts."""
+        """Return overflow, post-shutdown, shutdown-discard, and interrupted counts."""
         with self._lock:
             return self._dropped
 
@@ -106,13 +110,23 @@ class BoundedExporter:
             return len(self._queue)
 
     def _export(self, records: tuple[TelemetryRecord, ...]) -> int:
+        """Call the sink once per record and return the successful count.
+
+        An ordinary exception counts as an export error and the next record
+        still runs. Any other BaseException counts the interrupted record and
+        every unattempted one as dropped exactly once, then propagates.
+        """
         exported = 0
-        for record in records:
+        for index, record in enumerate(records):
             try:
                 self._sink(record)
             except Exception:
                 with self._lock:
                     self._export_errors += 1
+            except BaseException:
+                with self._lock:
+                    self._dropped += len(records) - index
+                raise
             else:
                 exported += 1
         return exported
@@ -122,6 +136,10 @@ class BoundedExporter:
 
         This blocks on the application sink, not on new arrivals. The application
         must bound sink latency and must not call flush/shutdown from its sink.
+        If the sink raises a BaseException that isn't an Exception, it propagates
+        unchanged after the interrupted record and the rest of the snapshot are
+        added to dropped. Nothing is replayed, and records offered meanwhile stay
+        queued for the next flush.
         """
         with self._flush_lock:
             with self._lock:
@@ -131,6 +149,9 @@ class BoundedExporter:
 
     def shutdown(self, *, flush: bool = True) -> int:
         """Stop admission and flush or count/discard the final snapshot once.
+
+        An interrupted final export propagates as in flush. The exporter stays
+        closed and nothing is replayed, so records offered meanwhile are dropped.
 
         Args:
             flush: Export pending records when true; otherwise add them to

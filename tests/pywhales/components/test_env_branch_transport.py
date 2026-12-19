@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from pywhales import DockerClient
 from pywhales.components.buildx.cli_wrapper import BuildxCall
 from pywhales.utils import MappedProcessStream, ProcessStream
+from tests.pywhales.components.argv_fakes import Rule, calls, fake_cli_call, records
 
 type Operation = Literal[
     "create",
@@ -364,3 +365,76 @@ def test_selected_collision_rejects_before_lookup_or_image_preflight(
     assert "private" not in str(caught.value)
     lookup.assert_not_called()
     image.assert_not_called()
+
+
+@pytest.mark.parametrize("pull", ["missing", "always"])
+@pytest.mark.parametrize("operation", ["create", "run"])
+def test_strict_rejection_precedes_image_preflight(
+    operation: Literal["create", "run"],
+    pull: Literal["missing", "always"],
+    tmp_path: Path,
+) -> None:
+    client_call, log = fake_cli_call(
+        tmp_path, [Rule(match=("image", "inspect"), stdout='[{"Id": "sha256:app"}]')]
+    )
+    client = DockerClient(client_call=client_call, strict_env_transport=True)
+    assignments = {"PYTHON_VERSION": "secret-must-not-appear"}
+
+    with pytest.raises(ValueError):
+        if operation == "create":
+            client.container.create("app", envs=assignments, pull=pull)
+        else:
+            client.run("app", envs=assignments, pull=pull)
+
+    assert calls(log) == []
+
+
+@pytest.mark.parametrize("pull", ["missing", "always", "never"])
+@pytest.mark.parametrize("operation", ["create", "run"])
+def test_assignments_reach_only_the_final_container_command(
+    operation: Literal["create", "run"],
+    pull: Literal["missing", "always", "never"],
+    tmp_path: Path,
+) -> None:
+    names = ["PYWHALES_CLIENT_MARK", "PYWHALES_BRANCH_SECRET"]
+    client_call, log = fake_cli_call(
+        tmp_path,
+        [
+            Rule(
+                match=("system", "info"),
+                stdout='{"OSType": "linux", "Runtimes": {"nvidia": {}}}',
+                env=names,
+            ),
+            Rule(
+                match=("image", "inspect"),
+                stdout='[{"Id": "sha256:app"}]',
+                env=names,
+            ),
+            Rule(match=("image", "pull"), env=names),
+            Rule(match=("create",), stdout="container-id\n", env=names),
+            Rule(match=("run",), stdout="container-id\n", env=names),
+        ],
+    )
+    client = DockerClient(
+        client_call=client_call,
+        environment={"PYWHALES_CLIENT_MARK": "client"},
+        strict_env_transport=True,
+    )
+    assignments = {"PYWHALES_BRANCH_SECRET": "unique-secret-transport-value"}
+
+    if operation == "create":
+        client.create("app", envs=assignments, pull=pull, gpus="all", require_gpu=True)
+    else:
+        client.run("app", envs=assignments, pull=pull, gpus="all", require_gpu=True)
+
+    *preflights, final = records(log)
+    assert preflights[0]["argv"] == ["system", "info", "--format", "{{json .}}"]
+    for record in preflights:
+        assert record["env"] == {
+            "PYWHALES_CLIENT_MARK": "client",
+            "PYWHALES_BRANCH_SECRET": None,
+        }
+    assert final["env"] == {
+        "PYWHALES_CLIENT_MARK": "client",
+        "PYWHALES_BRANCH_SECRET": "unique-secret-transport-value",
+    }

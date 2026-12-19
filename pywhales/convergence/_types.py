@@ -8,7 +8,13 @@ from pywhales.client_config import ClientConfig
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ServiceTarget:
-    """A captured service generation and its originating client configuration."""
+    """A captured service generation and its originating client configuration.
+
+    ``fingerprint`` identifies the generation: a job's mode and task template, or,
+    for every other service, its complete desired spec. ``version`` is the revision
+    seen at capture. It is kept for the caller and never compared, because the
+    manager also advances it to report rollout status.
+    """
 
     client_config: ClientConfig = field(repr=False, compare=False)
     service_id: str

@@ -63,7 +63,7 @@
   `ValidationError`. Never catch broadly: store, identity and description errors, the lease-renewal `RuntimeError` and
   `AdmissionError` subclasses propagate unchanged. Store conflicts and outages halt the pass with no
   further adapter action. `AdmittedReconciliation` defers the whole pass; adapters must not nest admission. A spec for
-  another endpoint fails in `submit` and `claim`; an admission owner for another endpoint fails at construction.
+  another endpoint fails in `submit` and `claim`; an admission owner for another endpoint fails at construction. Construction also builds one inert `owner.request(pressure, queue_timeout)` and drops it, so an unconfigured class or invalid queue timeout raises `ValueError` before any entry is claimed, takes no capacity, consumes no timeout and touches neither journal nor adapters; `reconcile` still activates a fresh request each pass.
 
 ## Adapters
 
@@ -78,7 +78,7 @@
 
 - `tests/pywhales/test_reconciliation.py` and `test_reconciliation_store.py`: controller flows, ownership, CAS, leases,
   and injected-clock renewal (`Clock` lives in `test_reconciliation.py`); no sleeps.
-- `tests/pywhales/test_reconciliation_recovery.py`: store faults, lease expiry, admission, no-replay recovery, renewal
+- `tests/pywhales/test_reconciliation_recovery.py`, `test_reconciliation_admission.py` and `test_reconciliation_leases.py` (`FaultStore` lives in `reconciliation_fakes.py`): store faults, lease expiry, admission, no-replay recovery, renewal
   outages and takeover after an observer stops renewing.
 - `tests/pywhales/test_reconciliation_ownership.py`: 64-character bounds round-trip through storage labels.
 - `test_reconciliation.py::test_real_cli_completion_failure_is_journaled_as_a_closed_reason` guards completion failure projection without raw payloads.

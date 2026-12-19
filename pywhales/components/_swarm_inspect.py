@@ -59,7 +59,9 @@ def parse_swarm_inspect_results[InspectResultT: SwarmInspectResult](
 
     Returns:
         Identity and snapshot pairs in request order. Exact IDs take precedence
-        over exact names (hostnames for nodes), then unique ID prefixes.
+        over exact names (hostnames for nodes), then unique ID prefixes. Pairs
+        for a repeated identity hold separate snapshots, so no two handles share
+        nested data.
 
     Raises:
         ParsingError: If response shape, identities, reference resolution, snapshot
@@ -83,7 +85,9 @@ def associate_swarm_inspect_results[InspectResultT: SwarmInspectResult](
 
     References resolve through indexes built once per call, never by scanning every
     snapshot per reference, and the name and prefix indexes only when an exact ID
-    misses. Match counts are distinct identities.
+    misses. Match counts are distinct identities. Resolved multiplicities equal the
+    record counts, so every reference takes its own parsed record and nothing is
+    copied.
 
     Args:
         results: Parsed models of one or more launches for the same references.
@@ -92,44 +96,44 @@ def associate_swarm_inspect_results[InspectResultT: SwarmInspectResult](
 
     Returns:
         Identity and snapshot pairs in request order. Exact IDs take precedence
-        over exact names (hostnames for nodes), then unique ID prefixes.
+        over exact names (hostnames for nodes), then unique ID prefixes. A repeated
+        identity hands out its equal records from `results` in response order.
 
     Raises:
         ParsingError: If an identity is missing, one identity has differing
             snapshots, the first unresolved reference in request order matches
             other than one identity, or resolved multiplicities differ.
     """
-    snapshots: dict[str, InspectResultT] = {}
-    identities: list[str] = []
+    parsed: dict[str, list[InspectResultT]] = {}
     for result in results:
         identity = result.id
         if identity is None or identity == "":
             raise ParsingError("Missing Swarm inspect identity")
-        if identity in snapshots and snapshots[identity] != result:
+        records = parsed.setdefault(identity, [])
+        if records and records[0] != result:
             raise ParsingError(
                 f"Inconsistent inspect snapshot for {identity!r}"
                 if raw_diagnostics
                 else "Inconsistent inspect snapshot"
             )
-        snapshots[identity] = result
-        identities.append(identity)
+        records.append(result)
 
     names: dict[str, list[str]] | None = None
     ordered: list[str] = []
-    resolved: list[tuple[str, InspectResultT]] = []
+    resolved: list[str] = []
     for reference in references:
-        if reference in snapshots:
-            resolved.append((reference, snapshots[reference]))
+        if reference in parsed:
+            resolved.append(reference)
             continue
         matches: Sequence[str] = ()
         if reference:
             if names is None:
                 names = {}
-                for identity, result in snapshots.items():
-                    name = _inspect_name(result)
+                for identity, records in parsed.items():
+                    name = _inspect_name(records[0])
                     if name is not None:
                         names.setdefault(name, []).append(identity)
-                ordered = sorted(snapshots)
+                ordered = sorted(parsed)
             matches = names.get(reference) or _prefixed(ordered, reference)
         if len(matches) != 1:
             raise ParsingError(
@@ -137,7 +141,10 @@ def associate_swarm_inspect_results[InspectResultT: SwarmInspectResult](
                 if raw_diagnostics
                 else f"Expected one inspect identity for the requested reference, received {len(matches)}"
             )
-        resolved.append((matches[0], snapshots[matches[0]]))
-    if Counter(identity for identity, _ in resolved) != Counter(identities):
+        resolved.append(matches[0])
+    if Counter(resolved) != Counter(
+        {identity: len(records) for identity, records in parsed.items()}
+    ):
         raise ParsingError("Inspect identities do not match requested multiplicities")
-    return resolved
+    unclaimed = {identity: iter(records) for identity, records in parsed.items()}
+    return [(identity, next(unclaimed[identity])) for identity in resolved]

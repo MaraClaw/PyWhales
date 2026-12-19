@@ -160,6 +160,53 @@ def test_error_exit_when_real_cli_receives_missing_authorization(
     assert completed.stdout == ""
 
 
+@pytest.mark.parametrize("kind", ["manifest", "evidence"])
+def test_error_exit_when_real_cli_receives_overflowing_stable_observations(
+    kind: str, tmp_path: Path
+) -> None:
+    # Given a manifest, alone or inside evidence, counting the decimal value of 2**1024.
+    manifest = json.loads((FIXTURES / "synthetic-runnable.json").read_text())
+    manifest["budgets"]["stable_observations"] = 2**1024
+    document = (
+        manifest
+        if kind == "manifest"
+        else {
+            "manifest": manifest,
+            "support": json.loads((FIXTURES / "support-matrix.json").read_text()),
+            "result": json.loads((FIXTURES / "synthetic-result.json").read_text()),
+        }
+    )
+    path = tmp_path / "secret-budgets.json"
+    path.write_text(json.dumps(document))
+
+    # When the actual CLI validates it with Docker absent from PATH.
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.fleet_contract",
+            "validate",
+            kind,
+            "--input",
+            str(path),
+        ],
+        env={**os.environ, "PATH": str(tmp_path)},
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+
+    # Then the existing closed rejection replaces the arithmetic error.
+    assert completed.returncode == 2 and completed.stdout == ""
+    errors = json.loads(completed.stderr)["errors"]
+    prefix = "$.budgets" if kind == "manifest" else "$.manifest.budgets"
+    assert {"code": "invalid", "path": f"{prefix}.field"} in errors
+    assert {error["code"] for error in errors} <= {"missing", "invalid"}
+    assert "secret" not in completed.stderr
+    assert str(2**1024) not in completed.stderr
+
+
 def test_argument_errors_when_secret_values_are_supplied(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

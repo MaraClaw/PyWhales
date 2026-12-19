@@ -5,6 +5,7 @@ from typing import assert_never
 
 from pydantic import ValidationError
 
+from pywhales.admission import AdmissionRequest
 from pywhales.client_config import ClientNotFoundError, ParsingError
 from pywhales.convergence import Cancelled, Deadline, Failure, Outcome, Success
 from pywhales.exceptions import (
@@ -50,6 +51,11 @@ _ADAPTER_ERRORS = (
     ClientNotFoundError,
     ValidationError,
 )
+
+
+def _request(admission: AdmittedReconciliation) -> AdmissionRequest:
+    """Return a fresh inert request; building it validates the class and timeout."""
+    return admission.owner.request(admission.pressure, admission.queue_timeout)
 
 
 def _outcome(progress: Progress, outcome: Outcome) -> Progress:
@@ -145,12 +151,25 @@ class Controller:
         *,
         admission: AdmittedReconciliation | None = None,
     ) -> None:
-        """Bind a store and endpoint; optionally defer each pass behind admission."""
-        if (
-            admission is not None
-            and admission.owner.snapshot().endpoint != adapters.endpoint
-        ):
-            raise IdentityConflict()
+        """Bind a store and endpoint; optionally defer each pass behind admission.
+
+        Args:
+            store: Journal that holds operation state and leases.
+            adapters: Explicit adapters bound to the one endpoint this controller serves.
+            admission: Optional outer permit for each pass. Its owner, class and
+                queue timeout are validated here without queueing or consuming
+                the timeout, so a bad setting fails before any operation is
+                claimed. Each pass still activates a fresh request.
+
+        Raises:
+            IdentityConflict: The admission owner serves another endpoint.
+            ValueError: The pressure class isn't configured on the admission
+                owner, or the queue timeout isn't positive, finite seconds or None.
+        """
+        if admission is not None:
+            if admission.owner.snapshot().endpoint != adapters.endpoint:
+                raise IdentityConflict()
+            _request(admission)
         self.store = store
         self.adapters = adapters
         self.admission = admission
@@ -187,9 +206,7 @@ class Controller:
         """
         self._endpoint(claimed.spec)
         if self.admission is not None:
-            return self.admission.owner.request(
-                self.admission.pressure, self.admission.queue_timeout
-            ).call(lambda: self._pass(claimed))
+            return _request(self.admission).call(lambda: self._pass(claimed))
         return self._pass(claimed)
 
     def _context(self, entry: JournalEntry) -> ActionContext:

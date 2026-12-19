@@ -230,7 +230,7 @@ class NetworkCLI(DockerCLICaller):
         try:
             run(full_cmd)
         finally:
-            release_pins([network])
+            release_pins([network, container])
 
     def create(
         self,
@@ -336,7 +336,7 @@ class NetworkCLI(DockerCLICaller):
         try:
             run(full_cmd)
         finally:
-            release_pins([network])
+            release_pins([network, container])
 
     def exists(
         self,
@@ -459,9 +459,11 @@ class NetworkCLI(DockerCLICaller):
         ]
         if not hydrate:
             return networks
+        command = [*self.docker_cmd, "network", "inspect"]
         return hydrate_handles(
             networks,
-            lambda ids: run([*self.docker_cmd, "network", "inspect", *ids]),
+            command,
+            lambda ids: run([*command, *ids]),
             NoSuchNetwork,
         )
 

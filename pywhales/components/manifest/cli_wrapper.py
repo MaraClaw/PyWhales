@@ -101,7 +101,7 @@ class ManifestList(ReloadableObjectFromJson[ManifestListInspectResult]):
 
     @override
     def __repr__(self) -> str:
-        return f"pywhales.ManifestList(name='{self.name}')"
+        return f"pywhales.ManifestList(name='{getattr(self, 'reference', None)}')"
 
     def remove(self) -> None:
         """Remove this local Docker manifest list.

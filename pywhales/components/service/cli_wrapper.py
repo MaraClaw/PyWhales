@@ -980,24 +980,28 @@ class ServiceCLI(DockerCLICaller):
     ) -> builtins.list[Service]:
         """List services in the selected Swarm.
 
+        `service list` prints truncated IDs, so the listing launch is followed by
+        one resolving launch per chunk of at most 100 listed IDs, and with
+        `hydrate` by one inspect launch per chunk of full IDs. An empty listing
+        launches nothing more. A service removed while a chunk is resolved or
+        inspected is omitted, at the cost of extra probes of that chunk only.
+
         Args:
             filters: Docker filter pairs; the default selects all services.
-            hydrate: If `True`, resolve the truncated listed IDs and inspect the
-                full IDs in bounded batches, so a listing costs one launch, one
-                to resolve the IDs and one per chunk, and reading properties
-                costs none. Snapshots stay pinned until `reload()` or a
-                mutating call on the handle, and services removed before the
-                resolution or the inspect are omitted. If `False`, each handle
-                inspects lazily on first property access.
+            hydrate: If `True`, inspect the full IDs in bounded batches, so
+                reading properties costs no launch. Snapshots stay pinned until
+                `reload()` or a mutating call on the handle. If `False`, each
+                handle inspects lazily on first property access and is never
+                pinned.
 
         Returns:
-            Service handles with full IDs in CLI output order. Nonempty results
-            require a second CLI call to resolve the truncated IDs returned by
-            service list.
+            Service handles with full IDs in CLI output order.
 
         Raises:
             ParsingError: A resolution or hydration response is malformed or does
                 not match the listed IDs.
+            DockerException: A launch fails for a reason other than a service
+                having been removed.
         """
         if isinstance(filters, Mapping):
             raise TypeError("filters must be an iterable of pairs, not a mapping")
@@ -1014,44 +1018,18 @@ class ServiceCLI(DockerCLICaller):
         if ids_truncated == []:
             return []
 
-        if hydrate:
-            full_ids = resolve_identities(
-                ids_truncated,
-                lambda ids: run(
-                    [
-                        *self.docker_cmd,
-                        "service",
-                        "inspect",
-                        *ids,
-                        "--format",
-                        "{{.ID}}",
-                    ]
-                ),
-                NoSuchService,
-            )
-            return hydrate_handles(
-                [
-                    Service(self.client_config, id_, is_immutable_id=True)
-                    for id_ in full_ids
-                ],
-                lambda ids: run([*self.docker_cmd, "service", "inspect", *ids]),
-                NoSuchService,
-            )
+        command = [*self.docker_cmd, "service", "inspect"]
 
-        full_cmd = [
-            *self.docker_cmd,
-            "service",
-            "inspect",
-            *ids_truncated,
-            "--format",
-            "{{.ID}}",
-        ]
-        ids_not_truncated = run(full_cmd).splitlines()
+        def launch(args: Sequence[str]) -> str:
+            return run([*command, *args])
 
-        return [
-            Service(self.client_config, x, is_immutable_id=True)
-            for x in ids_not_truncated
+        full_ids = resolve_identities(ids_truncated, command, launch, NoSuchService)
+        services = [
+            Service(self.client_config, id_, is_immutable_id=True) for id_ in full_ids
         ]
+        if not hydrate:
+            return services
+        return hydrate_handles(services, command, launch, NoSuchService)
 
     def ps(
         self,

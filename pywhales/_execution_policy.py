@@ -18,6 +18,7 @@ from pywhales._environment import (
     copy_environment,
     resolve_environment,
 )
+from pywhales._execution_limits import validate_byte_budget, validate_idle_timeout
 from pywhales.telemetry import TelemetryObserver
 
 if TYPE_CHECKING:
@@ -92,6 +93,9 @@ class ExecutionPolicySource(Protocol):
 class ExecutionPolicy:
     """Immutable stream and diagnostic settings for one subprocess launch.
 
+    Construction rejects a limit the client constructor would reject, so a
+    snapshot never holds one.
+
     Attributes:
         stream_buffer_bytes: Retained-output budget in bytes; ``None`` is
             unbounded. Queue payload, pending records, and stderr history have
@@ -123,6 +127,22 @@ class ExecutionPolicy:
     max_captured_output_bytes: int | None = None
     post_exit_drain_idle_timeout: float | None = None
     stream_stderr_retention_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        """Reject a limit the client constructor would reject.
+
+        Raises:
+            ValueError: If a byte limit is not a positive integer or ``None``, or
+                the idle drain bound is not positive finite seconds or ``None``.
+        """
+        validate_idle_timeout(self.post_exit_drain_idle_timeout)
+        validate_byte_budget("stream_buffer_bytes", self.stream_buffer_bytes)
+        validate_byte_budget(
+            "max_captured_output_bytes", self.max_captured_output_bytes
+        )
+        validate_byte_budget(
+            "stream_stderr_retention_bytes", self.stream_stderr_retention_bytes
+        )
 
     def collected_output_limit(
         self, observation: ObservationState | None
@@ -242,6 +262,11 @@ def get_execution_policy(command: Sequence[object]) -> ExecutionPolicy:
         Current source settings, retaining environment validation failures for
         resolution after any bound container snapshot is applied. Without a policy
         carrier, use safe diagnostics and an unbounded stream budget.
+
+    Raises:
+        ValueError: If a sampled byte limit or the post-exit idle bound breaks the
+            client constructor's rules. Each setting is read once, and the value
+            read is the one validated and returned.
     """
     if command and isinstance(command[0], PolicyExecutable):
         source = command[0].policy_source

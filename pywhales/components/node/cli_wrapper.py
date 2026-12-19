@@ -298,16 +298,17 @@ class NodeCLI(DockerCLICaller):
         nodes = [Node(self.client_config, x, is_immutable_id=True) for x in all_ids]
         if not hydrate:
             return nodes
+        command = [*self.docker_cmd, "node", "inspect"]
 
         def inspect_json(identities: Sequence[str]) -> str:
             try:
-                return run([*self.docker_cmd, "node", "inspect", *identities])
+                return run([*command, *identities])
             except DockerException as error:
                 if _names_only_missing_nodes(error, identities):
                     raise _NodeGone(error.docker_command, error.return_code) from error
                 raise
 
-        return hydrate_handles(nodes, inspect_json, _NodeGone)
+        return hydrate_handles(nodes, command, inspect_json, _NodeGone)
 
     def promote(self, x: ValidNode | Iterable[ValidNode]) -> None:
         """Promote one or more Swarm nodes to managers.

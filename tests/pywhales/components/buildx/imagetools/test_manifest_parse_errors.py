@@ -28,6 +28,16 @@ PAYLOADS: Final = {
         ValueError,
         True,
     ),
+    "missing-schema-version": (
+        json.dumps({"mediaType": SECRET}).encode(),
+        ValueError,
+        True,
+    ),
+    "invalid-nested-without-media-type": (
+        json.dumps({"schemaVersion": 2, "layers": [{"size": [SECRET]}]}).encode(),
+        ValueError,
+        True,
+    ),
 }
 
 

@@ -29,6 +29,10 @@ def _fan_out(context: Context) -> int:
     return WORKERS if allowance is None else max(1, min(WORKERS, allowance))
 
 
+class _TransferFailed(Exception):
+    """Signal a recorded worker failure through a pool that catches only Exception."""
+
+
 def map_in_contexts[T, R](
     function: Callable[[T], R], arguments: Iterable[T]
 ) -> list[R]:
@@ -38,9 +42,10 @@ def map_in_contexts[T, R](
     calling thread, so workers see the caller's observation scope and execution
     settings like a single transfer does. A context can be entered by only one
     thread at a time, so sharing one across workers would raise ``RuntimeError``.
-    The first failure terminates the pool, which drops queued calls; calls that
-    already run cannot be interrupted. On success the workers have exited. The pool
-    fits the caller's remaining observation child slots, not below one.
+    Workers take one reference at a time. The first failure stops queued calls;
+    active calls finish before the caller receives the original exception. An
+    interrupt in the caller takes precedence. The pool fits the caller's
+    remaining observation child slots, not below one.
 
     Args:
         function: Task applied to one argument on a worker thread.
@@ -57,25 +62,27 @@ def map_in_contexts[T, R](
     def run_one(context: Context, argument: T) -> R:
         with failure_lock:
             if failures:
-                raise failures[0]
+                raise _TransferFailed
         try:
             return context.run(function, argument)
         except BaseException as error:
             with failure_lock:
                 if not failures:
                     failures.append(error)
-            raise
+            # A BaseException escaping the worker would leave starmap waiting
+            # forever for that worker's result.
+            raise _TransferFailed from None
 
-    with ThreadPool(workers) as pool:
-        try:
-            results = pool.starmap(run_one, tasks)
-        except BaseException:
-            if failures:
-                raise failures[0] from None
-            raise
-        pool.close()
+    pool = ThreadPool(workers)
+    try:
+        return pool.starmap(run_one, tasks, chunksize=1)
+    except _TransferFailed:
+        raise failures[0] from None
+    finally:
+        # terminate discards pending work on a caller interrupt, but doesn't
+        # join threads that are still inside Docker calls.
+        pool.terminate()
         pool.join()
-    return results
 
 
 class _MultiImageCore:

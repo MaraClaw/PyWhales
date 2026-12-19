@@ -725,6 +725,66 @@ def test_capture_helper_start_failure_unwinds_child_and_pipes(
     assert set(threading.enumerate()) == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX wake sockets and passed fds")
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("own_group", [True, False])
+@pytest.mark.parametrize("failure", ["wake_socket", "exit_watcher"])
+def test_unobserved_capture_setup_failure_kills_the_child_before_reaping_it(
+    failure: Literal["wake_socket", "exit_watcher"],
+    own_group: bool,
+    children: list[subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("pywhales.utils.isolates", lambda *fds, tty=False: own_group)
+    client = DockerClient(client_call=[sys.executable], max_captured_output_bytes=1024)
+    with Grandchild() as child:
+        error: Exception
+
+        def fail() -> None:
+            # Fail only once the silent launch has a descendant to stop.
+            child.started()
+            raise error
+
+        match failure:
+            case "wake_socket":
+                error = OSError(errno.EMFILE, "Too many open files")
+                monkeypatch.setattr("pywhales._readiness.socket.socketpair", fail)
+            case "exit_watcher":
+                error = RuntimeError("can't start new thread")
+
+                class FailingThread(Thread):
+                    @override
+                    def start(self) -> None:
+                        fail()
+
+                monkeypatch.setattr("pywhales._readiness.Thread", FailingThread)
+            case unreachable:
+                assert_never(unreachable)
+
+        capture = capture_in_thread(
+            [*client.docker_cmd, "-c", holder("signal.pause()\n"), *child.argv],
+            pass_fds=child.fds,
+            input=b"go",
+            observed=False,
+        )
+        capture.thread.join(timeout=10)
+        stuck = capture.thread.is_alive()
+        if stuck:
+            # Bounded rescue: end the child so the blocked caller can finish.
+            children[0].kill()
+            capture.thread.join(timeout=5)
+        assert capture.outcome == [error]
+        assert not stuck, "setup failure left the caller waiting for a running child"
+        if own_group:
+            child.assert_gone()
+        else:
+            child.assert_alive()
+
+    (process,) = children
+    assert process.returncode == -signal.SIGKILL
+    assert_released(process)
+
+
 COUNT_STDIN = "import sys; sys.stdout.write(str(len(sys.stdin.buffer.read())))"
 NEVER_READS_STDIN = "import threading; threading.Event().wait()"
 
@@ -1429,7 +1489,8 @@ def test_lazy_save_releases_at_reap_before_resume_and_close_never_releases_twice
             assert iterator.launch_accounts[0].consumed == 1
             assert creator.launch_accounts[0].consumed == 1
             assert owners[0]._scope is iterator
-            assert owners[0]._reaper is None
+            assert owners[0]._reaper is not None
+            assert owners[0]._remaining() is None
             with stream_stdout_and_stderr(
                 [sys.executable, "-c", "import threading; threading.Event().wait()"]
             ):
@@ -1570,6 +1631,7 @@ def test_terminal_child_paths_return_capacity_without_refunding_attempts(
         ("archive_load", 2),
         ("archive_save", 1),
         ("archive_save", 2),
+        ("archive_save", 3),
         ("archive_load", 0),
         ("archive_save", 0),
     ],
@@ -2155,12 +2217,14 @@ def failing_save_client(
     )
 
 
-def enter_save_read(stack: ExitStack, variant: str) -> float | None:
+def enter_save_read(
+    stack: ExitStack, variant: str, response: int = 1024
+) -> float | None:
     """Enter the scope that picks how a failed save's stderr is read."""
     if variant == "event-token":
-        stack.enter_context(observation(policy(), cancel=Event()))
+        stack.enter_context(observation(policy(response), cancel=Event()))
     elif variant == "cancel-token":
-        stack.enter_context(observation(policy(), cancel=CancelToken()))
+        stack.enter_context(observation(policy(response), cancel=CancelToken()))
     return 30 if variant == "timeout" else None
 
 
@@ -2192,7 +2256,7 @@ def test_failed_archive_save_stderr_passes_the_client_cap_by_exactly_one_byte(
 
 
 @pytest.mark.usefixtures("owned_threads_end")
-@pytest.mark.parametrize("idle", [None, 5.0], ids=["blocking", "nonblocking"])
+@pytest.mark.parametrize("idle", [None, 5.0], ids=["no-idle-bound", "idle-bound"])
 def test_failed_archive_save_stderr_reads_are_not_sized_by_a_huge_cap(
     idle: float | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2292,8 +2356,324 @@ def test_post_exit_stderr_is_not_charged_so_no_such_image_keeps_its_precedence()
         list(client.image.save("sample"))
 
     (owner,) = owners
+    assert owner.concurrent and not owner.charged
     assert state.io_accounts[0].consumed == 2
     assert owner.stderr_bytes is not None and owner.stderr_bytes > 0
+
+
+FLOOD = 3 * 65536
+BLOCK = 65536
+
+
+def completes_within[T](
+    call: Callable[[], T], children: Sequence[subprocess.Popen[bytes]]
+) -> T:
+    """Run ``call`` here on a thread; if it stays blocked, kill ``children`` and fail."""
+    outcome: list[T | BaseException] = []
+
+    def run_call() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as error:
+            outcome.append(error)
+
+    worker = Thread(target=copy_context().run, args=(run_call,), daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    if worker.is_alive():
+        for child in children:
+            child.kill()
+        worker.join(timeout=5)
+        pytest.fail("the call stayed blocked")
+    result = outcome[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def first_block(archive: Iterator[bytes]) -> bytes:
+    """Read ``BLOCK`` archive bytes, however a bounded save splits them."""
+    block = b""
+    while len(block) < BLOCK:
+        block += next(archive)
+    return block
+
+
+def flooding_save_client(
+    flood: int,
+    *,
+    tail: bytes = b"",
+    status: int,
+    cap: int | None = None,
+    idle: float | None = None,
+    observer: Callable[[TelemetryRecord], None] | None = None,
+) -> DockerClient:
+    """Return a client whose save CLI fills stderr with ``flood`` bytes, then the archive."""
+    code = (
+        "import os, sys\n"
+        "out, err = sys.stdout.buffer, sys.stderr.buffer\n"
+        f"err.write(b'e' * {flood} + {tail!r}); err.flush()\n"
+        "out.write(b'archive'); out.flush()\n"
+        f"os._exit({status})"
+    )
+    return DockerClient(
+        client_call=[sys.executable, "-c", code],
+        max_captured_output_bytes=cap,
+        post_exit_drain_idle_timeout=idle,
+        telemetry_observer=observer,
+    )
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("variant", SAVE_READS)
+@pytest.mark.parametrize("fits", [True, False], ids=["exact", "one-byte-over"])
+def test_failed_archive_save_with_flooded_stderr_passes_the_client_cap_by_one_byte(
+    variant: str, fits: bool, children: list[subprocess.Popen[bytes]]
+) -> None:
+    cap = FLOOD if fits else FLOOD - 1
+    idle = 5.0 if variant == "idle" else None
+    client = flooding_save_client(FLOOD, status=3, cap=cap, idle=idle)
+
+    with ExitStack() as stack, patch.object(client.image, "inspect", return_value=[]):
+        timeout = enter_save_read(stack, variant, 2 * FLOOD)
+        archive = client.image.save("sample", timeout=timeout)
+        if fits:
+            with pytest.raises(DockerException) as failed:
+                completes_within(lambda: list(archive), children)
+            assert (failed.value.return_code, failed.value.stderr) == (3, "e" * FLOOD)
+        else:
+            with pytest.raises(ObservationLimitError) as overflow:
+                completes_within(lambda: list(archive), children)
+            assert (
+                overflow.value.reason,
+                overflow.value.limit,
+                overflow.value.measured,
+            ) == ("response", cap, cap + 1)
+
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("variant", SAVE_READS)
+def test_successful_archive_save_ignores_flooded_stderr_over_the_client_cap(
+    variant: str, children: list[subprocess.Popen[bytes]]
+) -> None:
+    records: list[TelemetryRecord] = []
+    idle = 5.0 if variant == "idle" else None
+    client = flooding_save_client(
+        FLOOD, status=0, cap=64, idle=idle, observer=records.append
+    )
+
+    with ExitStack() as stack, patch.object(client.image, "inspect", return_value=[]):
+        timeout = enter_save_read(stack, variant)
+        archive = client.image.save("sample", timeout=timeout)
+        assert completes_within(lambda: b"".join(archive), children) == b"archive"
+
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (completed.outcome, completed.stop_reason, completed.return_code) == (
+        "success",
+        None,
+        0,
+    )
+    # Reading went on past the cap: the CLI could not have finished otherwise.
+    assert completed.stderr_bytes is not None and completed.stderr_bytes > 64
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize(
+    ("excess", "error"), [(0, NoSuchImage), (1, ObservationLimitError)]
+)
+def test_failed_archive_save_with_flooded_stderr_reports_no_such_image_within_the_cap(
+    excess: int, error: type[Exception], children: list[subprocess.Popen[bytes]]
+) -> None:
+    message = b"Error response from daemon: No such image: sample"
+    client = flooding_save_client(
+        FLOOD, tail=message, status=1, cap=FLOOD + len(message) - excess
+    )
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        pytest.raises(error) as raised,
+    ):
+        completes_within(lambda: list(client.image.save("sample")), children)
+
+    if isinstance(raised.value, NoSuchImage):
+        assert raised.value.stderr == "e" * FLOOD + message.decode()
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize(
+    ("flood", "cap", "outcome", "exact"),
+    [
+        (64, 64, "failure", True),
+        (100, 64, "limit", True),
+        (FLOOD, FLOOD, "failure", True),
+        (FLOOD, 64, "limit", False),
+    ],
+    ids=["exact-fit", "one-write-over", "flood-exact-fit", "flood-over"],
+)
+def test_failed_archive_save_telemetry_counts_every_stderr_byte_it_read(
+    flood: int,
+    cap: int,
+    outcome: str,
+    exact: bool,
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    records: list[TelemetryRecord] = []
+    client = flooding_save_client(flood, status=3, cap=cap, observer=records.append)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        pytest.raises(
+            DockerException if outcome == "failure" else ObservationLimitError
+        ),
+    ):
+        completes_within(lambda: list(client.image.save("sample")), children)
+
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (completed.outcome, completed.return_code) == (outcome, 3)
+    # Draining goes on past the cap, so telemetry holds what was read, not cap + 1.
+    assert completed.stderr_bytes is not None
+    if exact:
+        assert completed.stderr_bytes == flood
+    else:
+        assert cap < completed.stderr_bytes <= flood
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_flooded_lazy_save_returns_its_child_slot_at_reap_while_the_consumer_pauses(
+    children: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reaped = Event()
+    release = _ChildReservation.release
+
+    def released(self: _ChildReservation) -> None:
+        release(self)
+        reaped.set()
+
+    monkeypatch.setattr(_ChildReservation, "release", released)
+    code = (
+        "import os, sys\n"
+        f"sys.stdout.buffer.write(b'a' * {BLOCK}); sys.stdout.buffer.flush()\n"
+        f"sys.stderr.buffer.write(b'e' * {FLOOD}); sys.stderr.buffer.flush()\n"
+        "os._exit(0)"
+    )
+    client = DockerClient(client_call=[sys.executable, "-c", code])
+    bounds = replace(policy(), max_concurrent_children=1)
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(bounds) as state,
+    ):
+        saved = client.image.save("sample")
+        assert isinstance(saved, Generator)
+        try:
+            # Given a consumer paused after its first block while the CLI fills
+            # stderr past any pipe and exits.
+            assert first_block(saved) == b"a" * BLOCK
+
+            # Then the slot came back at reap, not when the consumer resumes.
+            assert reaped.wait(timeout=5)
+            assert state.child_accounts[0].consumed == 0
+            assert run([sys.executable, "-c", "print('reused')"]) == "reused"
+        finally:
+            saved.close()
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_flooded_stderr_charges_no_stream_or_aggregate_budget(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = flooding_save_client(FLOOD, status=0)
+    bounds = replace(policy(), max_total_stream_bytes=7, max_total_io_bytes=7)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(bounds) as state,
+    ):
+        archive = client.image.save("sample")
+        assert completes_within(lambda: b"".join(archive), children) == b"archive"
+
+    assert (state.stream_accounts[0].consumed, state.io_accounts[0].consumed) == (7, 7)
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize(("status", "allowance"), [(3, 2 * FLOOD), (0, 64)])
+def test_flooded_archive_save_keeps_the_diagnostic_allowance_precedence(
+    status: int, allowance: int, children: list[subprocess.Popen[bytes]]
+) -> None:
+    client = flooding_save_client(FLOOD, status=status, cap=64)
+
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        observation(diagnostic_policy(allowance)),
+    ):
+        archive = client.image.save("sample")
+        if status:
+            # Within its allowance the client cap never applies.
+            with pytest.raises(DockerException) as failed:
+                completes_within(lambda: list(archive), children)
+            assert failed.value.stderr == "e" * FLOOD
+        else:
+            # Past it, even a successful save stops with the allowance's own reason.
+            with pytest.raises(ObservationLimitError) as overflow:
+                completes_within(lambda: list(archive), children)
+            assert (
+                overflow.value.reason,
+                overflow.value.limit,
+                overflow.value.measured,
+            ) == ("total_archive_stderr", allowance, allowance + 1)
+
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("fail_at", [0, 1, 2, 3])
+def test_default_lazy_save_partial_setup_unwinds_every_started_worker(
+    fail_at: int,
+    children: list[subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = 0
+    start = Thread.start
+    error = RuntimeError("diagnostic setup")
+
+    def failing_start(self: Thread) -> None:
+        nonlocal started
+        started += 1
+        if started == fail_at:
+            raise error
+        start(self)
+
+    def failing_pipe(fd: int, blocking: bool) -> None:
+        raise error
+
+    client = DockerClient(
+        client_call=[sys.executable, "-c", "import os; os.write(1, b'archive')"]
+    )
+    with (
+        monkeypatch.context() as setup,
+        patch.object(
+            pywhales._readiness, "reap_launch", wraps=pywhales._readiness.reap_launch
+        ) as reap,
+    ):
+        setup.setattr(Thread, "start", failing_start)
+        if fail_at == 0:
+            setup.setattr(os, "set_blocking", failing_pipe)
+        with (
+            patch.object(client.image, "inspect", return_value=[]),
+            pytest.raises(RuntimeError) as failure,
+        ):
+            next(client.image.save("sample"))
+
+    assert failure.value is error
+    assert len(children) == 1
+    assert_released(children[0])
+    reap.assert_called_once_with(children[0])
 
 
 @pytest.mark.usefixtures("owned_threads_end")
@@ -2390,7 +2770,7 @@ def test_readiness_waits_hold_no_aggregate_account_lock(
                 cancel.set()
 
     ready = CapturePipes.ready
-    wait = ArchiveDeadline._wait
+    wait = ArchiveDeadline._wait_concurrent
 
     def captured_ready(
         self: CapturePipes, timeout: float | None
@@ -2402,13 +2782,20 @@ def test_readiness_waits_hold_no_aggregate_account_lock(
         check_then_stop()
         wait_ready(fd, latch=latch)
 
-    def archive_wait(self: ArchiveDeadline, pipe: IO[bytes], *, writable: bool) -> bool:
-        check_then_stop()
-        return wait(self, pipe, writable=writable)
+    def archive_wait(
+        self: ArchiveDeadline,
+        pipe: IO[bytes],
+        *,
+        writable: bool,
+        started: float | None = None,
+    ) -> float | None:
+        if pipe is self.process.stdout:
+            check_then_stop()
+        return wait(self, pipe, writable=writable, started=started)
 
     monkeypatch.setattr(CapturePipes, "ready", captured_ready)
     monkeypatch.setattr("pywhales._process_stream.wait_ready", stream_wait)
-    monkeypatch.setattr(ArchiveDeadline, "_wait", archive_wait)
+    monkeypatch.setattr(ArchiveDeadline, "_wait_concurrent", archive_wait)
     with (
         patch.object(client.image, "inspect", return_value=[]),
         pytest.raises(ObservationCancelled),
@@ -2421,7 +2808,7 @@ def test_readiness_waits_hold_no_aggregate_account_lock(
                 with stream_stdout_and_stderr(client.docker_cmd) as stream:
                     list(stream)
             case "archive_save":
-                next(client.image.save("sample"))
+                next(client.image.save("sample", timeout=5))
             case _:
                 raise AssertionError(family)
 
@@ -2763,3 +3150,138 @@ def test_observed_run_stop_kills_the_cli_process_group(
         grandchild.assert_gone()
         if isinstance(raised.value, DockerTimeout):
             assert raised.value.return_code == -signal.SIGKILL
+
+
+type LaunchFamily = Literal["captured", "stream", "archive_load", "archive_save"]
+
+
+def complete_one_launch(client: DockerClient, family: LaunchFamily) -> None:
+    """Run one launch of the family against the shared fake archive CLI."""
+    match family:
+        case "captured":
+            assert run(client.docker_cmd) == "stream"
+        case "stream":
+            with stream_stdout_and_stderr(client.docker_cmd) as stream:
+                assert list(stream)
+        case "archive_load":
+            assert client.image.load(b"archive") == ["sample"]
+        case "archive_save":
+            with patch.object(client.image, "inspect", return_value=[]):
+                assert b"".join(client.image.save("sample")) == b"archive"
+        case unreachable:
+            assert_never(unreachable)
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+@pytest.mark.parametrize("observed", [False, True], ids=["unobserved", "observed"])
+@pytest.mark.parametrize(
+    "family", ["captured", "stream", "archive_load", "archive_save"]
+)
+@pytest.mark.parametrize(
+    ("name", "invalid"),
+    [("max_captured_output_bytes", 0), ("post_exit_drain_idle_timeout", 0.0)],
+)
+def test_invalid_mutated_limit_fails_before_any_spawn_and_repair_launches(
+    name: str,
+    invalid: float,
+    family: LaunchFamily,
+    observed: bool,
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = DockerClient(
+        client_call=[sys.executable, "-c", ARCHIVE_CLI],
+        max_captured_output_bytes=1024,
+        post_exit_drain_idle_timeout=5.0,
+    )
+    config = client.client_config
+    valid = getattr(config, name)
+
+    with ExitStack() as stack:
+        if observed:
+            stack.enter_context(observation(policy()))
+        setattr(config, name, invalid)
+        with pytest.raises(ValueError, match=name):
+            complete_one_launch(client, family)
+        assert children == []
+
+        setattr(config, name, valid)
+        complete_one_launch(client, family)
+
+    (child,) = children
+    assert_released(child)
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_invalid_limit_set_during_a_stream_fails_only_the_next_launch(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = DockerClient(
+        client_call=[
+            sys.executable,
+            "-c",
+            "input(); print('long-record', flush=True); input()",
+        ],
+        max_captured_output_bytes=4,
+    )
+
+    with stream_stdout_and_stderr(
+        client.docker_cmd, pipe_stdin=True, cap_output=True
+    ) as stream:
+        client.client_config.max_captured_output_bytes = 0
+        with pytest.raises(ValueError, match="max_captured_output_bytes"):
+            stream_stdout_and_stderr(client.docker_cmd, cap_output=True)
+        assert len(children) == 1
+
+        assert stream.stdin is not None
+        stream.stdin.write(b"go\n")
+        stream.stdin.flush()
+        with pytest.raises(ObservationLimitError) as failure:
+            list(stream)
+
+    assert (failure.value.limit, failure.value.measured) == (4, 5)
+    assert_released(children[0])
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_invalid_limit_set_during_an_archive_load_fails_only_the_next_launch(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = load_client(LOAD_SAMPLE_AND_LINGER, 20)
+
+    def chunks() -> Iterator[bytes]:
+        client.client_config.max_captured_output_bytes = 0
+        with pytest.raises(ValueError, match="max_captured_output_bytes"):
+            client.image.load(b"archive")
+        yield b"archive"
+
+    with pytest.raises(ObservationLimitError) as failure:
+        client.image.load(chunks(), timeout=10)
+
+    assert (failure.value.limit, failure.value.measured) == (20, 21)
+    (child,) = children
+    assert_released(child)
+
+
+@pytest.mark.usefixtures("owned_threads_end")
+def test_invalid_mutated_limit_fails_inventory_planning_before_any_spawn(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
+    client = DockerClient(
+        client_call=[sys.executable, "-c", ARCHIVE_CLI],
+        max_captured_output_bytes=1024,
+    )
+    request = InventoryRequest(
+        kind="image",
+        references=("sha256:" + "a" * 64,),
+        client_config=client.client_config,
+    )
+
+    client.client_config.max_captured_output_bytes = 0
+    with pytest.raises(ValueError, match="max_captured_output_bytes"):
+        capture_inventory([request], policy=policy())
+    assert children == []
+
+    client.client_config.max_captured_output_bytes = 1024
+    assert len(capture_inventory([request], policy=policy()).records) == 1
+    (child,) = children
+    assert_released(child)

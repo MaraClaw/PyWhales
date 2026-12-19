@@ -400,7 +400,8 @@ possibly-changing discovery.
 `capture_service(client, service_id, *, policy, timeout, cancel=None, approved_node_ids=None)`
 returns a `ServiceTarget`, or a typed `Failure`/`Deadline`/`Cancelled`
 outcome. It records the service's version, its job iteration for job modes, and
-a fingerprint of its desired task template and mode at that instant. Replicated
+a fingerprint of its desired generation at that instant: a job's mode and task
+template, or every other service's complete `Spec`. Replicated
 services need an explicit nonnegative replica count; Global services need
 `approved_node_ids`, a nonempty tuple of distinct node IDs, at capture time,
 since there's no automatic discovery of "eligible" nodes. Supplying
@@ -416,9 +417,12 @@ service/task data fails closed.
 `ServiceTarget`, a `StackTarget(services=(...))`, a `NodeTarget`, a `ComposeTarget`, or a
 `ContainerTarget` and returns `Success`, `Failure`, `Deadline`, or `Cancelled`. For ordinary
 (Replicated and Global) Swarm targets, only current desired-running tasks count;
-a changed service `Version` or template fingerprint returns `superseded`;
-`paused`/`failed`/rollback `UpdateStatus` states are terminal `update_failed`
-failures. Jobs follow their own rules, described next. Snapshot collection isn't
+a changed desired service `Spec` returns `superseded`, while a `Version` bump
+that only reports rollout progress doesn't; `paused`/`failed`/rollback
+`UpdateStatus` states are terminal `update_failed`
+failures, except that a rollback restores the previous `Spec` as the desired one,
+so waiting on the update that was rolled back ends as `superseded`. Jobs follow
+their own rules, described next. Snapshot collection isn't
 an atomic Swarm transaction, so a final generation recheck reduces, but can't
 remove, races from concurrent changes. A successful result proves the captured
 task-generation conditions, not application health or readiness.
@@ -614,7 +618,12 @@ waiting.
 - Every polling cycle re-lists the project and re-inspects the members. An added,
   vanished, or recreated container (any change to the ID set) or a changed
   service label or config hash is `superseded`, so a scale-up or recreate after
-  capture ends the wait instead of moving the target.
+  capture ends the wait instead of moving the target. A listed container that
+  vanishes before its labels can be read (an exact "No such container" from its
+  single probe, never from a batch) gets one fresh relist inside the same budget,
+  at capture or in a cycle. Only a complete view counts, with one-offs dropped, so
+  a one-shot `compose run --rm` that exits mid-poll doesn't end the wait, while a
+  lost, replaced or added member or a changed label or hash is still `superseded`.
 - An unmarked service's container counts as ready only when it is `running`, not restarting, not
   paused, and any reported health status is `healthy`, even without a configured
   healthcheck. Missing `Health` blocks only when a healthcheck is configured;
@@ -759,7 +768,10 @@ same client configuration object, and the ready-time recheck is a fresh batch.
 Failed or malformed batches fall back to ordered single-ID probes; cancellation
 and scope deadline expiry stop immediately. This preserves failure reasons,
 causes, node removal as `superseded`, and earlier-task precedence, but a failed
-batch costs one extra launch attempt. Scalar `capture_service` and standalone
+batch costs one extra launch attempt. Within one `wait()`, once a multi-ID reply
+exceeds the per-response limit, later chunks of that inspection kind and client
+halve, down to single probes, so later polls skip the shape that overflowed;
+nothing carries over to another wait. Scalar `capture_service` and standalone
 name/prefix resolution stay single-call.
 The confirming all-clear pass still runs in full, and interrupted cycles publish
 no partial detail. Size response and launch budgets for the selected resources;

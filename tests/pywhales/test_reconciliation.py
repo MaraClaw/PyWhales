@@ -58,25 +58,17 @@ from pywhales.reconciliation import (
     StoreConflict,
     StoreUnavailable,
 )
-from tests.pywhales.test_convergence import (
+from tests.pywhales.convergence_fakes import capture, service, task
+from tests.pywhales.convergence_fakes import fake_cli as fake_cli
+from tests.pywhales.convergence_fakes import policy as policy
+from tests.pywhales.convergence_fakes import store as store_cli
+from tests.pywhales.convergence_group_fakes import (
     A,
     B,
-    capture,
     compose_target,
     container,
-    service,
     snapshot,
     store_compose,
-    task,
-)
-from tests.pywhales.test_convergence import (
-    fake_cli as fake_cli,
-)
-from tests.pywhales.test_convergence import (
-    policy as policy,
-)
-from tests.pywhales.test_convergence import (
-    store as store_cli,
 )
 
 
@@ -763,7 +755,7 @@ def test_real_cli_unhealthy_failure_clears_deadline_without_replay(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import pywhales.convergence._compose as compose_module
+    import pywhales.convergence._groups as groups_module
     from pywhales._observation import ObservationState
     from pywhales.exceptions import ObservationTimeout
 
@@ -776,7 +768,7 @@ def test_real_cli_unhealthy_failure_clears_deadline_without_replay(
     def expire(state: ObservationState, interval: float) -> None:
         raise ObservationTimeout()
 
-    monkeypatch.setattr(compose_module, "_pause", expire)
+    monkeypatch.setattr(groups_module, "_pause", expire)
 
     class CLIEndpoint(Endpoint):
         @override

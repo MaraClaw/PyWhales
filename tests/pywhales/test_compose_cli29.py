@@ -420,6 +420,54 @@ def test_images_reject_malformed_output_without_the_payload(
     assert "big" not in str(error.value)
 
 
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        pytest.param("[::]:8080\n", ("::", 8080), id="ipv6-wildcard"),
+        pytest.param("[2001:db8::1]:49153\n", ("2001:db8::1", 49153), id="ipv6-host"),
+        pytest.param("0.0.0.0:8080\n", ("0.0.0.0", 8080), id="ipv4"),
+        pytest.param("localhost:8080\n", ("localhost", 8080), id="hostname"),
+        pytest.param("[::]:0\n", ("::", 0), id="zero-with-host"),
+        pytest.param(":0\n", (None, None), id="unknown-binding"),
+    ],
+)
+def test_port_parses_the_published_binding_in_one_launch(
+    tmp_path: Path, stdout: str, expected: tuple[str | None, int | None]
+) -> None:
+    client, log = make_fake_cli(tmp_path, [Rule(match=("port",), stdout=stdout)])
+
+    assert client.compose.port("web", 80, 2, "udp") == expected
+
+    assert calls(log) == [
+        ["compose", "port", "--index", "2", "--protocol", "udp", "web", "80"]
+    ]
+
+
+@pytest.mark.parametrize("stdout", ["secret", "[secret]:", "secret:http"])
+def test_port_rejects_malformed_output_without_the_payload(
+    tmp_path: Path, stdout: str
+) -> None:
+    client, _ = make_fake_cli(tmp_path, [Rule(match=("port",), stdout=stdout)])
+
+    with pytest.raises(ParsingError) as error:
+        client.compose.port("web", 80)
+
+    assert error.value.__cause__ is None
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize(("service", "private_port"), [("", 80), ("web", "")])
+def test_port_rejects_empty_operands_before_any_launch(
+    tmp_path: Path, service: str, private_port: str | int
+) -> None:
+    client, log = make_fake_cli(tmp_path)
+
+    with pytest.raises(ValueError, match="cannot be empty"):
+        client.compose.port(service, private_port)
+
+    assert calls(log) == []
+
+
 def test_scale_passes_counts_after_the_no_deps_flag(tmp_path: Path) -> None:
     client, log = make_fake_cli(tmp_path)
 

@@ -125,6 +125,7 @@ def test_draft_blockers_when_real_operator_inputs_are_unresolved() -> None:
         ("budgets", {"decision_id": "budgets"}),
         ("budgets.maximum_error_fraction", 1.1),
         ("budgets.polling_interval_seconds", 100.0),
+        ("budgets.stable_observations", 2**1024),
         ("budgets.sustained_duration_seconds", 31.0),
         ("budgets.resources.0.early_stop", 3.0),
         ("measurements.latency.0.population", "launched_cli"),
@@ -218,6 +219,53 @@ def test_budget_scope_when_contract_is_parsed() -> None:
         "readiness",
         "recovery",
     }
+
+
+def budgets_with(**fields: JsonValue) -> str:
+    """Return the fixture's budgets with some fields replaced, as strict JSON."""
+    data = JSON_OBJECT.validate_json((FIXTURES / "synthetic-runnable.json").read_text())
+    budgets = data["budgets"]
+    assert isinstance(budgets, dict)
+    return json.dumps({**budgets, **fields})
+
+
+@pytest.mark.parametrize(
+    ("interval", "observations", "window"),
+    [(1.0, 2, 2.0), (0.1, 10, 1.0), (5e-324, 2**1075, 2.0)],
+)
+def test_polling_when_observations_fit_the_window_exactly_is_accepted(
+    interval: float, observations: int, window: float
+) -> None:
+    budgets = Budgets.model_validate_json(
+        budgets_with(
+            polling_interval_seconds=interval,
+            stable_observations=observations,
+            stability_window_seconds=window,
+        )
+    )
+
+    assert budgets.stable_observations == observations
+
+
+@pytest.mark.parametrize(
+    ("interval", "observations", "window"),
+    [(1.0, 3, 2.0), (1.0, 2**1024, 2.0), (5e-324, 2**1075 + 1, 2.0)],
+)
+def test_polling_when_observations_exceed_the_window_rejects_with_the_budget_code(
+    interval: float, observations: int, window: float
+) -> None:
+    with pytest.raises(ValidationError) as error:
+        Budgets.model_validate_json(
+            budgets_with(
+                polling_interval_seconds=interval,
+                stable_observations=observations,
+                stability_window_seconds=window,
+            )
+        )
+
+    assert [item["type"] for item in error.value.errors(include_input=False)] == [
+        "budget_bounds"
+    ]
 
 
 def test_runnable_budget_when_unresolved_marker_has_an_owned_decision() -> None:

@@ -5,7 +5,7 @@ import sys
 import traceback
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -118,6 +118,61 @@ def test_capture_cap_is_snapshotted_before_child_input() -> None:
     assert (error.value.reason, error.value.limit) == ("response", 2)
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        (name, value)
+        for name in (
+            "stream_buffer_bytes",
+            "max_captured_output_bytes",
+            "stream_stderr_retention_bytes",
+        )
+        for value in (False, True, 0, -2, 1.5, "secret", b"secret")
+    ]
+    + [
+        ("post_exit_drain_idle_timeout", value)
+        for value in (True, False, 0, -1, float("inf"), float("nan"), "2", 10**400)
+    ],
+)
+def test_sampled_limits_reject_what_the_constructor_rejects(
+    name: str, value: object
+) -> None:
+    config = ClientConfig(client_call=[sys.executable])
+    command = config.docker_cmd
+
+    setattr(config, name, value)
+    with pytest.raises(ValueError) as constructed:
+        replace(config)
+    with pytest.raises(ValueError) as sampled:
+        get_execution_policy(command)
+    setattr(config, name, None)
+
+    assert str(sampled.value) == str(constructed.value)
+    assert getattr(get_execution_policy(command), name) is None
+
+
+@pytest.mark.parametrize(("reads", "accepted"), [([8, 0], True), ([0, 8], False)])
+def test_sampled_limit_is_validated_where_it_is_read(
+    mocker: MockerFixture, reads: list[int], accepted: bool
+) -> None:
+    config = ClientConfig(client_call=[sys.executable])
+    command = config.docker_cmd
+    read = mocker.patch.object(
+        ClientConfig,
+        "max_captured_output_bytes",
+        new_callable=mocker.PropertyMock,
+        side_effect=reads,
+    )
+
+    if accepted:
+        assert get_execution_policy(command).max_captured_output_bytes == 8
+    else:
+        with pytest.raises(ValueError, match="max_captured_output_bytes"):
+            get_execution_policy(command)
+
+    read.assert_called_once_with()
+
+
 def test_default_timeout_respects_supplied_config() -> None:
     config = ClientConfig(default_timeout=3)
     client = DockerClient(client_config=config, default_timeout=0)
@@ -202,6 +257,33 @@ def test_docker_command_policy_does_not_replace_cached_executable_prefix() -> No
     assert isinstance(command[0], str)
     assert get_execution_policy(command).stream_buffer_bytes == 31
     assert get_execution_policy(command).raw_diagnostics is True
+
+
+def test_equality_and_set_lookup_ignore_one_sided_executable_resolution() -> None:
+    resolved = ClientConfig(client_call=[sys.executable, "engine"])
+    lazy = ClientConfig(client_call=[sys.executable, "engine"])
+    other = ClientConfig(client_call=[sys.executable, "engine"], host="tcp://other")
+    resolved_volume = Volume(resolved, "data", is_immutable_id=True)
+    lazy_volume = Volume(lazy, "data", is_immutable_id=True)
+    other_volume = Volume(other, "data", is_immutable_id=True)
+    members = {resolved_volume}
+    assert resolved == lazy
+    assert resolved_volume == lazy_volume
+    assert lazy_volume in members
+
+    resolved.get_client_call_with_path()
+
+    assert resolved._client_call_with_path is not None
+    assert lazy._client_call_with_path is None
+    with patch("shutil.which", side_effect=AssertionError("lookup from equality")):
+        assert resolved == lazy
+        assert lazy == resolved
+        assert resolved_volume == lazy_volume
+        assert lazy_volume in members
+        assert resolved != other
+        assert resolved_volume != other_volume
+        assert other_volume not in members
+    assert lazy._client_call_with_path is None
 
 
 @pytest.mark.parametrize("budget", [True, False, 0, -1, 1.5, "8", b"8"])

@@ -714,7 +714,7 @@ def test_workload_classification_at_wrapper_launch_boundary(
     assert type(raised.value) is (NoSuchContainer if specialized else DockerException)
     assert raised.value.return_code == 125
     assert raised.value.stderr == "Error: No such container: db\n"
-    if operation in {"preflight", "preflight-pull"}:
-        assert raised.value.docker_command[-3:-1] == ["image", "pull"]
-    elif operation == "image-inspect":
-        assert raised.value.docker_command[-3:-1] == ["image", "inspect"]
+    if operation == "preflight-pull":
+        assert raised.value.docker_command[-3:] == ["image", "pull", "image"]
+    elif operation in {"preflight", "image-inspect"}:
+        assert raised.value.docker_command[-3:] == ["image", "inspect", "image"]

@@ -148,8 +148,8 @@ entry fails the whole call. See
 [Strict environment transport](client-and-errors.md#strict-environment-transport).
 The same check covers container `create`/`run`/`execute`, service `create`,
 Compose `run`/`execute`, and Buildx or Compose build args. For container `run`
-and `create`, the `pull="missing"` or `"always"` image step runs before `envs`
-are evaluated, so a strict rejection can come after an image pull.
+and `create`, `envs` are evaluated before the GPU probe or any image step, so a
+strict rejection launches nothing, not even a pull.
 
 This reduces eligible values in argv; it doesn't promise that secrets never
 appear there, and a child environment isn't a secret vault. Use the application's

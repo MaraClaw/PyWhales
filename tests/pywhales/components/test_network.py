@@ -1,13 +1,15 @@
 import inspect
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from subprocess import CompletedProcess
+from typing import override
 from unittest.mock import Mock, patch
 
 import pytest
 
-from pywhales import DockerClient, Network
+from pywhales import Container, DockerClient, Network
 from pywhales.client_config import ClientConfig, ParsingError
 from pywhales.components.container.models import ContainerEndpointIPAMConfig
 from pywhales.components.network.cli_wrapper import NetworkInspectResult
@@ -364,6 +366,126 @@ def test_reload_and_mutating_calls_release_the_pin_of_a_hydrated_network() -> No
             assert len(cli.launches) == used + 1
             assert removed.driver is not None
             assert len(cli.launches) == used + 2
+
+
+class _TwoKindDaemon(FakeCli):
+    """Network fake that hands container launches to a container fake."""
+
+    def __init__(self, networks: Iterable[str], containers: Iterable[str]) -> None:
+        super().__init__("network", networks)
+        self.containers = FakeCli("container", containers)
+
+    @override
+    def __call__(
+        self, argv: Sequence[object], *args: object, **kwargs: object
+    ) -> CompletedProcess[bytes]:
+        if str(argv[1]) == "container":
+            return self.containers(argv, *args, **kwargs)
+        return super().__call__(argv, *args, **kwargs)
+
+    def launched(self) -> int:
+        return len(self.launches) + len(self.containers.launches)
+
+
+def _running(container: Container) -> bool | None:
+    assert container.state is not None
+    return container.state.running
+
+
+ATTACHMENT_CHANGES: dict[
+    str,
+    tuple[
+        Callable[[DockerClient, Network | str, Container | str, Container], None],
+        str,
+    ],
+] = {
+    "connect": (
+        lambda client, network, container, link: client.network.connect(
+            network, container, alias="web", links=[link]
+        ),
+        "network connect --alias web --link {link} {network} {container}",
+    ),
+    "disconnect": (
+        lambda client, network, container, _link: client.network.disconnect(
+            network, container
+        ),
+        "network disconnect {network} {container}",
+    ),
+    "forced-disconnect": (
+        lambda client, network, container, _link: client.network.disconnect(
+            network, container, force=True
+        ),
+        "network disconnect --force {network} {container}",
+    ),
+}
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["succeeds", "fails"])
+@pytest.mark.parametrize(
+    "passed",
+    [(True, True), (True, False), (False, True), (False, False)],
+    ids=["both-handles", "network-handle", "container-handle", "names-only"],
+)
+@pytest.mark.parametrize("operation", ATTACHMENT_CHANGES)
+def test_attachment_change_releases_exactly_the_passed_handles(
+    operation: str, passed: tuple[bool, bool], failed: bool
+) -> None:
+    change, argv_template = ATTACHMENT_CHANGES[operation]
+    daemon = _TwoKindDaemon(
+        _network_ids(2), [identity_of("container", index) for index in range(3)]
+    )
+    with fake_daemon(daemon, validity=3600) as client:
+        target_network, spare_network = client.network.list(hydrate=True)
+        target, link, spare = client.container.list(hydrate=True)
+        passed_network, passed_container = passed
+        launched = daemon.launched()
+        with (
+            patch(
+                "subprocess.run",
+                side_effect=daemon.failing(["connect", "disconnect"], "command")
+                if failed
+                else daemon,
+            ),
+            pytest.raises(DockerException) if failed else nullcontext(),
+        ):
+            change(
+                client,
+                target_network if passed_network else str(target_network),
+                target if passed_container else str(target),
+                link,
+            )
+        assert daemon.launched() == launched + 1
+        assert daemon.launches[-1] == [
+            "docker-test",
+            *argv_template.format(
+                link=link, network=target_network, container=target
+            ).split(),
+        ]
+
+        daemon.present[str(target_network)]["Driver"] = "overlay"
+        daemon.containers.running(str(target), True)
+        reads = daemon.launched()
+        assert spare_network.driver == "bridge"
+        assert [_running(link), _running(spare)] == [False, False]
+        assert daemon.launched() == reads
+        assert target_network.driver == ("overlay" if passed_network else "bridge")
+        assert _running(target) is passed_container
+        assert daemon.launched() == reads + passed_network + passed_container
+
+
+def test_attachment_changes_keep_the_cache_policy_of_unpinned_handles() -> None:
+    daemon = _TwoKindDaemon(_network_ids(1), [identity_of("container", 0)])
+    with fake_daemon(daemon, validity=3600) as client:
+        (network,) = client.network.list()
+        (container,) = client.container.list()
+        assert network.driver == "bridge"
+        assert _running(container) is False
+        launched = daemon.launched()
+        client.network.connect(network, container)
+        client.network.disconnect(network, container, force=True)
+        assert network.driver == "bridge"
+        assert _running(container) is False
+    assert daemon.launched() == launched + 2
 
 
 @pytest.fixture

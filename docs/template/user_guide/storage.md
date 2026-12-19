@@ -230,8 +230,24 @@ endpoint. Rejection has a distinct storage reason, not `BUSY` or `QUEUE_FULL`.
 A post-grant pressure rejection releases the permit and counts as failed admitted
 work. Use a callable such as `lambda: create_from_plan(client, plan)`, never an
 already-started SDK call. Pressure checks do not reserve storage, cancel active
-operations, roll back mutations, or guarantee a quota. The application owns gate
-lifetime and serializes access to its mutable latch.
+operations, roll back mutations, or guarantee a quota.
+
+Share one `PressureGate` among the threads that write to the same disk. Each
+`check` runs one at a time per gate: the provider sample, clock reading,
+assessment and latch update happen together, so a decision made from an older
+reading cannot overwrite a low reading taken after it. A reading between the low
+and recovery thresholds keeps pressure latched until every required measurement
+reaches its recovery threshold. If sampling or assessment raises, the latch stays
+as it was. The provider and clock run inside that critical section, so keep them
+quick and don't call the gate from them. The gate holds no lock while it creates
+the admission request, while the request waits in the queue or while the
+operation runs. A worker that sees low space therefore holds back calls that
+queued earlier: each is checked again once granted and fails there while pressure
+stays latched, counted as failed admitted work rather than queue saturation.
+Separate gates share neither a lock nor a latch. The latch lives in memory only:
+it reserves no capacity and doesn't survive a restart, so a new gate starts
+unlatched and latches again only when its provider reports low space. The
+application owns gate lifetime.
 
 ## Production Boundary
 

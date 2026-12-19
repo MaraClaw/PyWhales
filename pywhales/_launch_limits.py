@@ -4,7 +4,7 @@ import os
 import struct
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING
@@ -342,6 +342,39 @@ class LaunchMeasurement:
             self.check()
         if len(arguments) > start:
             yield slice(start, len(arguments))
+
+    def fitting(
+        self, arguments: Sequence[str], ceiling: Callable[[], int]
+    ) -> Iterator[slice]:
+        """Yield consecutive runs of arguments, each as long as the ceiling and limits allow.
+
+        The ceiling is read again before every run, so a caller that lowers it
+        mid-walk shortens the runs that follow. A run of two or more arguments passes
+        ``check``, so its launch is never refused for size. An argument that cannot
+        launch even alone, or a ceiling below two, gives a run of one: the single
+        launch then refuses it exactly as a walk of single launches would. Runs are
+        measured only as they are requested, and the appended arguments are replaced
+        while iterating.
+
+        Args:
+            arguments: Arguments to cover, in launch order.
+            ceiling: Returns the most arguments the next run may hold.
+
+        Yields:
+            Consecutive slices of ``arguments`` that cover it in order.
+        """
+        start = 0
+        while start < len(arguments):
+            size = ceiling()
+            end = start + 1
+            if size > 1:
+                try:
+                    runs = self.chunks(arguments[start : start + size], size)
+                    end = start + next(runs).stop
+                except ObservationLimitError, UnicodeEncodeError:
+                    pass
+            yield slice(start, end)
+            start = end
 
     def _include(self, argument: _Argument) -> None:
         self._size += argument.size

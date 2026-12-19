@@ -21,6 +21,7 @@ import pydantic
 
 from . import utils
 from ._environment import copy_environment, copy_environment_names
+from ._execution_limits import validate_byte_budget, validate_idle_timeout
 from ._execution_policy import PolicyExecutable
 from ._json import dumps_compat, loads_compat
 from ._types import JsonObject
@@ -126,8 +127,9 @@ class ClientConfig:
     """Mutable settings shared by command groups and originating resources.
 
     Construction validates stream budgets without looking up the CLI or
-    contacting a daemon. Executable-prefix lookup is cached on first use;
-    command globals are rebuilt from current settings for each command.
+    contacting a daemon. Executable-prefix lookup is cached on first use and
+    left out of equality; command globals are rebuilt from current settings
+    for each command.
 
     Attributes:
         config: Client configuration directory; ``None`` leaves CLI selection.
@@ -213,7 +215,7 @@ class ClientConfig:
     compose_compatibility: bool | None = None
     client_call: list[str] = field(default_factory=lambda: ["docker"])
     client_type: ClientTypeInput = "unknown"
-    _client_call_with_path: list[Path | str] | None = None
+    _client_call_with_path: list[Path | str] | None = field(default=None, compare=False)
     compose_dry_run: bool = False
     compose_parallel: int | None = None
     compose_progress: ComposeProgressInput | None = None
@@ -238,8 +240,9 @@ class ClientConfig:
         """Validate and copy environment settings and budgets without probing the CLI.
 
         Raises:
-            ValueError: If a budget or default timeout is invalid, including
-                boolean values, or an environment entry or inherited name is invalid.
+            ValueError: If a byte budget, the default timeout or the post-exit idle
+                bound is invalid, including boolean values, or an environment entry
+                or inherited name is invalid.
             TypeError: If the environment is not a mapping of string keys and values,
                 or inherited names are not a collection of strings.
         """
@@ -250,23 +253,14 @@ class ClientConfig:
                 self.inherited_environment_names
             )
         utils.validate_timeout(self.default_timeout)
-        idle_timeout = self.post_exit_drain_idle_timeout
-        try:
-            if idle_timeout is not None and not isinstance(idle_timeout, (int, float)):
-                raise TypeError
-            utils.validate_timeout(idle_timeout)
-        except OverflowError, TypeError, ValueError:
-            raise ValueError(
-                "post_exit_drain_idle_timeout must be positive finite seconds or None"
-            ) from None
+        validate_idle_timeout(self.post_exit_drain_idle_timeout)
         for name, budget in (
             ("image_stream_buffer_bytes", self.image_stream_buffer_bytes),
             ("stream_buffer_bytes", self.stream_buffer_bytes),
             ("max_captured_output_bytes", self.max_captured_output_bytes),
             ("stream_stderr_retention_bytes", self.stream_stderr_retention_bytes),
         ):
-            if budget is not None and (type(budget) is not int or budget <= 0):
-                raise ValueError(f"{name} must be a positive integer or None")
+            validate_byte_budget(name, budget)
 
     def get_client_call_with_path(self) -> list[Path | str]:
         """Resolve and cache the executable prefix on first use.

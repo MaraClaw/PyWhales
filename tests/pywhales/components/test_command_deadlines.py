@@ -917,6 +917,7 @@ def test_image_copy_preflight_timeout_precedes_container_create(
 ) -> None:
     if step == "pull":
         monkeypatch.setenv("PYWHALES_TEST_FAIL_ON", "image inspect")
+        monkeypatch.setenv("PYWHALES_TEST_FAILURE", "Error: No such image: built")
     copy_timeouts(client, monkeypatch, default, f"image {step}")
 
     with pytest.raises(DockerTimeout):

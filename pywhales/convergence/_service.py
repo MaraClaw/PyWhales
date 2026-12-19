@@ -6,14 +6,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from pywhales.client_config import ParsingError
+from pywhales.convergence._generation import canonical, same_generation
+from pywhales.convergence._inspect import inspect_service
 from pywhales.convergence._types import DeadlineDetail, Failure, ServiceTarget
-from pywhales.convergence._wire import (
-    ServiceWire,
-    canonical,
-    inspect_service,
-    inspect_tasks,
-    same_generation,
-)
+from pywhales.convergence._walk import inspect_tasks
+from pywhales.convergence._wire import ServiceWire
 from pywhales.enums import TaskState
 from pywhales.utils import run
 

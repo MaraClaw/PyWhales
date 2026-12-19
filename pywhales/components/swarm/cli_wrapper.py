@@ -37,19 +37,23 @@ class SwarmCLI(DockerCLICaller):
             rotate: Rotate the swarm CA - if no certificate or key are provided,
                 new ones will be generated.
             timeout: Positive finite seconds for each swarm ca launch, replacing the
-                client default; None inherits it. The certificate read gets its
-                own fresh budget rather than sharing the first launch's.
+                client default; None inherits it. With no rotation option the
+                call is one launch. Otherwise the certificate read gets its own
+                fresh budget rather than sharing the first launch's.
 
         Returns:
-            None when detach=True. Otherwise, certificate text from a second
-            swarm ca invocation after the requested operation completes.
+            None when detach=True. With none of the certificate, key, expiry,
+            external CA or rotate options, the certificate text from the single
+            swarm ca launch. Otherwise, certificate text from a second swarm ca
+            invocation after the requested operation completes, because Docker
+            can write rotation progress to stdout alongside the certificate.
 
         Raises:
             ValueError: If timeout is a Boolean or is neither None nor a positive
                 finite number of seconds.
             DockerTimeout: If a launch exceeds its deadline. It is killed and
-                reaped without undoing the rotation, and an expired first launch
-                prevents the certificate read.
+                reaped without undoing the rotation, and an expired or failed
+                first launch prevents the certificate read.
         """
         validate_timeout(timeout)
         full_cmd = Command([*self.docker_cmd, "swarm", "ca"])
@@ -63,11 +67,15 @@ class SwarmCLI(DockerCLICaller):
         full_cmd.add_simple_arg("--external-ca", external_ca)
         full_cmd.add_flag("--rotate", rotate)
 
-        run(full_cmd, timeout=timeout)
-        if not detach:
-            # in "docker swarm ca --rotate", the progress is in stdout, not stderr
-            # so we need to run the command a second time to be clean.
-            return run([*self.docker_cmd, "swarm", "ca"], timeout=timeout)
+        output = run(full_cmd, timeout=timeout)
+        if detach:
+            return None
+        rotation_options = (ca_certificate, ca_key, certificate_expiry, external_ca)
+        if not rotate and all(option is None for option in rotation_options):
+            return output
+        # in "docker swarm ca --rotate", the progress is in stdout, not stderr
+        # so we need to run the command a second time to be clean.
+        return run([*self.docker_cmd, "swarm", "ca"], timeout=timeout)
 
     def init(
         self,

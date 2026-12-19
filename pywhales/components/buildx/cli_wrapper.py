@@ -971,8 +971,10 @@ class BuildxCLI(DockerCLICaller):
 
         Blocking builds recover one image only when the result is loaded and
         identifiable. The Docker driver uses a temporary image-ID file; other
-        drivers use the first tag. An untagged Docker-container-driver load
-        returns `None` even with `load=True`. Reports skip image recovery.
+        drivers use the first tag. A load without a tag on any other driver
+        (`docker-container`, `remote`, `kubernetes` or one this library doesn't
+        know) leaves no image reference to inspect: the build runs once and
+        returns `None`, even with `load=True`. Reports skip image recovery.
 
         Streaming starts the local CLI before returning and skips image recovery.
         Exhaust the stream, use its context manager, or call `close()` on early
@@ -1074,6 +1076,8 @@ class BuildxCLI(DockerCLICaller):
             One image handle, retaining the originating client configuration,
             for an identifiable loaded result, including builds with many tags.
             Return `None` for a build whose result is not loaded or recoverable.
+            This includes untagged loads on any driver other than `docker`,
+            even with an unknown driver and explicit `load=True`.
             Blocking `check`, `outline`, and `targets` calls return report text.
             With `stream_logs=True`, return an owned stream whose text chunks
             combine stdout and stderr without source labels.
@@ -1159,9 +1163,10 @@ class BuildxCLI(DockerCLICaller):
             driver = self.inspect(builder).driver
             if will_load_image is None:
                 will_load_image = driver == "docker"
-        # very special_case, must be fixed https://github.com/docker/buildx/issues/420
-        if will_load_image and not tags and driver == "docker-container":
-            # we have no way of fetching the image because iidfile is wrong in this case.
+        # Only the Docker driver reports the image ID via --iidfile (wrong for
+        # docker-container: https://github.com/docker/buildx/issues/420). Other
+        # drivers recover by first tag, so an untagged load has nothing to inspect.
+        if will_load_image and not tags and driver != "docker":
             will_load_image = False
 
         if not will_load_image:

@@ -50,9 +50,13 @@
   `STALE`. `REJECT` refuses. `DEGRADED` admits only while unlatched, so missing data never clears an existing latch.
 - Hysteresis: at or below `low` rejects and latches. Every required measurement must reach `recovery` to clear.
   `Threshold` needs ints with `0 <= low < recovery`.
-- `PressureGate` is application-owned. Callers serialize `check` and `call` externally; it's not a quota
-  reservation or an atomic fence. `call` checks before creating the admission request and again after the permit
-  is granted, so a post-grant rejection counts as failed work in `AdmissionOwner`, not saturation.
+- `PressureGate` is application-owned and shared across threads. `check` holds the gate's own `_lock` over the
+  provider read, clock reading, assessment and latch publication, so checks on one gate run one at a time, separate
+  gates are independent, and a raise from any of those steps leaves the latch as it was. Provider and clock run under
+  that lock, so they must not re-enter the gate. `call` holds no lock while it creates the admission request, queues
+  or runs the operation: it checks before creating the request and again after the permit is granted, so a latch set
+  meanwhile rejects calls that were already queued, counted as failed work in `AdmissionOwner`, not saturation. The
+  latch is in-memory only: no reserved capacity, no persistence across a restart, not an atomic fence.
 - Provider exceptions propagate and never admit. Provider, clock, and request factory are trusted inputs for the
   same endpoint. The gate provides no cancellation, rollback, or deletion.
 
@@ -60,5 +64,6 @@
 
 - `tests/pywhales/test_storage_planning.py`: protection reasons, label round trip, approval store, rechecks.
 - `tests/pywhales/test_storage_validation.py`: malformed evidence and owned versus protected inventory.
-- `tests/pywhales/test_storage_pressure.py`: missing or stale data, hysteresis, checks around admission.
+- `tests/pywhales/test_storage_pressure.py`: missing or stale data, hysteresis, checks around admission, and concurrent
+  checks. The stale-decision ordering test swaps in a `WatchedLock` for `gate._lock`, so keep that attribute name.
 - `tests/pywhales/test_reconciliation_ownership.py`: reconciliation labels decode through `OwnershipLabels`.

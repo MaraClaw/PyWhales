@@ -188,8 +188,7 @@ def _prepare_archive_launch(
 
     observation = get_observation()
     observed = observation is not None
-    with environment_limit(observed):
-        policy = get_execution_policy(full_cmd)
+    policy = get_execution_policy(full_cmd)
     selected_timeout = _select_archive_timeout(policy, timeout)
     with environment_limit(observed):
         environment = resolve_environment(
@@ -247,13 +246,26 @@ def _own_archive(
     reservation: _ChildReservation | None,
     post_exit_drain_idle_timeout: float | None,
     response_limit: int | None = None,
+    diagnostics_limit: int | None = None,
 ) -> ArchiveDeadline:
     """Start the archive watchdog, passing the scope along only when observed.
 
-    The post-exit idle bound and the response limit are forwarded only when set,
-    so an owner without them is built exactly as before.
+    The post-exit idle bound and the response and diagnostics limits are forwarded
+    only when set, so an owner without them is built exactly as before. A load
+    sets the response limit and a save the diagnostics limit, never both.
     """
     try:
+        if diagnostics_limit is not None:
+            return ArchiveDeadline(
+                process,
+                command,
+                deadline,
+                raw=raw,
+                observation=observation,
+                reservation=reservation,
+                post_exit_drain_idle_timeout=post_exit_drain_idle_timeout,
+                diagnostics_limit=diagnostics_limit,
+            )
         if response_limit is not None:
             return ArchiveDeadline(
                 process,
@@ -292,7 +304,10 @@ def _own_archive(
     except BaseException:
         from pywhales._readiness import unwind_launch
 
-        unwind_launch(process, None, [])
+        # The owner unwinds failures after setup starts. Only take over when
+        # construction failed before that cleanup ran.
+        if process.returncode is None:
+            unwind_launch(process, None, [])
         raise
 
 
@@ -928,6 +943,10 @@ class ImageCLI(DockerCLICaller):
                 rejected before any input is consumed or CLI is resolved.
             DockerTimeout: The load CLI exceeds its deadline; it is killed and
                 reaped without guaranteeing that daemon-side work stops.
+            BrokenPipeError: The CLI closes stdin during an archive upload.
+                If the CLI is confirmed to have exited unsuccessfully, the
+                error's `__cause__` is a `DockerException` with its exit status
+                and any captured stderr. Inherited stderr is not captured.
             ObservationTimeout: An active observation deadline passed first.
             ObservationCancelled: An active observation token was set.
             ObservationLimitError: An active observation rejects the argv or
@@ -953,11 +972,11 @@ class ImageCLI(DockerCLICaller):
                 full_cmd, timeout=timeout, cap_output=True
             ) as records:
                 for _, stream_bytes in records:
-                    decoded = stream_bytes.decode()[:-1]
-                    if not quiet:
-                        print(decoded)
-                    if "Loaded image" in decoded:
-                        all_tags.append(decoded.split(" ")[-1])
+                    for decoded in split_lf_records(stream_bytes.decode()):
+                        if not quiet:
+                            print(decoded)
+                        if "Loaded image" in decoded:
+                            all_tags.append(decoded.split(" ")[-1])
             return all_tags
 
         input_chunks = (input,) if isinstance(input, bytes) else input
@@ -1006,9 +1025,23 @@ class ImageCLI(DockerCLICaller):
                     post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
                     response_limit=policy.collected_output_limit(observation),
                 )
+
+                def cli_failure(status: int) -> DockerException:
+                    return DockerException(
+                        command,
+                        status,
+                        stderr=owner.stderr if owner.concurrent else None,
+                        raw_diagnostics=policy.raw_diagnostics,
+                    )
+
                 try:
                     for buffer_bytes in input:
-                        owner.write(process.stdin, buffer_bytes)
+                        try:
+                            owner.write(process.stdin, buffer_bytes)
+                        except BrokenPipeError as broken:
+                            if (status := owner.early_exit()) is None:
+                                raise
+                            raise broken from cli_failure(status)
                     owner.check()
                     process.stdin.close()
                     if owner.concurrent:
@@ -1028,12 +1061,7 @@ class ImageCLI(DockerCLICaller):
                     telemetry.stdout_bytes = owner.stdout_bytes
                     telemetry.stderr_bytes = owner.stderr_bytes
             if exit_code != 0:
-                raise DockerException(
-                    command,
-                    exit_code,
-                    stderr=owner.stderr if owner.concurrent else None,
-                    raw_diagnostics=policy.raw_diagnostics,
-                )
+                raise cli_failure(exit_code)
             return stdout.decode().splitlines()
 
     @overload
@@ -1137,12 +1165,14 @@ class ImageCLI(DockerCLICaller):
             return run(full_cmd)
         ids = run(full_cmd).splitlines()
         if hydrate:
+            command = [*self.docker_cmd, "image", "inspect"]
             return hydrate_handles(
                 [
                     Image(self.client_config, x, is_immutable_id=True)
                     for x in dict.fromkeys(ids)
                 ],
-                lambda refs: run([*self.docker_cmd, "image", "inspect", *refs]),
+                command,
+                lambda refs: run([*command, *refs]),
                 NoSuchImage,
             )
         # the list of tags is bigger than the number of images. We uniquify
@@ -1943,11 +1973,13 @@ class ImageCLI(DockerCLICaller):
         reaps the CLI while consumption is paused and is reported on resumption.
         Archive bytes have no progress-stream buffer budget; no daemon rollback
         is guaranteed. The client's `max_captured_output_bytes` never limits them.
-        It limits the stderr read after a failed save: the first byte past it, or
-        past the active observation's lower `max_response_bytes`, raises
-        `ObservationLimitError` with reason `response` instead of the
+        The CLI's stderr is drained independently of the archive from first
+        iteration, so a CLI that fills it never blocks while the consumer pauses.
+        Successful saves ignore it. The cap limits what a failed save keeps: if the
+        stderr passes it, or the active observation's lower `max_response_bytes`,
+        `ObservationLimitError` with reason `response` replaces the
         `DockerException`. An observation with `max_total_archive_stderr_bytes`
-        bounds that stderr by its allowance instead.
+        bounds that stderr by its allowance instead, however the save ends.
 
         A lazy archive applies the observation active at its first iteration,
         not at this call: that launch checks cancellation and the argv and
@@ -2034,6 +2066,10 @@ class ImageCLI(DockerCLICaller):
             the client's `post_exit_drain_idle_timeout`, when set, ends the wait
             once no output has arrived for that long and reports the child's own
             exit status; a consumer that has paused is never counted as idle.
+            The CLI's stderr is drained on its own thread from the first
+            iteration, so a CLI that fills it never blocks while the consumer
+            pauses. A successful save ignores it; a failed one keeps what fits the
+            client's `max_captured_output_bytes`.
 
         Raises:
             NoSuchImage: The save CLI reports a missing image.
@@ -2068,6 +2104,7 @@ class ImageCLI(DockerCLICaller):
                     observation=observation,
                     reservation=reservation,
                     post_exit_drain_idle_timeout=policy.post_exit_drain_idle_timeout,
+                    diagnostics_limit=policy.collected_output_limit(observation),
                 )
                 try:
                     if not owner.bounded:
@@ -2078,12 +2115,8 @@ class ImageCLI(DockerCLICaller):
                     owner.check()
                     exit_code = owner.wait()
                     owner.check()
-                    stderr = owner.diagnostics() if owner.concurrent else b""
+                    stderr = owner.diagnostics(failed=exit_code != 0)
                     if exit_code != 0:
-                        if not owner.concurrent:
-                            stderr = owner.failure_stderr(
-                                policy.collected_output_limit(observation)
-                            )
                         if "No such image" in stderr.decode():
                             raise NoSuchImage(
                                 command,
@@ -2098,7 +2131,7 @@ class ImageCLI(DockerCLICaller):
                             raw_diagnostics=policy.raw_diagnostics,
                         )
                 except GeneratorExit:
-                    if owner.concurrent:
+                    if owner.charged:
                         owner.close()
                         owner.check()
                     raise
@@ -2193,12 +2226,27 @@ class ImageCLI(DockerCLICaller):
             release_pins([source_image])
 
     def _pull_if_necessary(self, image: ValidImage) -> Image:
+        """Return a local image, pulling it only after inspection finds it absent.
+
+        Args:
+            image: An image handle, which exists by construction and is returned
+                unchanged, or a reference to inspect.
+
+        Returns:
+            The handle, the inspected local image, or the image pulled after a
+            confirmed `NoSuchImage`.
+
+        Raises:
+            DockerException: Inspection failed for any other reason, including a
+                `DockerTimeout` or an unreachable daemon, and propagates without
+                a pull; or the pull itself failed.
+        """
         if isinstance(image, Image):
             # A docker image object must exist in the daemon to be defined.
             return image
         try:
             return self.inspect(image)
-        except DockerException:
+        except NoSuchImage:
             if self.client_config.raw_diagnostics:
                 print(f"Unable to find image '{image}' locally")
             return self.pull(image)

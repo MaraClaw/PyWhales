@@ -33,11 +33,18 @@ returns `Success`, `Failure`, `Deadline`, or `Cancelled`. A stack target must be
 nonempty and contain distinct service IDs. Targets retain the originating mutable
 client configuration; do not change its endpoint while using them.
 
-Each target records the service version and a fingerprint of its complete desired
-task template and mode. Task specs are compared exactly, including unknown wire
-fields, except that omitted `Runtime` and `Runtime: "container"` are equivalent.
-The task object's own version is not a service-template generation. Replicated
-long-running container services require an explicit nonnegative replica count.
+Each target records the service version seen at capture and a fingerprint of its
+desired generation. For a Replicated or Global service the fingerprint covers the
+complete service `Spec`, unknown wire fields included, so settings outside the task
+template, such as update configuration, endpoint settings and labels, are part of
+the generation. Job modes keep a narrower fingerprint, their mode and task
+template, and also fence the job iteration. Task specs are compared exactly,
+including unknown wire fields, except that omitted `Runtime` and
+`Runtime: "container"` are equivalent; nothing else is normalized. The recorded
+version is kept for reference and never compared, because the manager advances it
+to report rollout progress. The task object's own version is not a
+service-template generation either. Replicated long-running container services
+require an explicit nonnegative replica count.
 Global long-running container services require `approved_node_ids` at capture: a
 nonempty tuple of distinct, nonempty immutable node ID strings. For example:
 
@@ -52,8 +59,8 @@ agent = capture_service(
 ```
 
 The tuple is the fixed caller-approved membership, not a discovery of eligible
-nodes. It is rejected for Replicated services. Job, unknown and malformed modes
-fail closed. A zero-replica service succeeds only with no desired-running tasks
+nodes. It is rejected for Replicated services. Unknown and malformed modes fail
+closed. A zero-replica service succeeds only with no desired-running tasks
 and a stable generation. A stack may contain both modes.
 
 Only current desired-running tasks count; historical shutdown tasks do not. Each
@@ -61,11 +68,20 @@ required slot must contain exactly one matching running task. Missing, stale,
 duplicate or ambiguous evidence remains pending. `updating` remains pending;
 absent update status or `completed` may succeed. `paused`, `failed`, and all
 rollback states are terminal `update_failed` failures, including a completed
-rollback. Unknown update states fail as malformed. Changed service versions or
-template fingerprints return `superseded`. Inspection and transport errors return
-`observation` failures with their original cause. Snapshot collection is not an
-atomic Swarm transaction: the final generation recheck reduces, but cannot remove,
-concurrent-change races.
+rollback, for a target whose captured spec is still the desired one. Unknown
+update states fail as malformed. A changed desired spec returns `superseded`, in
+each polling cycle and in the final recheck, for single services and stacks
+alike. A rollback is such a change: Swarm restores the previous spec as the
+desired one, so waiting on the update that was rolled back ends as `superseded`,
+and a rollback state is `update_failed` only for a target captured after the
+rollback had restored its spec. A revision bump that only reports progress, such as the manager
+recording an update status, does not: the reported status decides whether the
+wait succeeds, stays pending or ends as `update_failed`. The waiter compares
+observed specs only, so an update that rewrites the same values cannot be told
+apart from no update, and it never recaptures the desired state: capture again to
+follow a new one. Inspection and transport errors return `observation` failures
+with their original cause. Snapshot collection is not an atomic Swarm transaction:
+the final generation recheck reduces, but cannot remove, concurrent-change races.
 
 For Global services every approved node must have exactly one desired-running,
 matching, actually running task. Missing or unassigned nodes, duplicate assignments,
@@ -76,7 +92,12 @@ affected services, not nodes or tasks: `missing_ready_nodes`,
 Replicated services. The detail contains no node IDs or templates and describes
 the latest complete observation cycle, not necessarily the state at expiry.
 
-The policy limits each CLI invocation; task inspections use one reference at a time.
+The policy limits each CLI invocation. Inside an observation, inspections batch up
+to `max_references` IDs per launch and fall back to ordered single probes when a
+batch fails. Within one `wait()`, once a multi-ID reply exceeds the per-response
+limit, later chunks of that inspection kind and client hold half as many IDs, down
+to single probes, so later polls skip the shape that overflowed. The size is not
+kept after the wait returns.
 Capture and wait each start their own positive finite monotonic timeout. Cancellation
 or deadline terminates and reaps an owned local CLI child; cleanup can outlast the
 deadline and does not cancel remote daemon work. No mutation is retried or rolled
@@ -191,3 +212,17 @@ On expiry, `Deadline.detail.restart_budget_exceeded_containers` counts affected
 services, once per service, from the latest complete cycle. It contains no
 container names, IDs or inspect payloads. Cancellation and timeout stop only the
 local CLI process, without changing Docker state.
+
+## Compose membership while one-offs exit
+
+A `docker compose run --rm` helper can exit between the project listing and its
+inspection, leaving a listed ID whose labels can no longer be read. When a single
+probe reports exactly that container missing, capture or the wait relists the
+project once, inside the same observation, so the deadline, limits and
+cancellation still apply and the recheck gets no fresh timeout. Only that fresh,
+complete view of every selected service counts, with one-offs dropped as usual.
+If the ID is still listed or a second container is missing, the original error
+stands: `observation` at capture and `superseded` in a wait. A lost, replaced or
+added member, or a changed service label or config hash, is `superseded` as
+before, a missing captured member never relists, and other failures are never
+retried.

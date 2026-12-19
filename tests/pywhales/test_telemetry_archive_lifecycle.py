@@ -9,6 +9,7 @@ from subprocess import Popen
 from threading import Event
 from time import monotonic
 from types import GeneratorType
+from typing import IO
 from unittest.mock import patch
 
 import pytest
@@ -686,6 +687,49 @@ def test_stderr_selected_save_failure_wins_over_the_stream_budget() -> None:
     assert state.stream_accounts[0].consumed == 6
 
 
+def test_closing_a_save_whose_stderr_passed_the_client_cap_reports_nothing() -> None:
+    records: list[TelemetryRecord] = []
+    over = Event()
+    record_read = ArchiveDeadline.record_read
+
+    def counting(owner: ArchiveDeadline, pipe: IO[bytes], chunk: bytes) -> None:
+        record_read(owner, pipe, chunk)
+        if owner.stderr_bytes is not None and owner.stderr_bytes > 64:
+            over.set()
+
+    code = (
+        "import os,threading; os.write(1,b'first'); "
+        "os.write(2,b'e'*100); threading.Event().wait()"
+    )
+    client = DockerClient(
+        client_call=[sys.executable, "-c", code],
+        max_captured_output_bytes=64,
+        telemetry_observer=records.append,
+    )
+    with (
+        patch.object(client.image, "inspect", return_value=[]),
+        patch.object(ArchiveDeadline, "record_read", counting),
+    ):
+        # Given a paused save whose stderr already passed the cap, though it has not failed.
+        archive = client.image.save("sample", timeout=30)
+        assert isinstance(archive, GeneratorType)
+        assert next(archive) == b"first"
+        assert over.wait(3)
+
+        # When the consumer closes it.
+        archive.close()
+
+    # Then nothing is reported: the cap only decides how a failure ends.
+    completed = records[-1]
+    assert isinstance(completed, CompletionRecord)
+    assert (len(records), completed.outcome, completed.stop_reason) == (
+        2,
+        "closed",
+        None,
+    )
+    assert completed.stderr_bytes == 100
+
+
 @pytest.mark.parametrize(("limit", "fits"), [(21, True), (20, False)])
 def test_load_stream_budget_charges_only_the_output_read(
     limit: int, fits: bool
@@ -751,7 +795,7 @@ def test_load_client_cap_reports_the_response_limit(
     )
 
 
-@pytest.mark.parametrize("idle", [None, 5.0], ids=["blocking", "nonblocking"])
+@pytest.mark.parametrize("idle", [None, 5.0], ids=["no-idle-bound", "idle-bound"])
 @pytest.mark.parametrize(("size", "fits"), [(64, True), (5000, False)])
 def test_failed_save_client_cap_reports_the_response_limit(
     size: int, fits: bool, idle: float | None
@@ -781,8 +825,8 @@ def test_failed_save_client_cap_reports_the_response_limit(
         "failure" if fits else "limit",
         None if fits else "response",
     )
-    # The read took the one detection byte and no more of the 5000 written.
-    assert (completed.return_code, completed.stderr_bytes) == (3, 64 if fits else 65)
+    # The reader drains whatever the CLI wrote, so telemetry counts every byte read.
+    assert (completed.return_code, completed.stderr_bytes) == (3, size)
 
 
 @pytest.mark.parametrize("operation", ["save", "load"])
