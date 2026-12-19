@@ -300,8 +300,9 @@ with observation(policy, deadline=monotonic() + remaining, cancel=event):
 
 `capture_inventory` returns an `InventorySnapshot` whose `records` are a tuple;
 `started_at` and `finished_at` are UTC timestamps delimiting the capture. Each
-`InventoryRecord` has frozen `kind` and `id` fields and a typed, deeply copied
-`payload`. Callers may mutate a payload, and each duplicate has its own detached
+`InventoryRecord` has frozen `kind` and `id` fields and a typed, detached
+`payload` that shares no object with a live handle, the client's resource cache
+or another record. Callers may mutate a payload, and each duplicate has its own
 copy. Reading a record doesn't inspect or change a live handle.
 
 Supported kinds are `container`, `image`, `network`, `volume`, `node`,

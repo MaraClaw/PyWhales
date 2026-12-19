@@ -55,6 +55,16 @@
   the existing limit error. Only the resource kind's missing error bisects a
   chunk, and cancellation, deadlines and exhausted budgets propagate. Outside an
   observation, batching is unchanged.
+- `capture_inventory()` and bounded `bulk_reload()` staging copy less. The first
+  occurrence of each identity takes its freshly inspected snapshot instead of a
+  deep copy, so a capture of distinct identities makes no payload copies, apart
+  from builders, and holds one live payload per result at the final checkpoint
+  instead of two. Repeated references still get independent copies, results
+  stay independent of the client's resource cache and of each other, detached
+  handles keep their configuration with freshness and pins cleared, and the
+  launches don't change. Conflicts, aliases and Swarm associations are still
+  checked before any cache is published, so a late failure leaves every original
+  handle unchanged.
 - `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
   manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
   is `None` in that case instead of the call raising `ParsingError`. An explicit

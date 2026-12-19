@@ -1,18 +1,23 @@
+import gc
 import json
 import os
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 
 from pywhales._inventory_dispatch import make_resource
-from pywhales._inventory_staging import stage_resources
+from pywhales._inventory_staging import _Group, _handle, _record, stage_resources
+from pywhales._observation import ObservationState, check_observation
 from pywhales.client_config import ClientConfig, ParsingError, ReloadableObjectFromJson
 from pywhales.components.buildx.models import BuilderInspectResult
+from pywhales.components.config.models import ConfigInspectResult
 from pywhales.components.context.cli_wrapper import Context
 from pywhales.components.context.models import ContextInspectResult
 from pywhales.components.manifest.cli_wrapper import (
@@ -25,7 +30,9 @@ from pywhales.exceptions import DockerException, ObservationLimitError
 from pywhales.inventory import (
     InspectionPolicy,
     InventoryKind,
+    InventoryPayload,
     InventoryRequest,
+    InventoryResource,
     capture_inventory,
 )
 from tests.pywhales.components.line_breaks import (
@@ -319,6 +326,243 @@ def test_capture_does_not_copy_the_handles_it_discards() -> None:
         )
     first, second = (record.payload for record in snapshot.records)
     assert first == second and first is not second
+
+
+@dataclass(frozen=True, slots=True)
+class StagingCase:
+    kind: InventoryKind
+    target: str
+    model: type[BaseModel]
+    respond: Callable[[Sequence[str]], str]
+    nested: Callable[[object], dict[str, Any]]
+
+
+def context_values(payload: object) -> dict[str, Any]:
+    assert isinstance(payload, ContextInspectResult) and payload.metadata is not None
+    return payload.metadata
+
+
+def config_values(payload: object) -> dict[str, Any]:
+    assert isinstance(payload, ConfigInspectResult) and payload.spec is not None
+    assert payload.spec.labels is not None
+    return payload.spec.labels
+
+
+def builder_values(payload: object) -> dict[str, Any]:
+    assert isinstance(payload, BuilderInspectResult) and payload.nodes is not None
+    assert payload.nodes[0].labels is not None
+    return payload.nodes[0].labels
+
+
+def respond_contexts(args: Sequence[str]) -> str:
+    return json.dumps([{"Name": name, "Metadata": {"value": 0}} for name in args[3:]])
+
+
+def respond_configs(args: Sequence[str]) -> str:
+    return json.dumps(
+        [
+            {"ID": name, "Spec": {"Name": name, "Labels": {"value": "0"}}}
+            for name in args[3:]
+        ]
+    )
+
+
+def respond_builders(args: Sequence[str]) -> str:
+    nodes = [{"Name": "node", "Labels": {"value": "0"}}]
+    return listing(*(builder_line(name, Nodes=nodes) for name in "abcde"))
+
+
+CONTEXTS = StagingCase(
+    "context",
+    "pywhales.components.context.cli_wrapper.run",
+    ContextInspectResult,
+    respond_contexts,
+    context_values,
+)
+CONFIGS = StagingCase(
+    "config",
+    "pywhales.components.config.cli_wrapper.run",
+    ConfigInspectResult,
+    respond_configs,
+    config_values,
+)
+BUILDERS = StagingCase(
+    "builder",
+    "pywhales.components.buildx.cli_wrapper.run",
+    BuilderInspectResult,
+    respond_builders,
+    builder_values,
+)
+APIS = ("records", "handles")
+DISTINCT = ("a", "b", "c", "d", "e")
+REPEATED = ("a", "b", "a", "b", "a")
+
+
+def staged_payloads(
+    api: str, case: StagingCase, config: ClientConfig, references: Sequence[str]
+) -> list[InventoryPayload]:
+    if api == "records":
+        snapshot = capture_inventory(
+            [request(case.kind, config, *references)], policy=POLICY
+        )
+        return [record.payload for record in snapshot.records]
+    handles = stage_resources(
+        [make_resource(case.kind, config, reference) for reference in references],
+        POLICY,
+    )
+    return [
+        payload for handle in handles if (payload := handle._inspect_result) is not None
+    ]
+
+
+@contextmanager
+def deep_copies(model: type[BaseModel]) -> Generator[list[BaseModel]]:
+    copied: list[BaseModel] = []
+    original = model.__deepcopy__
+
+    def spy(self: BaseModel, memo: dict[int, Any] | None = None) -> BaseModel:
+        copied.append(self)
+        return original(self, memo)
+
+    with patch.object(model, "__deepcopy__", spy):
+        yield copied
+
+
+def live_models(model: type[BaseModel]) -> int:
+    gc.collect()
+    return sum(type(item) is model for item in gc.get_objects())
+
+
+@pytest.mark.parametrize("api", APIS)
+@pytest.mark.parametrize("case", [CONTEXTS, CONFIGS], ids=["context", "config"])
+@pytest.mark.parametrize(
+    ("references", "copied"),
+    [(DISTINCT, 0), (REPEATED, 3)],
+    ids=["distinct", "repeated"],
+)
+def test_staging_copies_only_repeated_identities(
+    api: str, case: StagingCase, references: tuple[str, ...], copied: int
+) -> None:
+    config = ClientConfig(_client_call_with_path=["mock-docker"])
+    with (
+        patch(case.target, side_effect=case.respond) as run,
+        deep_copies(case.model) as copies,
+    ):
+        payloads = staged_payloads(api, case, config, references)
+    assert len(payloads) == len(references)
+    assert len(copies) == copied
+    assert run.call_count == 3
+
+
+@pytest.mark.parametrize("api", APIS)
+@pytest.mark.parametrize("case", [CONTEXTS, CONFIGS], ids=["context", "config"])
+def test_staging_holds_no_payload_beyond_its_results(
+    api: str, case: StagingCase
+) -> None:
+    config = ClientConfig(_client_call_with_path=["mock-docker"])
+    live: list[int] = []
+
+    def checkpoint(state: ObservationState | None = None) -> None:
+        live.append(live_models(case.model))
+        check_observation(state)
+
+    before = live_models(case.model)
+    with (
+        patch(case.target, side_effect=case.respond),
+        patch("pywhales._inventory_staging.check_observation", side_effect=checkpoint),
+    ):
+        payloads = staged_payloads(api, case, config, DISTINCT)
+    assert max(live) - before == len(payloads) == len(DISTINCT)
+
+
+@pytest.mark.parametrize("api", APIS)
+@pytest.mark.parametrize(
+    "case", [CONTEXTS, CONFIGS, BUILDERS], ids=["context", "config", "builder"]
+)
+@pytest.mark.parametrize(
+    "references", [DISTINCT, REPEATED], ids=["distinct", "repeated"]
+)
+def test_staged_snapshots_are_independent_for_every_occurrence(
+    api: str, case: StagingCase, references: tuple[str, ...]
+) -> None:
+    config = ClientConfig(_client_call_with_path=["mock-docker"])
+    with patch(case.target, side_effect=case.respond):
+        payloads = staged_payloads(api, case, config, references)
+    values = [case.nested(payload) for payload in payloads]
+    assert len({id(value) for value in values}) == len(references)
+    for index, value in enumerate(values):
+        value["value"] = index
+    assert [value["value"] for value in values] == list(range(len(references)))
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_aliased_inspect_results_still_stage_independent_snapshots(api: str) -> None:
+    config = ClientConfig(_client_call_with_path=["mock-docker"])
+    shared: dict[str | None, ContextInspectResult] = {}
+
+    def inspect(resources: Sequence[InventoryResource]) -> list[InventoryResource]:
+        staged: list[InventoryResource] = []
+        for resource in resources:
+            identity = resource._get_immutable_id()
+            handle = Context(resource.client_config, identity, is_immutable_id=True)
+            handle._set_inspect_result(
+                shared.setdefault(
+                    identity, ContextInspectResult(name=identity, metadata={"value": 0})
+                )
+            )
+            staged.append(handle)
+        return staged
+
+    with patch("pywhales._inventory_staging.inspect_group", side_effect=inspect):
+        payloads = staged_payloads(api, CONTEXTS, config, REPEATED)
+    values = [context_values(payload) for payload in payloads]
+    assert len({id(value) for value in values}) == len(REPEATED)
+    for index, value in enumerate(values):
+        value["value"] = index
+    assert [value["value"] for value in values] == list(range(len(REPEATED)))
+
+
+def test_record_and_handle_detach_a_directly_supplied_source() -> None:
+    config = ClientConfig(_client_call_with_path=["mock-docker"])
+    group = _Group("context", config, [])
+    payload = ContextInspectResult(name="same", metadata={"value": 0})
+    source = Context(config, "same", is_immutable_id=True)
+    source._set_pinned_inspect_result(payload)
+    with patch("pywhales._inventory_staging.deepcopy", side_effect=AssertionError):
+        record = _record(group, "same", source, payload)
+    detached = _handle(group, "same", source, payload)
+    assert isinstance(detached, Context)
+    assert detached is not source and detached.client_config is config
+    assert (
+        detached._last_refreshed_time,
+        detached._refreshed_at,
+        detached._pinned,
+    ) == (datetime.min, None, False)
+    assert source._pinned and source._inspect_result is payload
+    values = [
+        context_values(payload),
+        context_values(record.payload),
+        context_values(detached._inspect_result),
+    ]
+    assert len({id(value) for value in values}) == len(values)
+    for index, value in enumerate(values):
+        value["value"] = index + 1
+    assert [value["value"] for value in values] == [1, 2, 3]
+
+
+def test_staged_handles_keep_their_config_and_drop_freshness_and_pin() -> None:
+    config = ClientConfig(_client_call_with_path=["mock-docker"])
+    original = Context(config, "same", is_immutable_id=True)
+    original._set_pinned_inspect_result(ContextInspectResult(name="same"))
+    with patch("pywhales.components.context.cli_wrapper.run", side_effect=run_contexts):
+        (staged,) = stage_resources([original], POLICY)
+    assert staged.client_config is config
+    assert (staged._last_refreshed_time, staged._refreshed_at, staged._pinned) == (
+        datetime.min,
+        None,
+        False,
+    )
+    assert original._pinned
 
 
 def test_empty_and_invalid_inputs_never_look_up_executable() -> None:
