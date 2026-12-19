@@ -21,6 +21,17 @@
   desired one, so waiting on the update that was rolled back is `superseded`, as
   before. Job targets keep their mode and task template fingerprint and the job
   iteration fence.
+- `capture_compose()` and `wait()` on a Compose target no longer fail or end as
+  `superseded` when a one-off container, such as a `docker compose run --rm`
+  helper, exits between the project listing and its inspection. A single probe
+  that reports exactly that listed ID missing now triggers one fresh listing and
+  inspection inside the same observation, with the same deadline, limits and
+  cancellation and no new timeout. Only a complete view of every selected
+  service counts, with one-offs dropped. A lost, replaced or added member, or a
+  changed service label or config hash, is still `superseded`. A captured
+  member that disappears never relists, and a listing that still names the ID, a
+  second missing container, a failed batch, a malformed reply and every other
+  error behave as before.
 - `buildx.imagetools.inspect()` and `create(dry_run=True)` now parse an OCI
   manifest or index that omits the top-level `mediaType`. `Manifest.media_type`
   is `None` in that case instead of the call raising `ParsingError`. An explicit

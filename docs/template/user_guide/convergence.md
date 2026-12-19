@@ -207,3 +207,17 @@ On expiry, `Deadline.detail.restart_budget_exceeded_containers` counts affected
 services, once per service, from the latest complete cycle. It contains no
 container names, IDs or inspect payloads. Cancellation and timeout stop only the
 local CLI process, without changing Docker state.
+
+## Compose membership while one-offs exit
+
+A `docker compose run --rm` helper can exit between the project listing and its
+inspection, leaving a listed ID whose labels can no longer be read. When a single
+probe reports exactly that container missing, capture or the wait relists the
+project once, inside the same observation, so the deadline, limits and
+cancellation still apply and the recheck gets no fresh timeout. Only that fresh,
+complete view of every selected service counts, with one-offs dropped as usual.
+If the ID is still listed or a second container is missing, the original error
+stands: `observation` at capture and `superseded` in a wait. A lost, replaced or
+added member, or a changed service label or config hash, is `superseded` as
+before, a missing captured member never relists, and other failures are never
+retried.

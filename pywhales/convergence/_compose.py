@@ -6,7 +6,7 @@ counts, never container payloads. A long-running service is ready when it is
 """
 
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Container, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from threading import TIMEOUT_MAX, Event
@@ -31,6 +31,7 @@ from pywhales.convergence._types import (
     Success,
 )
 from pywhales.convergence._wire import (
+    ContainerMissing,
     ContainerWire,
     StandaloneContainerWire,
     inspect_containers,
@@ -118,12 +119,53 @@ def validate_selection(config: ClientConfig, selection: Selection) -> None:
         raise ValueError("A dry-run client cannot be captured")
 
 
-def list_members(
-    config: ClientConfig, services: tuple[str, ...]
+def _inspect_members(
+    config: ClientConfig, identities: list[str]
 ) -> list[ContainerWire]:
-    """List and inspect the selected services' containers, leaving out one-offs."""
-    containers = inspect_containers(config, list_compose_ids(config, services))
+    """Inspect the listed IDs in order and drop one-off containers."""
+    containers = inspect_containers(config, identities)
     return [item for item in containers if item.config.labels.oneoff != "True"]
+
+
+def list_members(
+    config: ClientConfig,
+    services: tuple[str, ...],
+    captured: Container[str] = frozenset(),
+) -> list[ContainerWire]:
+    """List and inspect the selected services' containers, leaving out one-offs.
+
+    A quiet listing carries only IDs, so a listed container whose own probe reports
+    it missing could be a one-off that exited or a replica that went away. Unless it
+    is a captured member, whose loss is final, one fresh listing and inspection
+    settles it under the caller's observation scope. A fresh listing that still
+    names the container, or a second missing container, is an unstable view and
+    fails closed with that container's missing response.
+
+    Args:
+        config: Client settings selecting the Compose project.
+        services: Selected service names.
+        captured: IDs already captured as members, whose loss is never rechecked.
+
+    Returns:
+        The non-one-off containers of one complete view of the selected services.
+
+    Raises:
+        NoSuchContainer: If a listed container is missing and the view doesn't settle.
+    """
+    identities = list_compose_ids(config, services)
+    try:
+        return _inspect_members(config, identities)
+    except ContainerMissing as missing:
+        if missing.identity in captured:
+            raise missing.cause from None
+        vanished = missing
+    identities = list_compose_ids(config, services)
+    if vanished.identity in identities:
+        raise vanished.cause
+    try:
+        return _inspect_members(config, identities)
+    except ContainerMissing as unstable:
+        raise unstable.cause from None
 
 
 def _restarts(container: ContainerWire | StandaloneContainerWire) -> int:
@@ -208,14 +250,21 @@ def check_compose(target: ComposeTarget) -> DeadlineDetail | Failure:
 
     Membership is the non-one-off containers of the selected services. Any added or
     vanished container, or a changed service label or config hash, is superseded.
+    A listed container that vanishes before inspection and isn't a captured member
+    is first settled by one fresh listing, as ``list_members`` describes.
     A completion container that exited nonzero and isn't restarting is a failure.
     """
     config = target.client_config
     if config.compose_dry_run:
         return Failure(reason="unsupported")
+    expected = {
+        identity: (service.name, service.config_hash)
+        for service in target.services
+        for identity in service.container_ids
+    }
     try:
         members = list_members(
-            config, tuple(service.name for service in target.services)
+            config, tuple(service.name for service in target.services), expected.keys()
         )
     except NoSuchContainer:
         return Failure(reason="superseded")
@@ -223,11 +272,7 @@ def check_compose(target: ComposeTarget) -> DeadlineDetail | Failure:
     if {
         identity: (member.config.labels.service, member.config.labels.config_hash)
         for identity, member in current.items()
-    } != {
-        identity: (service.name, service.config_hash)
-        for service in target.services
-        for identity in service.container_ids
-    }:
+    } != expected:
         return Failure(reason="superseded")
     groups: list[tuple[bool, list[ContainerWire | StandaloneContainerWire]]] = [
         (service.completion, [current[identity] for identity in service.container_ids])

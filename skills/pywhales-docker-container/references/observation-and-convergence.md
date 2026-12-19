@@ -618,7 +618,12 @@ waiting.
 - Every polling cycle re-lists the project and re-inspects the members. An added,
   vanished, or recreated container (any change to the ID set) or a changed
   service label or config hash is `superseded`, so a scale-up or recreate after
-  capture ends the wait instead of moving the target.
+  capture ends the wait instead of moving the target. A listed container that
+  vanishes before its labels can be read (an exact "No such container" from its
+  single probe, never from a batch) gets one fresh relist inside the same budget,
+  at capture or in a cycle. Only a complete view counts, with one-offs dropped, so
+  a one-shot `compose run --rm` that exits mid-poll doesn't end the wait, while a
+  lost, replaced or added member or a changed label or hash is still `superseded`.
 - An unmarked service's container counts as ready only when it is `running`, not restarting, not
   paused, and any reported health status is `healthy`, even without a configured
   healthcheck. Missing `Health` blocks only when a healthcheck is configured;

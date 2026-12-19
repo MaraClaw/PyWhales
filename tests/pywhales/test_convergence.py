@@ -154,6 +154,9 @@ elif args[0] == "compose" or args[:3] == ["inspect", "--type", "container"]:
             identity for identity in snapshot["listing"]
             if identity not in members or not selected or members[identity]["Config"]["Labels"][label] in selected
         ))
+    elif any(ref in snapshot.get("errors", {}) for ref in args[3:]):
+        sys.stderr.write(next(snapshot["errors"][ref] for ref in args[3:] if ref in snapshot["errors"]))
+        sys.exit(1)
     elif any(ref in snapshot.get("raw", {}) for ref in args[3:]):
         print(next(snapshot["raw"][ref] for ref in args[3:] if ref in snapshot["raw"]))
     else:
@@ -5237,7 +5240,316 @@ def test_compose_response_over_the_limit_falls_back_to_single_probes(
         [*CONTAINER, *ids],
         *([*CONTAINER, identity] for identity in ids),
     ]
-    assert len(launches(tmp_path, CONTAINER)) == 8
+
+
+HELPER, LATE_HELPER = ("d" * 64, "e" * 64)
+CONNECT_FAILED = "Cannot connect to the Docker daemon. Is the docker daemon running?\n"
+WEB_PAIR = snapshot(container(A), container(B))
+
+
+def also_listing(scripted: dict[str, Any], gone: str = HELPER) -> dict[str, Any]:
+    """List one more container that no longer inspects, like a vanished helper."""
+    return {**scripted, "listing": [*scripted["listing"], gone]}
+
+
+def with_errors(scripted: dict[str, Any], errors: dict[str, str]) -> dict[str, Any]:
+    return {**scripted, "errors": errors}
+
+
+WEB_PAIR_VANISHING = also_listing(WEB_PAIR)
+MISSING_REPLIES = [
+    pytest.param({}, id="classic"),
+    pytest.param(
+        {HELPER: f"Error response from daemon: No such container: {HELPER}\n"},
+        id="daemon",
+    ),
+]
+FAILS_CLOSED = {
+    "capture": ("observation", "NoSuchContainer"),
+    "wait": ("superseded", None),
+}
+
+
+def either_stage(kind: tuple[str, str | None]) -> dict[str, tuple[str, str | None]]:
+    return {"capture": kind, "wait": kind}
+
+
+def outcome_at(
+    stage: str,
+    client: DockerClient,
+    policy: InspectionPolicy,
+    path: Path,
+    *scripted: dict[str, Any],
+) -> object:
+    """Capture, or wait on a captured web pair, over the scripted listings."""
+    if stage == "capture":
+        store_compose(path, *scripted)
+        return capture_compose(client, ("web",), policy=policy, timeout=5)
+    store_compose(path, WEB_PAIR)
+    target = compose_target(client, policy)
+    store_compose(path, *scripted)
+    return wait(target, policy=policy, timeout=5, poll_interval=0.01)
+
+
+def failure_kind(result: object) -> tuple[str, str | None]:
+    assert isinstance(result, Failure)
+    cause = result.cause
+    return result.reason, None if cause is None else type(cause).__name__
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+@pytest.mark.parametrize("reply", MISSING_REPLIES)
+def test_compose_capture_relists_once_when_a_listed_container_vanishes(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    limit: int,
+    reply: dict[str, str],
+) -> None:
+    fresh = snapshot(container(A), container(B), container(C, oneoff=True))
+    store_compose(tmp_path, with_errors(WEB_PAIR_VANISHING, reply), fresh)
+    target = compose_target(fake_cli, batched(policy, limit))
+    assert target.services[0].container_ids == (A, B)
+    assert listings(tmp_path) == 2
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+@pytest.mark.parametrize("reply", MISSING_REPLIES)
+def test_compose_wait_relists_once_and_still_needs_the_final_pass(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    limit: int,
+    reply: dict[str, str],
+) -> None:
+    store_compose(tmp_path, WEB_PAIR)
+    target = compose_target(fake_cli, policy)
+    fresh = snapshot(container(A), container(B), container(C, oneoff=True))
+    store_compose(tmp_path, with_errors(WEB_PAIR_VANISHING, reply), fresh)
+    result = wait(target, policy=batched(policy, limit), timeout=5, poll_interval=0.01)
+    assert result == Success()
+    assert listings(tmp_path) == 3
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_compose_lost_captured_container_is_superseded_without_a_relist(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path, limit: int
+) -> None:
+    store_compose(tmp_path, WEB_PAIR)
+    target = compose_target(fake_cli, policy)
+    store_compose(tmp_path, snapshot(container(A), listing=[A, B]), WEB_PAIR)
+    result = wait(target, policy=batched(policy, limit), timeout=5, poll_interval=0.01)
+    assert result == Failure(reason="superseded")
+    assert listings(tmp_path) == 1
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+@pytest.mark.parametrize(
+    "fresh",
+    [
+        snapshot(container(A), container(C)),
+        snapshot(container(A), container(B), container(C)),
+        snapshot(container(A), container(B, config_hash="hash-2")),
+        snapshot(container(A)),
+    ],
+    ids=["replaced", "replica-joined", "config-hash", "captured-lost"],
+)
+def test_compose_judges_the_relisted_view_when_a_listed_container_vanishes(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    limit: int,
+    fresh: dict[str, Any],
+) -> None:
+    store_compose(tmp_path, WEB_PAIR)
+    target = compose_target(fake_cli, policy)
+    store_compose(tmp_path, WEB_PAIR_VANISHING, fresh)
+    result = wait(target, policy=batched(policy, limit), timeout=5, poll_interval=0.01)
+    assert result == Failure(reason="superseded")
+    assert listings(tmp_path) == 2
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_compose_relisted_view_keeps_the_completion_failure(
+    fake_cli: DockerClient, policy: InspectionPolicy, tmp_path: Path, limit: int
+) -> None:
+    store_compose(tmp_path, migrating())
+    target = compose_target(fake_cli, policy, MIGRATE, completion=("migrate",))
+    failed = migrating(status="exited", exit_code=1)
+    store_compose(tmp_path, also_listing(failed), failed)
+    result = wait(target, policy=batched(policy, limit), timeout=5, poll_interval=0.01)
+    assert result == Failure(reason="completion_failed")
+    assert listings(tmp_path) == 2
+
+
+# Inspect launches per limit: a failed batch (limit 3 only) plus one single probe
+# per listed container, doubled only when the fresh listing doesn't repeat the ID.
+CHURN = [
+    pytest.param(WEB_PAIR_VANISHING, {1: 3, 3: 4}, id="listed-again"),
+    pytest.param(also_listing(WEB_PAIR, LATE_HELPER), {1: 6, 3: 8}, id="another"),
+]
+
+
+@pytest.mark.parametrize("stage", ["capture", "wait"])
+@pytest.mark.parametrize("second,launched", CHURN)
+def test_compose_persistent_churn_fails_closed_after_one_relist(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    stage: str,
+    second: dict[str, Any],
+    launched: dict[int, int],
+) -> None:
+    shapes: list[tuple[object, ...]] = []
+    for limit in (1, 3):
+        result = outcome_at(
+            stage,
+            fake_cli,
+            batched(policy, limit),
+            tmp_path,
+            WEB_PAIR_VANISHING,
+            second,
+        )
+        shapes.append(outcome_shape(result))
+        assert failure_kind(result) == FAILS_CLOSED[stage]
+        assert listings(tmp_path) == 2
+        assert len(launches(tmp_path, CONTAINER)) == launched[limit]
+    assert shapes[0] == shapes[1]
+
+
+UNRELATED = [
+    pytest.param(
+        (with_errors(WEB_PAIR_VANISHING, {HELPER: CONNECT_FAILED}),),
+        1,
+        either_stage(("observation", "DockerException")),
+        id="transport",
+    ),
+    pytest.param(
+        (
+            with_errors(
+                WEB_PAIR_VANISHING, {HELPER: f"Error: No such container: {A}\n"}
+            ),
+        ),
+        1,
+        FAILS_CLOSED,
+        id="other-container",
+    ),
+    pytest.param(
+        (
+            with_errors(
+                WEB_PAIR_VANISHING,
+                {HELPER: f"Error: No such container: {HELPER}\nretry later\n"},
+            ),
+        ),
+        1,
+        FAILS_CLOSED,
+        id="trailing-text",
+    ),
+    pytest.param(
+        ({**WEB_PAIR_VANISHING, "raw": {HELPER: "not json"}},),
+        1,
+        either_stage(("malformed", None)),
+        id="malformed",
+    ),
+    pytest.param(
+        (WEB_PAIR_VANISHING, with_errors(WEB_PAIR, {A: CONNECT_FAILED})),
+        2,
+        either_stage(("observation", "DockerException")),
+        id="transport-in-recheck",
+    ),
+]
+
+
+@pytest.mark.parametrize("stage", ["capture", "wait"])
+@pytest.mark.parametrize("scripted,listed,expected", UNRELATED)
+def test_compose_recheck_leaves_other_failures_unchanged(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    stage: str,
+    scripted: tuple[dict[str, Any], ...],
+    listed: int,
+    expected: dict[str, tuple[str, str | None]],
+) -> None:
+    shapes: list[tuple[object, ...]] = []
+    for limit in (1, 3):
+        result = outcome_at(
+            stage, fake_cli, batched(policy, limit), tmp_path, *scripted
+        )
+        shapes.append(outcome_shape(result))
+        assert failure_kind(result) == expected[stage]
+        assert listings(tmp_path) == listed
+    assert shapes[0] == shapes[1]
+
+
+@pytest.mark.parametrize(
+    "limit,hung,occurrence",
+    [
+        (1, PS, 2),
+        (3, PS, 2),
+        (1, inspection(A), 2),
+        (3, [*CONTAINER, A, B], 1),
+    ],
+    ids=["listing", "listing-batched", "inspect", "inspect-batched"],
+)
+def test_compose_cancellation_reaps_a_hung_recheck(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+    hung: list[str],
+    occurrence: int,
+) -> None:
+    sized = batched(policy, limit)
+    store_compose(tmp_path, WEB_PAIR)
+    target = compose_target(fake_cli, sized)
+    store_compose(tmp_path, WEB_PAIR_VANISHING, WEB_PAIR)
+    hang_at(tmp_path, hung, occurrence)
+    processes = track_processes(monkeypatch)
+    cancel = Event()
+    results: list[object] = []
+    worker = Thread(
+        target=lambda: results.append(
+            wait(target, policy=sized, timeout=30, poll_interval=1, cancel=cancel)
+        )
+    )
+    worker.start()
+    end = time.monotonic() + 10
+    while (
+        worker.is_alive()
+        and not (tmp_path / "started").exists()
+        and time.monotonic() < end
+    ):
+        Event().wait(0.01)
+    assert (tmp_path / "started").exists()
+    cancel.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert results == [Cancelled()]
+    assert_reaped(processes)
+    assert calls_of(tmp_path)[-1] == hung
+    assert calls_of(tmp_path).count(hung) == occurrence
+
+
+def test_compose_deadline_in_a_recheck_keeps_the_last_complete_cycle(
+    fake_cli: DockerClient,
+    policy: InspectionPolicy,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    starting = snapshot(container(A, health="starting"), container(B))
+    store_compose(tmp_path, starting)
+    target = compose_target(fake_cli, policy)
+    store_compose(tmp_path, starting, also_listing(starting), starting)
+    hang_at(tmp_path, PS, 3)
+    processes = track_processes(monkeypatch)
+    result = wait(target, policy=policy, timeout=1.5, poll_interval=0.01)
+    assert result == Deadline(
+        DeadlineDetail(captured_services=1, unhealthy_containers=1)
+    )
+    assert_reaped(processes)
+    assert calls_of(tmp_path)[-1] == PS
 
 
 def test_every_chunk_launch_is_preceded_by_an_observation_checkpoint(

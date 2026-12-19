@@ -29,6 +29,7 @@ from pywhales.client_config import ClientConfig, ParsingError
 from pywhales.convergence._types import Failure, ServiceTarget
 from pywhales.exceptions import (
     DockerException,
+    NoSuchContainer,
     ObservationCancelled,
     ObservationLimitError,
     ObservationTimeout,
@@ -131,6 +132,21 @@ class NodeMissing(Exception):
 
 class TaskMissing(Exception):
     """An exact missing-task response from a single task probe."""
+
+
+class ContainerMissing(Exception):
+    """An exact missing-container response from a single Compose container probe.
+
+    Attributes:
+        identity: The probed container ID that the response names.
+        cause: The original CLI exception, so a caller that settles on the missing
+            container can raise it unchanged.
+    """
+
+    def __init__(self, identity: str, cause: NoSuchContainer) -> None:
+        self.identity = identity
+        self.cause = cause
+        super().__init__("The listed container is missing.")
 
 
 class ContainerHealth(BaseModel):
@@ -319,8 +335,23 @@ def list_compose_ids(config: ClientConfig, services: tuple[str, ...]) -> list[st
 
 
 def inspect_container(config: ClientConfig, container_id: str) -> ContainerWire:
-    """Inspect exactly one listed container, requiring its full ID in the reply."""
-    payload = run([*config.docker_cmd, "inspect", "--type", "container", container_id])
+    """Inspect exactly one listed container, requiring its full ID in the reply.
+
+    Raises:
+        ContainerMissing: If the probe fails with exactly a plain ``NoSuchContainer``
+            whose stderr is one of Docker's not-found responses for ``container_id``.
+    """
+    try:
+        payload = run(
+            [*config.docker_cmd, "inspect", "--type", "container", container_id]
+        )
+    except NoSuchContainer as error:
+        if type(error) is NoSuchContainer and error.stderr in (
+            f"Error: No such container: {container_id}\n",
+            f"Error response from daemon: No such container: {container_id}\n",
+        ):
+            raise ContainerMissing(container_id, error) from error
+        raise
     results = type_adapter(list[ContainerWire]).validate_json(payload)
     if len(results) != 1 or results[0].id != container_id:
         raise ParsingError("Container inspect identity mismatch")
