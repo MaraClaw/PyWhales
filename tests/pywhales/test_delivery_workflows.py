@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import IO, BinaryIO, override
 
 import pytest
@@ -713,6 +714,88 @@ def test_release_notes_job_is_a_dedicated_required_check() -> None:
     assert "release-notes" in jobs["delivery-eligible"].needs
     assert "  pull_request: {}" in triggers
     assert "  push:\n    branches:\n      - main" in triggers
+
+
+def concurrency(workflow: Path) -> dict[str, str]:
+    """Return the workflow-level `concurrency` settings, folded lines joined."""
+    head = workflow.read_text().split("\njobs:\n", 1)[0]
+    block = re.search(r"(?m)^concurrency:\n((?:  .+\n?)+)", head)
+    assert block, f"{workflow.name} has no workflow-level concurrency"
+    return {
+        str(key): " ".join(value.strip().removeprefix(">-").split())
+        for key, value in re.findall(
+            r"(?m)^  ([\w-]+):(.*(?:\n    .+)*)", block.group(1)
+        )
+    }
+
+
+def evaluate(template: str, github: SimpleNamespace) -> object:
+    """Evaluate a workflow string using `||`, `&&`, `==`, `format` and contexts.
+
+    Python's `or`, `and` and `==` keep GitHub's precedence and also return an
+    operand, so each expression is translated and evaluated without builtins.
+
+    Returns:
+        The expression's value when the string is one expression, else the
+        string with every expression interpolated.
+    """
+
+    def value(expression: str) -> object:
+        python = expression.strip().replace("||", " or ").replace("&&", " and ")
+        return eval(
+            python, {"__builtins__": {}, "github": github, "format": str.format}
+        )
+
+    whole = re.fullmatch(r"\$\{\{((?:(?!\}\}).)*)\}\}", template)
+    if whole:
+        return value(whole.group(1))
+    return re.sub(
+        r"\$\{\{(.*?)\}\}", lambda found: str(value(found.group(1))), template
+    )
+
+
+def run_context(event: str, run_id: int, number: int = 0) -> SimpleNamespace:
+    """Return one run's `github` context; all pull requests use one branch name."""
+    pull = event == "pull_request"
+    return SimpleNamespace(
+        workflow="Run tests",
+        event_name=event,
+        run_id=run_id,
+        ref=f"refs/pull/{number}/merge" if pull else "refs/heads/main",
+        head_ref="fix" if pull else "",
+        event=SimpleNamespace(
+            pull_request=SimpleNamespace(number=number) if pull else None
+        ),
+    )
+
+
+def test_only_a_newer_revision_of_the_same_pull_request_cancels_a_run() -> None:
+    settings = concurrency(WORKFLOW)
+
+    def decide(github: SimpleNamespace) -> tuple[object, object]:
+        return (
+            evaluate(settings["group"], github),
+            evaluate(settings["cancel-in-progress"], github),
+        )
+
+    first = decide(run_context("pull_request", 1001, number=7))
+    revision = decide(run_context("pull_request", 1002, number=7))
+    # Another fork's pull request whose head branch has the same name.
+    other = decide(run_context("pull_request", 1003, number=8))
+    pushed, pushed_again = (
+        decide(run_context("push", 1004)),
+        decide(run_context("push", 1005)),
+    )
+    # A push whose run ID equals a pull request number.
+    numbered = decide(run_context("push", 7))
+
+    assert first == revision == ("Run tests-pr-7", True)
+    assert other == ("Run tests-pr-8", True)
+    assert pushed == ("Run tests-push-1004", False)
+    assert pushed_again == ("Run tests-push-1005", False)
+    assert numbered == ("Run tests-push-7", False)
+    publish = concurrency(WORKFLOW.with_name("python-publish.yml"))
+    assert publish["cancel-in-progress"] == "false"
 
 
 def arm_faults(jobs: tuple[Job, ...], fault: str) -> tuple[Job, ...]:

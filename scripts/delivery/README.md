@@ -13,7 +13,9 @@ release or deployment operations locally against the production repository.
    installs both exact artifacts using isolated Python outside the checkout.
    The rendered site and distributions are uploaded under run/attempt-qualified
    names. `Seal tested delivery` depends on every check, including each matrix
-   result. PR runs still test/build but cannot seal deliverable material.
+   result. PR runs still test/build but cannot seal deliverable material. A new
+   revision of a pull request cancels that pull request's earlier run; every push
+   has its own concurrency group, so no push cancels or replaces another.
 2. The seal records schema version 2, repository name/numeric ID, workflow
    numeric ID/path, run ID/attempt, source commit, exact job IDs, project version,
    the release notes, artifact IDs/names, ZIP SHA256 and every extracted file

@@ -69,6 +69,9 @@ Pages deployment workflow. `pages` and `verify-pages` remain CLI helpers.
   starts from `contents: read` and only the seal job adds `actions: read`. Third-party actions pin full commit SHAs.
   Only the publish job grants `id-token: write`; only PyPI Trusted Publishing uses it, and the upload authenticates
   with the `PYPI_PUBLISH_PACKAGE_TOKEN` secret.
+- `python-package.yml` sets workflow-level `concurrency`: a pull request's runs share `<workflow>-pr-<number>` and only they
+  cancel in progress, while each push gets `<workflow>-push-<run_id>` so none cancels or replaces another. Keep the group off
+  `github.head_ref` (forks reuse branch names) and `github.ref` (every push to `main` has the same one).
 - Both consumers check out trusted `github.workflow_sha` with `persist-credentials: false`, handle only data, and never
   install or build downloaded distributions. The publisher serializes publication without cancelling in-progress runs.
 - `notes` reads the pyproject version and validates its `CHANGELOG.md` section without GitHub environment, through the same

@@ -9,6 +9,15 @@ on:
 permissions:
   contents: read
 
+# A newer revision cancels its pull request's run. Each push gets its own group,
+# since GitHub replaces a pending run in a shared group even without cancelling.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request'
+    && format('pr-{0}', github.event.pull_request.number)
+    || format('push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   render-docs:
     name: Render docs
