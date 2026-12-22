@@ -658,7 +658,12 @@ signature; notable entry points are:
 - `filters` on `node.list`, and keyword-only `filters` on `service.ps`, `node.ps`, `stack.ps`, and
   `stack.services`; `stack.config(compose_files, *, skip_interpolation=False)`
   returns `str`; `stack.deploy` takes `detach` (`None`, `True`, or `False`) and `quiet`, and
-  `stack.remove` takes `detach`.
+  `stack.remove` takes `detach`. By default Docker returns before the stack's tasks
+  stop, and `detach=False` checks task states only, not containers or networks.
+  Before reusing the stack name, poll
+  `container.list(all=True, filters=[("label", "com.docker.stack.namespace=NAME")])`
+  and `network.list` with the same filter until both are empty, with your own
+  deadline. `container.list` sees only the node the client is connected to.
 - `swarm.init` takes `default_addr_pools`, `default_addr_pool_mask_length`,
   `force_new_cluster`, `cert_expiry`, `dispatcher_heartbeat`, `external_ca`,
   `max_snapshots`, `snapshot_interval`, and `task_history_limit`, and
