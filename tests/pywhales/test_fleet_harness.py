@@ -1582,6 +1582,14 @@ def lasting(declaration: RunnableManifest, seconds: float) -> RunnableManifest:
     return RunnableManifest.model_validate_json(json.dumps(raw))
 
 
+def fractional_manifest(seconds: float, cleanup: float) -> RunnableManifest:
+    """Return a duration manifest ending at `seconds` with this cleanup budget."""
+    raw = json.loads(lasting(duration_manifest(), seconds).model_dump_json())
+    raw["budgets"]["cleanup_timeout_seconds"] = cleanup
+    raw["ownership"]["teardown_timeout_seconds"] = cleanup
+    return RunnableManifest.model_validate_json(json.dumps(raw))
+
+
 @pytest.mark.parametrize(
     ("arrival", "local", "phase", "duration"),
     [
@@ -1631,6 +1639,70 @@ def test_sequential_wait_cut_at_its_deadline_launches_nothing() -> None:
     assert (report.submitted, report.command_count) == (2, 1)
     assert report.outcomes.timed_out == 1
     assert report.load_elapsed_seconds == 5.2
+
+
+@pytest.mark.parametrize("cleanup", [0.0, 0.1, 7.7, 1e6, 1e9])
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize(("local", "status"), [(19.7, "completed"), (19.6, "stopped")])
+def test_load_time_is_the_clock_before_cleanup_whatever_cleanup_takes(
+    local: float, status: str, scheduled: bool, cleanup: float
+) -> None:
+    # Given a creation ending at, or short of, a fractional duration target.
+    readings: list[float] = []
+
+    class Reading(FakeDriver):
+        @override
+        def cleanup(self, plan: Plan, seconds: float) -> Cleanup:
+            readings.append(self.now)
+            return super().cleanup(plan, seconds)
+
+    step = at(0.0, local, "create") | (
+        {} if scheduled else {"arrival_seconds": None, "asset": "example-container"}
+    )
+    recipe = overlap_plan(step, timeout=30.0).model_copy(
+        update={"cleanup_seconds_per_asset": cleanup}
+    )
+
+    # When only the time that cleanup takes varies.
+    with patch("scripts.fleet_harness.runner.FakeDriver", Reading):
+        report = run(fractional_manifest(19.7, 1e9), recipe)
+
+    # Then the load endpoint is exactly the reading taken before cleanup, and the
+    # total and the measured cleanup interval still include it.
+    assert readings == [local] and report.load_elapsed_seconds == local
+    assert report.status == status
+    assert report.elapsed_seconds == local + cleanup
+    assert report.cleanup.elapsed_seconds == report.elapsed_seconds - local
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_load_time_of_a_rejected_run_is_zero(scheduled: bool) -> None:
+    recipe = overlap_plan(at(0.0), at(25.0)) if scheduled else plan()
+    declaration = overlap_manifest(2) if scheduled else manifest()
+
+    report = run(declaration, recipe.model_copy(update={"opt_in": False}))
+
+    assert report.status == "rejected"
+    assert report.load_elapsed_seconds == report.elapsed_seconds == 0.0
+    assert report.cleanup.elapsed_seconds == 0.0
+
+
+def test_load_time_after_an_early_stop_ends_with_the_drain() -> None:
+    # Given a failure at one second while a creation runs on until 3.3 seconds.
+    recipe = overlap_plan(
+        at(0.0, 1.0, outcome="failed"), at(0.0, 3.3, "create"), at(2.0)
+    ).model_copy(update={"cleanup_seconds_per_asset": 1e6})
+    raw = json.loads(overlap_manifest(2).model_dump_json())
+    raw["budgets"]["cleanup_timeout_seconds"] = 1e6
+    raw["ownership"]["teardown_timeout_seconds"] = 1e6
+
+    # When the load stops early and cleanup then takes much longer than the load.
+    report = run(RunnableManifest.model_validate_json(json.dumps(raw)), recipe)
+
+    # Then the load ends exactly where the active work drained.
+    assert report.reasons == ("failure_limit",)
+    assert report.load_elapsed_seconds == 3.3
 
 
 def sequence(*steps: dict[str, object], repetitions: int = 1) -> Plan:

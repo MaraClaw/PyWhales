@@ -129,6 +129,7 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
         "rejected" if reasons else "completed"
     )
     driver: FakeDriver | None = None
+    load_elapsed = 0.0
     load = Load(
         (),
         0,
@@ -153,6 +154,7 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
                 else sequential(manifest, plan, driver)
             )
         finally:
+            load_elapsed = driver.now
             cleanup = driver.cleanup(plan, manifest.budgets.cleanup_timeout_seconds)
         reasons.extend(load.reasons)
         if cleanup.residual:
@@ -208,6 +210,6 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
         ledger=tuple(driver.ledger) if driver else (),
         cleanup=cleanup,
         elapsed_seconds=driver.now if driver else 0.0,
-        load_elapsed_seconds=(driver.now - cleanup.elapsed_seconds) if driver else 0.0,
+        load_elapsed_seconds=load_elapsed,
         schedule=load.schedule,
     )

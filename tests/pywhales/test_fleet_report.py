@@ -16,7 +16,12 @@ from scripts.fleet_harness.export import export_result
 from scripts.fleet_harness.models import RunnableManifest
 from scripts.fleet_harness.records import RunReport
 from scripts.fleet_harness.runner import run
-from tests.pywhales.test_fleet_harness import at, overlap_manifest, overlap_plan
+from tests.pywhales.test_fleet_harness import (
+    at,
+    fractional_manifest,
+    overlap_manifest,
+    overlap_plan,
+)
 
 FIXTURES: Final = (
     Path(__file__).resolve().parents[2] / "scripts/fleet_contract/fixtures"
@@ -495,3 +500,24 @@ def test_nearest_rank_is_exact_wherever_the_float_product_overshoots(
     report = classify(hundred(fraction, 1.0))
 
     assert report.distributions[0].percentiles[1].seconds == fraction
+
+
+@pytest.mark.parametrize("cleanup", [0.1, 1e9])
+@pytest.mark.parametrize(("local", "short"), [(19.7, False), (19.6, True)])
+def test_exported_load_time_separates_an_exact_fit_from_a_short_run(
+    local: float, short: bool, cleanup: float
+) -> None:
+    # Given a creation that ends exactly at, or just before, the duration target.
+    declaration = fractional_manifest(19.7, 1e9)
+    recipe = overlap_plan(at(0.0, local, "create"), timeout=30.0).model_copy(
+        update={"cleanup_seconds_per_asset": cleanup}
+    )
+
+    # When the simulation is exported and classified, however long cleanup took.
+    report = classify(exported(run(declaration, recipe), declaration))
+
+    # Then only the short run misses its declared termination threshold.
+    assert report.evidence.result.elapsed_seconds == local
+    assert ("termination_incomplete" in report.flags) is short
+    assert ("early_stopped" in report.flags) is short
+    assert report.qualification == "unqualified"
