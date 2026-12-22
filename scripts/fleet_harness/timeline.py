@@ -282,7 +282,12 @@ def timed(report: RunReport, receipts: Sequence[Receipt]) -> bool:
 
 
 def lineage(receipt: Receipt, step: Step, deadline: float) -> bool:
-    """Bind alternating queue/backoff spans to leases, fixed delays and deadlines."""
+    """Bind alternating queue/backoff spans to leases, retry delays and deadlines.
+
+    A lease too short for the clock to represent at its enqueue time ends the
+    history there: that attempt is empty, final and timed out. Every retried
+    attempt must therefore have elapsed, however briefly.
+    """
     lease = step.queue_lease_seconds
     spans = receipt.attempts
     backoffs = receipt.backoffs
@@ -335,6 +340,20 @@ def lineage(receipt: Receipt, step: Step, deadline: float) -> bool:
         and ((index == len(spans) - 1 and not pending) or span.ended_seconds < deadline)
         for index, span in enumerate(spans)
     )
+    retried = spans if pending else spans[:-1]
+    if any(
+        span.enqueued_seconds >= min(span.ended_seconds, span.enqueued_seconds + lease)
+        for span in retried
+    ):
+        return False
+    final = spans[-1]
+    if final.enqueued_seconds + lease <= final.enqueued_seconds:
+        return (
+            valid
+            and receipt.outcome == "timed_out"
+            and receipt.admitted_seconds is None
+            and final.ended_seconds == final.enqueued_seconds
+        )
     if receipt.admitted_seconds is not None:
         return valid and receipt.admitted_seconds < min(
             deadline, spans[-1].enqueued_seconds + lease

@@ -235,15 +235,20 @@ class Simulation:
         self.push(expiry, "expire", submission.number)
 
     def expire(self, submission: Submission) -> None:
-        """Expire an attempt, retrying only before the original deadline."""
+        """Expire an attempt, retrying only before the original deadline.
+
+        An attempt that ends at its own enqueue time held a lease too short for
+        the clock to represent there. It is final, because a retry could repeat
+        at the same instant without end.
+        """
         if submission.pending_retry:
             self.lapse(submission, "timed_out")
             self.settle("timed_out")
             return
         del self.queue[submission.number]
-        if self.driver.now < submission.deadline and len(submission.attempts) + 1 < (
-            submission.step.max_queue_attempts or 1
-        ):
+        if submission.enqueued < self.driver.now < submission.deadline and len(
+            submission.attempts
+        ) + 1 < (submission.step.max_queue_attempts or 1):
             submission.attempts.append(
                 QueueAttempt(
                     enqueued_seconds=submission.enqueued, ended_seconds=self.driver.now

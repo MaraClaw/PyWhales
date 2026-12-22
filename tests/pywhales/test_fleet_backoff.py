@@ -27,6 +27,7 @@ from scripts.fleet_harness.models import (
 )
 from scripts.fleet_harness.records import Receipt, RunReport, Schedule
 from scripts.fleet_harness.runner import run
+from scripts.fleet_harness.scheduler import Kind, Simulation
 from scripts.fleet_harness.timeline import lineage
 from tests.pywhales.test_fleet_harness import (
     at,
@@ -1453,3 +1454,204 @@ def test_long_capped_history_matches_the_reference_and_still_validates() -> None
     waits = [b.ended_seconds - b.started_seconds for b in row.backoffs[:-1]]
     assert waits == [doubled(0.125, 1.0, n) for n in range(1, len(waits) + 1)]
     assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+def pushes() -> tuple[type[Simulation], list[tuple[Kind, int]]]:
+    """Return a simulation type that logs every event it queues, and that log."""
+    log: list[tuple[Kind, int]] = []
+
+    class Logged(Simulation):
+        @override
+        def push(self, time: float, kind: Kind, number: int = 0) -> None:
+            log.append((kind, number))
+            super().push(time, kind, number)
+
+    return Logged, log
+
+
+def attempted(report: RunReport, submission: int) -> list[tuple[float, float]]:
+    """Return the (enqueued, ended) seconds of each queue attempt of a submission."""
+    attempts = schedule(report).receipts[submission - 1].attempts
+    assert attempts is not None
+    return [(span.enqueued_seconds, span.ended_seconds) for span in attempts]
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+@pytest.mark.parametrize(
+    ("delay", "version"),
+    [
+        ({}, 1),
+        ({"queue_retry_backoff_seconds": 0.5}, 2),
+        ({"queue_retry_exponential": {"initial_seconds": 0.5, "max_seconds": 1.0}}, 3),
+    ],
+)
+def test_lease_below_clock_resolution_ends_retries_at_the_first_enqueue(
+    delay: dict[str, object], version: int, limit: int
+) -> None:
+    # Given 16.0 + 1e-15 rounds to 16.0, and that lease may be retried 50,000 times
+    # while an earlier creation is active, with or without a slot left over.
+    lease = {"queue_lease_seconds": 1e-15, "max_queue_attempts": 50_000}
+    recipe = overlap_plan(
+        at(0.0, 0.5),
+        at(8.0, 9.0, "create"),
+        at(16.0) | lease | delay,
+        at(17.5, 0.25),
+    )
+    logged, log = pushes()
+
+    # When the plan runs.
+    with patch("scripts.fleet_harness.runner.Simulation", logged):
+        report = run(overlap_manifest(limit, "operation_count", 4, 1.0), recipe)
+
+    # Then the stalled submission arrives and expires once, unlaunched, with no
+    # retry, backoff or invented time, and the run around it is unaffected.
+    assert [event for event in log if event[1] == 3] == [("arrive", 3), ("expire", 3)]
+    assert len(log) <= 16
+    assert receipts(report) == [
+        (0.0, 0.0, 0.5, "succeeded"),
+        (8.0, 8.0, 17.0, "succeeded"),
+        (16.0, None, 16.0, "timed_out"),
+        (17.5, 17.5, 17.75, "succeeded"),
+    ]
+    assert attempted(report, 3) == [(16.0, 16.0)]
+    assert schedule(report).receipts[2].backoffs == (() if delay else None)
+    assert schedule(report).version == version
+    assert report.status == "completed" and report.cleanup.removed == report.ledger
+    assert len(report.ledger) == 1
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+def test_lease_that_stalls_on_a_later_attempt_ends_retries_there() -> None:
+    # Given a lease of one clock step below 16.0, which is half a step from 16.0 on.
+    lease = 2.0**-49
+    start = 16.0 - 3 * lease
+    recipe = overlap_plan(
+        at(8.0, 9.0),
+        at(start) | {"queue_lease_seconds": lease, "max_queue_attempts": 1000},
+    )
+
+    # When its attempts expire across that boundary.
+    report = run(overlap_manifest(1, "operation_count", 2, 1.0), recipe)
+
+    # Then three attempts elapse and the first one that cannot is the last.
+    assert attempted(report, 2) == [
+        (start, start + lease),
+        (start + lease, start + 2 * lease),
+        (start + 2 * lease, 16.0),
+        (16.0, 16.0),
+    ]
+    assert receipts(report)[1] == (start, None, 16.0, "timed_out")
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+@pytest.mark.parametrize(
+    ("lease", "timeout", "steps"),
+    [
+        # One clock step at 16.0, and the least lease that rounds up to it.
+        (2.0**-48, 10.0, 5),
+        (math.nextafter(2.0**-49, 1.0), 10.0, 5),
+        # The logical deadline, two steps after arrival, clips the third attempt.
+        (2.0**-48, 2.0**-47, 2),
+    ],
+)
+def test_representable_lease_keeps_every_attempt_and_the_deadline(
+    lease: float, timeout: float, steps: int
+) -> None:
+    # Given a slot taken at 16.0 and a waiter whose lease moves the clock one step.
+    recipe = overlap_plan(
+        at(0.0, 0.0),
+        at(16.0, 1.0),
+        at(16.0) | {"queue_lease_seconds": lease, "max_queue_attempts": 5},
+        timeout=timeout,
+    )
+
+    report = run(overlap_manifest(1, error_fraction=1.0), recipe)
+
+    # Then each attempt lasts one step, back to back, up to the cap or deadline.
+    step = 2.0**-48
+    assert attempted(report, 3) == [
+        (16.0 + n * step, 16.0 + (n + 1) * step) for n in range(steps)
+    ]
+    assert receipts(report)[2] == (16.0, None, 16.0 + steps * step, "timed_out")
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+@pytest.mark.parametrize(
+    ("lease", "delay", "outcome", "admitted", "ends", "waits", "valid"),
+    [
+        # A stalled lease has one honest history: one empty attempt, timed out.
+        (1e-15, None, "timed_out", None, [16.0], [], True),
+        (1e-15, 0.5, "timed_out", None, [16.0], [], True),
+        (1e-15, None, "timed_out", None, [16.0, 16.0], [], False),
+        (1e-15, None, "timed_out", None, [16.0 + 2.0**-48], [], False),
+        (1e-15, None, "cancelled", None, [16.0], [], False),
+        (1e-15, None, "succeeded", 16.0, [16.0], [], False),
+        (1e-15, 10.0, "timed_out", None, [16.0], [26.0], False),
+        (1e-15, 0.5, "cancelled", None, [16.0], [16.25], False),
+        # A lease that does elapse cannot be retried without elapsing either.
+        (1e-10, None, "timed_out", None, [16.0, 16.0, 16.0], [], False),
+        (1.0, None, "timed_out", None, [16.0], [], False),
+        (1.0, None, "timed_out", None, [17.0, 18.0, 19.0], [], True),
+    ],
+)
+def test_imported_lineage_applies_the_same_precision_boundary(
+    lease: float,
+    delay: float | None,
+    outcome: str,
+    admitted: float | None,
+    ends: list[float],
+    waits: list[float],
+    valid: bool,
+) -> None:
+    # Given a receipt whose attempts follow each other from its arrival at 16.0.
+    step = Step.model_validate_json(
+        json.dumps(
+            at(16.0)
+            | {
+                "queue_lease_seconds": lease,
+                "max_queue_attempts": 3,
+                "queue_retry_backoff_seconds": delay,
+            }
+        )
+    )
+    receipt = Receipt.model_validate_json(
+        json.dumps(
+            {
+                "submission": 1,
+                "action": "inspect",
+                "arrival_seconds": 16.0,
+                "admitted_seconds": admitted,
+                "terminal_seconds": (ends + waits)[-1] + (admitted is not None),
+                "outcome": outcome,
+                "attempts": [
+                    {"enqueued_seconds": start, "ended_seconds": end}
+                    for start, end in zip([16.0, *ends], ends, strict=False)
+                ],
+                "backoffs": None
+                if delay is None
+                else [
+                    {"started_seconds": start, "ended_seconds": end}
+                    for start, end in zip(ends, waits, strict=False)
+                ],
+            }
+        )
+    )
+
+    assert lineage(receipt, step, 26.0) is valid
+
+
+def test_report_import_rejects_a_repeated_attempt_of_a_stalled_lease() -> None:
+    recipe = overlap_plan(
+        at(0.0, 0.5),
+        at(16.0) | {"queue_lease_seconds": 1e-15, "max_queue_attempts": 4},
+    )
+    raw = json.loads(
+        run(overlap_manifest(1, error_fraction=1.0), recipe).model_dump_json()
+    )
+    row = raw["schedule"]["receipts"][1]
+    row["attempts"] = row["attempts"] * 4
+
+    with pytest.raises(ValidationError) as caught:
+        RunReport.model_validate_json(json.dumps(raw))
+
+    assert [error["type"] for error in caught.value.errors()] == ["schedule_times"]
