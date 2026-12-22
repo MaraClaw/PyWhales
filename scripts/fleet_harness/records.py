@@ -30,6 +30,7 @@ from scripts.fleet_contract.workload import (
     Workload,
 )
 
+from .inventory import reconciled
 from .models import Metric, Step
 from .timeline import (
     action_peak_counts,
@@ -387,6 +388,13 @@ class RunReport(Contract):
             raise PydanticCustomError("distribution_samples", "distribution_samples")
         if not elapsed(self):
             raise PydanticCustomError("elapsed_times", "elapsed_times")
+        return self
+
+    @model_validator(mode="after")
+    def coherent_cleanup(self) -> Self:
+        """Reject a ledger or cleanup receipt that the live inventory contradicts."""
+        if not reconciled(self):
+            raise PydanticCustomError("cleanup_receipts", "cleanup_receipts")
         return self
 
 

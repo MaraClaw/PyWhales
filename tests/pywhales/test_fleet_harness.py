@@ -22,6 +22,7 @@ from scripts.fleet_harness.records import (
     Peaks,
     RunReport,
     Schedule,
+    operation_digest,
 )
 from scripts.fleet_harness.runner import run
 
@@ -2042,9 +2043,216 @@ def test_report_rejects_an_ending_that_its_load_contradicts(
     assert imported(raw) == ["elapsed_times"]
 
 
+def reused(cleanup: float = 0.1, fail: bool = False) -> RunReport:
+    """Return a run that acquired one slot three times and removed the second.
+
+    `fake-1` and `fake-4` are live when cleanup starts; `fake-2` is stale.
+    """
+    recipe = sequence(
+        at(0.0, 1.0, "create"),
+        at(0.0, 1.0, "create"),
+        at(0.0, 1.0, "remove"),
+        at(0.0, 1.0, "create"),
+    ).model_copy(
+        update={
+            "cleanup_seconds_per_asset": cleanup,
+            "cleanup_fail_assets": ("example-container",) if fail else (),
+        }
+    )
+    return run(overlap_manifest(1, "operation_count", 4, assets=3), recipe)
+
+
 def generations(resources: tuple[OwnedResource, ...]) -> list[str]:
     """Return the identity of each resource, in order."""
     return [resource.identity for resource in resources]
+
+
+@pytest.mark.parametrize(
+    ("report", "attempted", "removed", "residual", "timed_out"),
+    [
+        (reused(), ["fake-4", "fake-1"], ["fake-4", "fake-1"], [], False),
+        (reused(fail=True), ["fake-4", "fake-1"], [], ["fake-1", "fake-4"], False),
+        # The budget runs out during the second removal, or right after the first.
+        (reused(3.0), ["fake-4", "fake-1"], ["fake-4"], ["fake-1"], True),
+        (reused(5.0), ["fake-4"], ["fake-4"], ["fake-1"], True),
+        (reused(6.0), ["fake-4"], [], ["fake-1", "fake-4"], True),
+        (stopped(), ["fake-2"], ["fake-2"], [], False),
+        (overlapped(), [], [], [], False),
+    ],
+    ids=["full", "failed", "clipped", "unattempted", "none", "stopped", "empty"],
+)
+def test_valid_cleanup_receipts_round_trip(
+    report: RunReport,
+    attempted: list[str],
+    removed: list[str],
+    residual: list[str],
+    timed_out: bool,
+) -> None:
+    # Given a full, failed, partial or empty cleanup of a reused slot.
+    cleanup = report.cleanup
+    assert generations(cleanup.attempted) == attempted
+    assert generations(cleanup.removed) == removed
+    assert generations(cleanup.residual) == residual
+    assert cleanup.timed_out is timed_out
+
+    # Then it imports unchanged, with one provider call for each attempt.
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+    assert report.provider_calls == report.command_count + len(attempted)
+
+
+@pytest.mark.parametrize("entry", ["attempted", "removed", "residual", "ledger"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("endpoint", "other-daemon"),
+        ("namespace", "other-run"),
+        ("marker", "other-marker"),
+        ("kind", "volume"),
+        ("slot", "other-slot"),
+        ("identity", "fake-3"),
+    ],
+)
+def test_report_rejects_a_cleanup_owner_field_the_ledger_does_not_have(
+    entry: str, field: str, value: str
+) -> None:
+    # Given a partial cleanup with one attempt removed and one left behind.
+    raw = json.loads(reused(3.0).model_dump_json())
+    rows = raw["ledger"] if entry == "ledger" else raw["cleanup"][entry]
+
+    # When one owner field of one entry changes and every count stays the same.
+    # In the ledger it is the generation that the workload itself removed.
+    rows[1 if entry == "ledger" else 0][field] = value
+
+    assert imported(raw) == ["cleanup_receipts"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "stale_attempt",
+        "stale_residual",
+        "repeated_attempt",
+        "repeated_removal",
+        "unattempted_removal",
+        "removed_and_residual",
+        "oldest_first",
+        "residual_dropped",
+        "residual_reordered",
+        "not_timed_out",
+        "timed_out_when_empty",
+        "residual_reason",
+        "unearned_removal",
+        "ledger_reordered",
+        "ledger_extended",
+    ],
+)
+def test_report_rejects_cleanup_receipts_that_contradict_the_inventory(
+    change: str,
+) -> None:
+    # Given one valid cleanup per contradiction; provider calls always still add up.
+    base = {
+        "repeated_removal": reused(),
+        "oldest_first": reused(),
+        "timed_out_when_empty": reused(),
+        "unattempted_removal": reused(5.0),
+        "not_timed_out": reused(5.0),
+        "residual_reordered": reused(fail=True),
+    }.get(change, reused(3.0))
+    raw = json.loads(base.model_dump_json())
+    cleanup, ledger = raw["cleanup"], raw["ledger"]
+    first, stale, last = ledger
+    match change:
+        case "stale_attempt":
+            cleanup["attempted"] = [last, stale]
+        case "stale_residual":
+            cleanup["residual"] = [stale]
+        case "repeated_attempt":
+            cleanup["attempted"] = [last, last]
+        case "repeated_removal":
+            cleanup["removed"] = [last, last]
+        case "unattempted_removal":
+            cleanup.update(removed=[last, first], residual=[], timed_out=False)
+            raw.update(status="completed", reasons=[])
+        case "removed_and_residual":
+            cleanup["residual"] = [first, last]
+        case "oldest_first":
+            cleanup.update(attempted=[first, last], removed=[first, last])
+        case "residual_dropped":
+            cleanup.update(residual=[], timed_out=False)
+            raw.update(status="completed", reasons=[])
+        case "residual_reordered":
+            cleanup["residual"] = [last, first]
+        case "not_timed_out":
+            cleanup["timed_out"] = False
+        case "timed_out_when_empty":
+            cleanup["timed_out"] = True
+        case "residual_reason":
+            raw.update(status="completed", reasons=[])
+        case "unearned_removal":
+            # The workload's own removal is relabelled as a failure.
+            for sample in raw["samples"]:
+                if sample["submission"] == 3:
+                    sample.update(outcome="failed", reason="operation_failed")
+            raw["outcomes"].update(succeeded=3, failed=1)
+        case "ledger_reordered":
+            ledger[0], ledger[1] = ledger[1], ledger[0]
+        case _:
+            ledger.append(last | {"identity": "fake-5"})
+
+    assert imported(raw) == ["cleanup_receipts"]
+
+
+def test_overlapping_removal_receipts_follow_the_generation_live_at_admission() -> None:
+    # Given a removal admitted while the first generation was the latest, and a
+    # second generation created before that removal took effect.
+    report = run(
+        overlap_manifest(2, "operation_count", 3),
+        overlap_plan(
+            at(0.0, 1.0, "create"), at(1.0, 2.0, "remove"), at(1.5, 1.0, "create")
+        ),
+    )
+    first, second = report.ledger
+
+    # Then cleanup removes the second one, and a receipt naming the first is stale.
+    assert report.cleanup.attempted == report.cleanup.removed == (second,)
+    raw = json.loads(report.model_dump_json())
+    assert imported(raw) == []
+    raw["cleanup"].update(
+        attempted=[json.loads(first.model_dump_json())],
+        removed=[json.loads(first.model_dump_json())],
+    )
+    assert imported(raw) == ["cleanup_receipts"]
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+def test_instant_removals_of_one_slot_import_under_every_concurrency(
+    limit: int,
+) -> None:
+    # Given two live generations, then removals and a creation in one instant.
+    report = run(
+        overlap_manifest(limit, error_fraction=1.0, assets=3),
+        overlap_plan(
+            at(0.0, 0.0, "create"),
+            at(0.5, 0.0, "create"),
+            at(1.0, 0.0, "remove"),
+            at(1.0, 0.0, "remove"),
+            at(1.0, 0.0, "create"),
+            at(1.0, 0.5, "remove"),
+        ),
+    )
+
+    # Then the outcome depends on what was admitted together, and always imports.
+    outcomes = [row[3] for row in receipts(report)]
+    assert outcomes[2] == "succeeded"
+    assert outcomes[3] == ("succeeded" if limit == 1 else "failed")
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+def test_report_without_steps_for_its_submissions_is_rejected() -> None:
+    raw = json.loads(run(manifest(), plan()).model_dump_json())
+    raw.update(steps=[], operation_digest=operation_digest(()))
+
+    assert imported(raw) == ["cleanup_receipts"]
 
 
 def test_scripted_cancellation_that_stops_the_load_is_reported() -> None:
