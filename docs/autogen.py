@@ -148,7 +148,9 @@ def mkdoc_autogen(live_examples: bool = False) -> None:
             providers can pull images, install a plugin, and initialize Swarm.
 
     Raises:
-        FileNotFoundError: If a page without API symbols has no template.
+        FileNotFoundError: If a page without API symbols has no template, or an
+            object page that takes an example is missing.
+        ValueError: If live_examples is true and such a page lacks its marker.
     """
     template_path = PROJECT_ROOT / "docs" / "template"
     destination_path = PROJECT_ROOT / "docs" / "generated_sources"

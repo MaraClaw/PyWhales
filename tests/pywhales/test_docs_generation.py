@@ -206,6 +206,43 @@ def test_generator_rejects_missing_guide_template_before_any_live_call(
         provider.assert_not_called()
 
 
+def test_live_generation_rejects_late_page_without_marker_before_any_provider(
+    docs_root: Path, mocker: MockerFixture
+) -> None:
+    autogen.mkdoc_autogen()
+    template = docs_root / "docs" / "template" / "objects" / "services.md"
+    template.write_text(
+        template.read_text(encoding="utf-8").replace("@INSERT_GENERATED_CODE@", ""),
+        encoding="utf-8",
+    )
+    previous = snapshot_tree(docs_root / "docs")
+    providers = mock_providers(mocker)
+
+    with pytest.raises(ValueError, match=r"services\.md"):
+        autogen.mkdoc_autogen(live_examples=True)
+
+    assert snapshot_tree(docs_root / "docs") == previous
+    for provider in providers:
+        provider.assert_not_called()
+
+
+def test_live_examples_reject_missing_late_page_before_rewriting_any(
+    docs_root: Path, mocker: MockerFixture
+) -> None:
+    destination = docs_root / "docs" / "generated_sources"
+    autogen.md_generate(autogen.pages, docs_root / "docs" / "template", destination)
+    (destination / "objects" / "services.md").unlink()
+    previous = snapshot_tree(destination)
+    providers = mock_providers(mocker)
+
+    with pytest.raises(FileNotFoundError, match=r"services\.md"):
+        docs_utils.add_all_code_examples(destination, live_examples=True)
+
+    assert snapshot_tree(destination) == previous
+    for provider in providers:
+        provider.assert_not_called()
+
+
 @pytest.mark.parametrize("api", ["generator", "examples", "cli"])
 def test_live_providers_render_their_output_when_explicitly_requested(
     api: str, docs_root: Path, mocker: MockerFixture

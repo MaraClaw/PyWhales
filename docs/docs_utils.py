@@ -11,12 +11,14 @@ import tempfile
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Protocol, override
+from typing import Final, Protocol, override
 from uuid import uuid4
 
 from pywhales import Builder, Container, Image, Volume, docker
 from pywhales.exceptions import NoSuchImage
 from pywhales.utils import run
+
+_EXAMPLE_MARKER: Final = "@INSERT_GENERATED_CODE@"
 
 
 class DisplayValue(Protocol):
@@ -764,7 +766,7 @@ def add_code_example(destination: Path, markdown_file: str, code: str) -> None:
     """
     path_file = destination / "objects" / markdown_file
     path_file.write_text(
-        path_file.read_text(encoding="utf-8").replace("@INSERT_GENERATED_CODE@", code),
+        path_file.read_text(encoding="utf-8").replace(_EXAMPLE_MARKER, code),
         encoding="utf-8",
     )
     print("added code example for", markdown_file)
@@ -781,6 +783,11 @@ def add_all_code_examples(destination: Path, live_examples: bool = False) -> Non
         destination: Existing generated documentation root.
         live_examples: Invoke providers when true; the default inserts explanatory
             placeholders without calling providers or Docker.
+
+    Raises:
+        FileNotFoundError: If an object page that takes an example is missing.
+        ValueError: If live_examples is true and such a page has no insertion
+            marker. Both live checks finish before the first provider runs.
     """
     examples = {
         "plugins.md": generate_code_demo_plugins,
@@ -793,6 +800,11 @@ def add_all_code_examples(destination: Path, live_examples: bool = False) -> Non
         "nodes.md": generate_code_demo_nodes,
         "services.md": generate_code_demo_services,
     }
+    if live_examples:
+        for markdown_file in examples:
+            page = destination / "objects" / markdown_file
+            if _EXAMPLE_MARKER not in page.read_text(encoding="utf-8"):
+                raise ValueError(f"{page} has no {_EXAMPLE_MARKER} for its example")
     for markdown_file, provider in examples.items():
         code = (
             provider()
