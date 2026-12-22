@@ -1,11 +1,8 @@
 """Preflight-gated offline execution with bounded load and exact cleanup."""
 
-import math
 import platform
 from importlib.metadata import version
 from typing import Literal
-
-from scripts.fleet_contract.workload import Boundary
 
 from .fake import FakeDriver, Launch
 from .models import (
@@ -22,7 +19,6 @@ from .models import (
 from .records import (
     Binding,
     Cleanup,
-    Distribution,
     Environment,
     Load,
     Observation,
@@ -31,42 +27,11 @@ from .records import (
     Schedule,
     fingerprint,
     operation_digest,
+    summarize,
     terminal_outcomes,
 )
 from .scheduler import Simulation
 from .slots import AssetLimit, Slots
-
-
-def summarize(samples: tuple[Observation, ...]) -> tuple[Distribution, ...]:
-    """Summarize each boundary including failure timings and unavailable counts."""
-    boundaries: tuple[Boundary, ...] = (
-        "queue_wait",
-        "selected_cli",
-        "readiness",
-        "recovery",
-    )
-    summaries: list[Distribution] = []
-    for boundary in boundaries:
-        matching = [sample for sample in samples if sample.boundary == boundary]
-        values = tuple(
-            sorted(sample.seconds for sample in matching if sample.seconds is not None)
-        )
-        summaries.append(
-            Distribution(
-                boundary=boundary,
-                recorded=len(matching),
-                unavailable=sum(sample.seconds is None for sample in matching),
-                values_seconds=values,
-                p50_seconds=values[math.ceil(len(values) * 0.5) - 1]
-                if values
-                else None,
-                p95_seconds=values[math.ceil(len(values) * 0.95) - 1]
-                if values
-                else None,
-                maximum_seconds=values[-1] if values else None,
-            )
-        )
-    return tuple(summaries)
 
 
 def sequential(manifest: RunnableManifest, plan: Plan, driver: FakeDriver) -> Load:

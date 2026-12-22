@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Self, assert_never
@@ -67,6 +68,38 @@ class Distribution(Contract):
     p50_seconds: Amount | None
     p95_seconds: Amount | None
     maximum_seconds: Amount | None
+
+
+def summarize(samples: tuple[Observation, ...]) -> tuple[Distribution, ...]:
+    """Summarize each boundary including failure timings and unavailable counts."""
+    boundaries: tuple[Boundary, ...] = (
+        "queue_wait",
+        "selected_cli",
+        "readiness",
+        "recovery",
+    )
+    summaries: list[Distribution] = []
+    for boundary in boundaries:
+        matching = [sample for sample in samples if sample.boundary == boundary]
+        values = tuple(
+            sorted(sample.seconds for sample in matching if sample.seconds is not None)
+        )
+        summaries.append(
+            Distribution(
+                boundary=boundary,
+                recorded=len(matching),
+                unavailable=sum(sample.seconds is None for sample in matching),
+                values_seconds=values,
+                p50_seconds=values[math.ceil(len(values) * 0.5) - 1]
+                if values
+                else None,
+                p95_seconds=values[math.ceil(len(values) * 0.95) - 1]
+                if values
+                else None,
+                maximum_seconds=values[-1] if values else None,
+            )
+        )
+    return tuple(summaries)
 
 
 class Cleanup(Contract):
