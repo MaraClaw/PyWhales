@@ -26,9 +26,9 @@ def random_name() -> str:
 def set_cache_validity_period(x: float) -> Generator[None]:
     """Temporarily replace the process-wide resource-cache validity period.
 
-    Restore the old value only when the context body exits normally; this helper
-    does not protect restoration with a finally block. Concurrent callers share
-    the same setting.
+    The value in effect on entry is restored on every exit: a normal return, an
+    exception or an interrupt, so a nested use restores the enclosing override
+    first. The setting is process-wide and shared by concurrent callers.
 
     Args:
         x: Cache validity period in seconds to use inside the context.
@@ -38,8 +38,10 @@ def set_cache_validity_period(x: float) -> Generator[None]:
     """
     old = client_config.CACHE_VALIDITY_PERIOD
     client_config.CACHE_VALIDITY_PERIOD = x
-    yield
-    client_config.CACHE_VALIDITY_PERIOD = old
+    try:
+        yield
+    finally:
+        client_config.CACHE_VALIDITY_PERIOD = old
 
 
 def get_all_jsons(object_types: str) -> list[Path]:
