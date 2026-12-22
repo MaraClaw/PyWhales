@@ -1,6 +1,7 @@
 """Evidence completeness is independent of qualification or claimed provenance."""
 
 import json
+import math
 from pathlib import Path
 from typing import Final
 
@@ -413,3 +414,84 @@ def test_backoff_terminal_export_counts_no_extra_launch(
         "latency_excluded",
         "latency_missing",
     } & set(report.flags)
+
+
+def hundred(percentile: float, maximum: float, unmeasured: int = 0) -> Evidence:
+    """Return complete evidence for 100 queue waits of 0.01 to 1.00 seconds."""
+    declaration = json.loads((FIXTURES / "synthetic-runnable.json").read_text())
+    for item in declaration["measurements"]["latency"]:
+        if item["boundary"] == "queue_wait":
+            item["percentiles"] = [0.0, percentile, 1.0]
+    for budget in declaration["budgets"]["latency"]:
+        if budget["boundary"] == "queue_wait":
+            budget.update(percentile=percentile, maximum_seconds=maximum)
+    data = json.loads((FIXTURES / "synthetic-result.json").read_text())
+    data["populations"].update(all_submissions=100)
+    data["outcomes"].update(succeeded=100)
+    data["latency"][0]["samples"] = [
+        {
+            "submission": number,
+            "outcome": "succeeded",
+            "seconds": None if number <= unmeasured else (101 - number) / 100,
+            "excluded": False,
+            "reason": "unavailable" if number <= unmeasured else "observed",
+        }
+        for number in range(1, 101)
+    ]
+    return Evidence(
+        manifest=Manifest.model_validate_json(json.dumps(declaration)),
+        support=SupportMatrix.model_validate_json(
+            (FIXTURES / "support-matrix.json").read_text()
+        ),
+        result=RunResult.model_validate_json(json.dumps(data)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("percentile", "seconds", "criteria"),
+    [
+        (math.nextafter(0.55, 0.0), 0.55, "passed"),
+        (0.55, 0.55, "passed"),
+        (math.nextafter(0.55, 1.0), 0.56, "failed"),
+        (0.5500001, 0.56, "failed"),
+    ],
+)
+def test_nearest_rank_follows_the_decimal_fraction_at_an_exact_budget(
+    percentile: float, seconds: float, criteria: str
+) -> None:
+    # Given 100 distinct waits and a budget maximum equal to the 55th of them.
+    report = classify(hundred(percentile, 0.55))
+
+    # Then only a fraction above 0.55 reads the 56th wait and breaks the budget,
+    # the ends stay minimum and maximum, and neither outcome qualifies anything.
+    assert report.evidence_complete and report.criteria == criteria
+    assert [point.seconds for point in report.distributions[0].percentiles] == [
+        0.01,
+        seconds,
+        1.0,
+    ]
+    assert report.qualification == "unqualified"
+
+
+def test_nearest_rank_over_incomplete_waits_keeps_criteria_unknown() -> None:
+    # Given one wait of the hundred, the longest, was never measured.
+    report = classify(hundred(0.55, 0.54, unmeasured=1))
+
+    # Then the rank comes from the 99 measured waits, and no verdict is given.
+    assert report.distributions[0].measured_count == 99
+    assert report.distributions[0].percentiles[1].seconds == 0.55
+    assert not report.evidence_complete and report.criteria == "unknown"
+    assert "latency_population_incomplete" in report.flags
+
+    # And a population without any measurement reports no percentile at all.
+    empty = classify(hundred(0.55, 0.54, unmeasured=100))
+    assert empty.distributions[0].percentiles == () and empty.criteria == "unknown"
+
+
+@pytest.mark.parametrize("fraction", [0.07, 0.14, 0.28, 0.55, 0.56])
+def test_nearest_rank_is_exact_wherever_the_float_product_overshoots(
+    fraction: float,
+) -> None:
+    report = classify(hundred(fraction, 1.0))
+
+    assert report.distributions[0].percentiles[1].seconds == fraction
