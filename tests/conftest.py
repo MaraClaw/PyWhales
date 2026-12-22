@@ -5,22 +5,29 @@ Use a disposable daemon colocated with the runner: registry fixtures bind port
 The docker marker follows fixture dependencies, not every possible Docker call.
 """
 
+import http.client
 import logging
+import socket
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import assert_never
 
 import pytest
 
 import pywhales.utils
-from pywhales import DockerClient
+from pywhales import DockerClient, InspectionPolicy, observation
 from pywhales._reclaim import _ensure_worker
 from pywhales.telemetry._lifecycle import ExecutionTelemetry
 
 _STDLIB_RUN = subprocess.run
+_DOCKER_POLICY = InspectionPolicy(
+    max_references=100, max_argv_bytes=64 * 1024, max_response_bytes=8 * 1024 * 1024
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +97,32 @@ def plain_launch_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setattr(pywhales.utils, "_run_isolated", route)
+
+
+class FakeClock:
+    """A monotonic clock that moves only when something sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.pauses: list[float] = []
+
+    def monotonic(self) -> float:
+        """Return the current fake time."""
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """Record the pause and advance the fake time by it."""
+        self.pauses.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """Replace time.monotonic and time.sleep so waits run without real delays."""
+    clock = FakeClock()
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    return clock
 
 
 @pytest.fixture(scope="session")
@@ -182,19 +215,140 @@ def docker_registry_without_login(
     yield from _docker_registry(docker_client, login=False)
 
 
+def wait_until(
+    check: Callable[[], str | None],
+    *,
+    deadline: float,
+    failure: str,
+    action: Callable[[], None] | None = None,
+    pending: str = "no check finished",
+    pause: float = 0.25,
+) -> None:
+    """Call check until it returns None, failing once the deadline passes.
+
+    Each check runs in an observation ending at the same deadline, which stops a
+    Docker CLI still running then. No check starts after the deadline.
+
+    Args:
+        check: Return None when done, otherwise what is still being waited for.
+        deadline: time.monotonic() value ending the whole wait.
+        failure: Start of the message raised when the deadline passes.
+        action: Run once before the first check, under the same deadline.
+        pending: Description to report if no check returns in time.
+        pause: Seconds between checks, cut to the time left.
+
+    Raises:
+        AssertionError: The deadline passed. The message ends with the last
+            description and says so if a call was cut off.
+    """
+    while time.monotonic() < deadline:
+        try:
+            with observation(_DOCKER_POLICY, deadline=deadline):
+                if action is not None:
+                    action()
+                    action = None
+                found = check()
+        except TimeoutError:
+            pending += "; the last call was cut off by the deadline"
+            break
+        if found is None:
+            return
+        pending = found
+        time.sleep(max(0.0, min(pause, deadline - time.monotonic())))
+    raise AssertionError(f"{failure}: {pending}")
+
+
+def _shut_down(sock: socket.socket) -> None:
+    with suppress(OSError):  # the peer may have closed it already
+        sock.shutdown(socket.SHUT_RDWR)
+
+
+def _ask_registry(port: int, deadline: float) -> tuple[int, str]:
+    """Send one anonymous GET /v2/ and return the status and challenge header.
+
+    http.client ignores proxy settings. The socket is connected here because
+    HTTPConnection.connect fails with EINVAL on macOS if the peer already reset.
+
+    Raises:
+        TimeoutError: The deadline passed before the whole reply arrived.
+        OSError: The connection or the request failed.
+        http.client.HTTPException: The reply was not HTTP.
+    """
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("no time left to probe")
+    # One address, because create_connection grants the full timeout to each.
+    sock = socket.create_connection(("127.0.0.1", port), left)
+    connection = http.client.HTTPConnection("localhost", port)
+    connection.sock = sock
+    # The socket timeout bounds one read, so a trickled reply needs a shutdown.
+    cut_off = threading.Timer(deadline - time.monotonic(), _shut_down, [sock])
+    cut_off.start()
+    try:
+        connection.request("GET", "/v2/")
+        with connection.getresponse() as response:
+            return response.status, response.getheader("WWW-Authenticate", "")
+    finally:
+        cut_off.cancel()
+        cut_off.join()
+        connection.close()
+        # A shutdown can leave a shortened reply or an error of its own.
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the reply did not arrive in time")
+
+
+def _wait_for_registry(port: int, limit: float) -> None:
+    """Wait until the registry on localhost:port asks for Basic credentials.
+
+    A refused connection, or one closed or reset before a reply, is retried
+    because Docker's userland proxy listens before the registry does.
+
+    Args:
+        port: Loopback port the registry is published on.
+        limit: Seconds allowed for the whole wait.
+
+    Raises:
+        AssertionError: Something other than a 401 with a Basic challenge came
+            back, the probe failed another way, or limit passed.
+    """
+    deadline = time.monotonic() + limit
+
+    def unready() -> str | None:
+        try:
+            status, challenge = _ask_registry(port, deadline)
+        except TimeoutError:
+            raise
+        except ConnectionError as error:
+            return f"no reply: {error!r}"
+        except (OSError, http.client.HTTPException) as error:
+            raise AssertionError(f"registry probe failed: {error!r}") from error
+        if status == 401 and challenge.partition(" ")[0].lower() == "basic":
+            return None
+        raise AssertionError(f"registry answered {status} with challenge {challenge!r}")
+
+    wait_until(
+        unready,
+        deadline=deadline,
+        failure=f"registry on port {port} not ready after {limit:g} seconds",
+        pause=0.1,
+    )
+
+
 def _docker_registry(docker_client: DockerClient, login: bool = True) -> Generator[str]:
     """Start a local test registry and release its container during teardown.
 
     Setup can pull helper and registry images and binds daemon host port 5000.
-    Temporary authentication files are removed when their context exits. Optional
-    logout runs after the yield even if the consuming test raises.
+    It waits up to 30 seconds for the registry to ask for credentials. The
+    container and temporary authentication files are released even when that
+    wait fails, before any login. Optional logout runs once login was attempted,
+    even if the login or the consuming test raises.
 
     Args:
         docker_client: Client targeting a disposable daemon colocated with pytest.
         login: Log in before yielding and log out afterward when true.
 
     Yields:
-        The registry address localhost:5000 after its startup delay.
+        The registry address localhost:5000 once it accepts requests.
     """
     encrypted_password = docker_client.run(
         "mhenry07/apache2-utils",
@@ -218,7 +372,7 @@ def _docker_registry(docker_client: DockerClient, login: bool = True) -> Generat
         with registry:
             registry.copy_to(htpasswd_file, "/tmp/htpasswd")
             registry.start()
-            time.sleep(1.5)
+            _wait_for_registry(5000, limit=30)
             try:
                 if login:
                     docker_client.login(
