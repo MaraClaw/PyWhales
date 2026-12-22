@@ -394,7 +394,9 @@ class Simulation:
             driver.now = max(driver.now, self.end)
         if not self.reasons and driver.now >= self.end:
             self.reasons.extend(deadline_reasons(self.manifest))
-        if not self.reasons and exhausted(self.manifest, driver.now, submitted):
+        if not self.reasons and exhausted(
+            self.manifest.workload, driver.now, submitted
+        ):
             self.reasons.append("plan_exhausted")
         order = sorted(self.receipts)
         return Load(

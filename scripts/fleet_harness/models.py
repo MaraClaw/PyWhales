@@ -353,13 +353,13 @@ def deadline_reasons(manifest: RunnableManifest) -> tuple[str, ...]:
             assert_never(unreachable)
 
 
-def exhausted(manifest: RunnableManifest, now: float, submitted: int) -> bool:
+def exhausted(workload: Workload, now: float, submitted: int) -> bool:
     """Report whether a short script ended before the declared termination threshold."""
-    match manifest.workload.termination:
+    match workload.termination:
         case "duration":
-            return now < manifest.workload.duration_seconds
+            return now < workload.duration_seconds
         case "operation_count":
-            return submitted < (manifest.workload.termination_operations or 0)
+            return submitted < (workload.termination_operations or 0)
         case unreachable:
             assert_never(unreachable)
 

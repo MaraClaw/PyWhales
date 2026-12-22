@@ -76,7 +76,7 @@ def sequential(manifest: RunnableManifest, plan: Plan, driver: FakeDriver) -> Lo
             manifest.workload.termination_operations or 0
         ):
             break
-    if not reasons and exhausted(manifest, driver.now, submitted):
+    if not reasons and exhausted(manifest.workload, driver.now, submitted):
         reasons.append("plan_exhausted")
     return Load(tuple(samples), submitted, tuple(reasons))
 
