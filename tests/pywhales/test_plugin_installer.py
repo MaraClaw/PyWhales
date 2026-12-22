@@ -43,6 +43,14 @@ WGET_LIMITS: Final = [
     "--tries=3",
     "--waitretry=5",
 ]
+PRIOR_STATES: Final = [
+    "both",
+    "compose-only",
+    "buildx-only",
+    "neither",
+    "linked",
+    "dangling",
+]
 
 
 def _verified_pair(arch: str) -> dict[str, bytes]:
@@ -406,6 +414,172 @@ def test_unsupported_host_fails_before_download_or_staging(
     assert "Unsupported" in result.stderr
     assert sandbox.downloads == []
     assert sandbox.contents() == EXISTING
+
+
+def _seed_plugins(sandbox: InstallerSandbox, prior: str) -> None:
+    """Replace the default plugin fixtures with one prior installation state."""
+    compose = sandbox.plugins / "docker-compose"
+    buildx = sandbox.plugins / "docker-buildx"
+    compose.unlink()
+    buildx.unlink()
+    if prior in {"both", "compose-only"}:
+        compose.write_bytes(EXISTING["docker-compose"])
+        compose.chmod(0o700)
+    if prior in {"both", "buildx-only", "linked", "dangling"}:
+        buildx.write_bytes(EXISTING["docker-buildx"])
+        buildx.chmod(0o640)
+    if prior == "linked":
+        vendored = sandbox.root / "vendored compose"
+        vendored.write_bytes(EXISTING["docker-compose"])
+        vendored.chmod(0o750)
+        compose.symlink_to(vendored)
+    if prior == "dangling":
+        compose.symlink_to(sandbox.root / "removed compose")
+
+
+def _instrument_mv(sandbox: InstallerSandbox) -> None:
+    """Put an ``mv`` on the sandbox PATH that can fail or signal at a chosen move.
+
+    Moves are named ``activate-<plugin>`` (from staging) or ``restore-<plugin>``
+    (from the backup). ``FAIL_MOVES`` lists moves that fail without moving, with
+    status 7 for activation and 9 for restore. After ``SIGNAL_MOVE`` succeeds the
+    installer receives ``SIGNAL``.
+    """
+    real = shutil.which("mv")
+    assert real is not None
+    wrapper = sandbox.root / "bin" / "mv"
+    wrapper.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+from=${{@:$#-1:1}}
+to=${{@:$#}}
+case "$from" in
+    */.download.*) move=activate-${{to##*/}} ;;
+    */.backup.*) move=restore-${{to##*/}} ;;
+    *) move=other ;;
+esac
+if [[ " ${{FAIL_MOVES-}} " == *" $move "* ]]; then
+    if [[ $move == activate-* ]]; then exit 7; fi
+    exit 9
+fi
+{shlex.quote(real)} "$@"
+if [[ "$move" == "${{SIGNAL_MOVE-}}" ]]; then
+    kill -"$SIGNAL" "$INSTALLER_PID"
+fi
+"""
+    )
+    wrapper.chmod(0o755)
+
+
+@pytest.mark.parametrize("prior", PRIOR_STATES)
+def test_update_replaces_any_prior_state_and_leaves_nothing_else(
+    sandbox: InstallerSandbox, prior: str
+) -> None:
+    _seed_plugins(sandbox, prior)
+
+    result = sandbox.run()
+
+    assert result.returncode == 0, result.stderr
+    assert sandbox.snapshot() == {
+        name: ("file", content, 0o755)
+        for name, content in _verified_pair("amd64").items()
+    }
+    if prior == "linked":
+        vendored = sandbox.root / "vendored compose"
+        assert vendored.read_bytes() == EXISTING["docker-compose"]
+
+
+@pytest.mark.parametrize("prior", PRIOR_STATES)
+def test_failed_second_move_restores_the_prior_plugins(
+    sandbox: InstallerSandbox, prior: str
+) -> None:
+    _seed_plugins(sandbox, prior)
+    _instrument_mv(sandbox)
+    before = sandbox.snapshot()
+
+    result = sandbox.run({"FAIL_MOVES": "activate-docker-buildx"})
+
+    assert result.returncode == 7
+    assert sandbox.snapshot() == before
+
+
+@pytest.mark.parametrize(
+    ("signal_name", "status"), [("TERM", 143), ("INT", 130)], ids=["term", "int"]
+)
+@pytest.mark.parametrize("prior", PRIOR_STATES)
+def test_interruption_after_the_first_replacement_restores_the_prior_plugins(
+    sandbox: InstallerSandbox, prior: str, signal_name: str, status: int
+) -> None:
+    _seed_plugins(sandbox, prior)
+    _instrument_mv(sandbox)
+    before = sandbox.snapshot()
+
+    result = sandbox.run(
+        {"SIGNAL_MOVE": "activate-docker-compose", "SIGNAL": signal_name}
+    )
+
+    assert result.returncode == status
+    assert sandbox.snapshot() == before
+
+
+@pytest.mark.parametrize("signal_name", ["TERM", "INT"])
+def test_signal_during_rollback_does_not_cut_it_short(
+    sandbox: InstallerSandbox, signal_name: str
+) -> None:
+    _seed_plugins(sandbox, "both")
+    _instrument_mv(sandbox)
+    before = sandbox.snapshot()
+
+    result = sandbox.run(
+        {
+            "FAIL_MOVES": "activate-docker-buildx",
+            "SIGNAL_MOVE": "restore-docker-compose",
+            "SIGNAL": signal_name,
+        }
+    )
+
+    assert result.returncode == 7
+    assert sandbox.snapshot() == before
+
+
+@pytest.mark.parametrize("prior", ["both", "linked"])
+def test_failed_restore_keeps_a_reported_backup_of_the_originals(
+    sandbox: InstallerSandbox, prior: str
+) -> None:
+    _seed_plugins(sandbox, prior)
+    _instrument_mv(sandbox)
+    before = sandbox.snapshot()
+
+    result = sandbox.run(
+        {"FAIL_MOVES": "activate-docker-buildx restore-docker-compose"}
+    )
+
+    assert result.returncode == 7
+    (backup,) = sandbox.plugins.glob(".backup.*")
+    assert str(backup) in result.stderr
+    for saved in backup.iterdir():
+        saved.replace(sandbox.plugins / saved.name)
+    backup.rmdir()
+    assert sandbox.snapshot() == before
+
+
+def test_failed_backup_leaves_both_plugins_alone(sandbox: InstallerSandbox) -> None:
+    real = shutil.which("cp")
+    assert real is not None
+    wrapper = sandbox.root / "bin" / "cp"
+    wrapper.write_text(
+        f"""#!/usr/bin/env bash
+if [[ "${{@:$#}}" == */.backup.*/docker-buildx ]]; then exit 6; fi
+exec {shlex.quote(real)} "$@"
+"""
+    )
+    wrapper.chmod(0o755)
+    before = sandbox.snapshot()
+
+    result = sandbox.run()
+
+    assert result.returncode == 6
+    assert sandbox.snapshot() == before
 
 
 @pytest.mark.parametrize("linked", [False, True], ids=["directory", "linked"])

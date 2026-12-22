@@ -31,7 +31,12 @@ what lives here.
   `wget` failures keep their status, and INT and TERM exit 130 and 143. Requires bash, `wget`, `sha256sum` and a
   `timeout` with `--foreground` and `--kill-after`. Keep both limits as bare `name=seconds` lines:
   `tests/pywhales/test_plugin_installer.py` rewrites them in its copy.
-- A directory, or a link to one, at `docker-compose` or `docker-buildx` is refused.
+- A directory, or a link to one, at `docker-compose` or `docker-buildx` is refused. Before activating, the script copies
+  the existing plugins into `.backup.*` (`cp -pP`: contents, mode, links). A failed activation, INT or TERM moves the
+  copies back and removes plugins that weren't there before; if a restore fails, the backup stays and its path is printed.
+  Rollback restores copies, not the original inodes, and isn't crash safety or an atomic two-file swap: SIGKILL or power
+  loss can leave a mixed pair plus `.download.*` or `.backup.*`, a concurrent reader can see one new and one old plugin,
+  and concurrent runs aren't locked.
 
 ## Benchmark
 

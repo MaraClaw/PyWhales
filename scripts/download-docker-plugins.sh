@@ -76,14 +76,28 @@ reject_directory_targets() {
 }
 
 cleanup() {
-    local pid
+    local pid name restored=1
     trap '' INT TERM
     # A download is still running only after a signal. Stop it before removing its target.
     for pid in $(jobs -p); do
         kill "$pid" 2>/dev/null || true
     done
     wait 2>/dev/null || true
-    rm -rf -- "$staging_dir"
+    # Activation did not finish, so every previous plugin has a copy in backup_dir.
+    if [[ -n "$activating" ]]; then
+        for name in "${plugin_files[@]}"; do
+            if [[ -e "$backup_dir/$name" || -L "$backup_dir/$name" ]]; then
+                mv -f -- "$backup_dir/$name" "$plugin_dir/$name" || restored=
+            else
+                rm -f -- "$plugin_dir/$name" || restored=
+            fi
+        done
+        if [[ -z "$restored" ]]; then
+            printf 'Rollback failed. Restore the previous plugins from %s\n' "$backup_dir" >&2
+            backup_dir=
+        fi
+    fi
+    rm -rf -- "$staging_dir" "$backup_dir"
 }
 
 compose_checksum=$(checksum_for compose "$compose_version" "$arch")
@@ -93,6 +107,8 @@ plugin_dir=${DOCKER_CONFIG:-"$HOME/.docker"}/cli-plugins
 reject_directory_targets
 mkdir -p -- "$plugin_dir"
 staging_dir=
+backup_dir=
+activating=
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -103,5 +119,14 @@ download buildx "https://github.com/docker/buildx/releases/download/v${buildx_ve
 printf '%s  %s\n' "$compose_checksum" "$staging_dir/docker-compose" "$buildx_checksum" "$staging_dir/docker-buildx" | sha256sum -c -
 chmod 755 "$staging_dir/docker-compose" "$staging_dir/docker-buildx"
 reject_directory_targets
-mv -f -- "$staging_dir/docker-compose" "$plugin_dir/docker-compose"
-mv -f -- "$staging_dir/docker-buildx" "$plugin_dir/docker-buildx"
+backup_dir=$(mktemp -d "$plugin_dir/.backup.XXXXXX")
+for name in "${plugin_files[@]}"; do
+    if [[ -e "$plugin_dir/$name" || -L "$plugin_dir/$name" ]]; then
+        cp -pP -- "$plugin_dir/$name" "$backup_dir/$name"
+    fi
+done
+activating=1
+for name in "${plugin_files[@]}"; do
+    mv -f -- "$staging_dir/$name" "$plugin_dir/$name"
+done
+activating=
