@@ -1523,3 +1523,46 @@ def test_aliases_of_one_endpoint_share_the_latest_identity_through_removals() ->
         "failed",
     ]
     assert report.cleanup.attempted == () and not report.cleanup.residual
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("borrowed_first", [False, True])
+def test_ambiguous_ownership_is_rejected_in_either_order_before_the_driver(
+    borrowed_first: bool, scheduled: bool
+) -> None:
+    # Given a removable and a borrowed asset under one ID, built past validation.
+    declaration = overlap_manifest(2) if scheduled else manifest()
+    removable, borrowed = declaration.ownership.assets
+    pair = (removable, borrowed.model_copy(update={"id": removable.id}))
+    ambiguous = declaration.model_copy(
+        update={
+            "ownership": declaration.ownership.model_copy(
+                update={"assets": pair[::-1] if borrowed_first else pair}
+            )
+        }
+    )
+    recipe = overlap_plan(at(0.0, 1.0, "create")) if scheduled else plan()
+
+    # When it is run with driver, slot lookup and scheduler construction forbidden.
+    with (
+        patch(
+            "scripts.fleet_harness.runner.FakeDriver",
+            side_effect=AssertionError("preflight called adapter"),
+        ),
+        patch(
+            "scripts.fleet_harness.runner.Slots",
+            side_effect=AssertionError("preflight resolved a slot"),
+        ),
+        patch(
+            "scripts.fleet_harness.runner.Simulation",
+            side_effect=AssertionError("preflight scheduled"),
+        ),
+    ):
+        report = run(ambiguous, recipe)
+
+    # Then the order changes nothing: the run is refused with no call or asset.
+    assert report.status == "rejected" and report.reasons == ("asset_ambiguous",)
+    assert report.provider_calls == report.command_count == report.submitted == 0
+    assert report.ledger == report.cleanup.attempted == ()
+    with pytest.raises(ValidationError):
+        RunnableManifest.model_validate_json(ambiguous.model_dump_json())

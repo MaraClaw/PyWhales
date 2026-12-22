@@ -395,6 +395,8 @@ def authorize(manifest: RunnableManifest, plan: Plan) -> tuple[str, ...]:
         reasons.append("opt_in_required")
     if plan.provider != "fake":
         reasons.append("real_adapter_unqualified")
+    if not manifest.ownership.unambiguous:
+        reasons.append("asset_ambiguous")
     auth = manifest.authorization
     aliases = {
         alias.name: alias.effective_endpoint for alias in manifest.platform.aliases
