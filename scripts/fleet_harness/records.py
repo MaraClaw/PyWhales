@@ -31,7 +31,13 @@ from scripts.fleet_contract.workload import (
 )
 
 from .models import Metric, Step
-from .timeline import action_peak_counts, is_ordered, peak_counts, reconcile
+from .timeline import (
+    action_peak_counts,
+    elapsed,
+    is_ordered,
+    peak_counts,
+    reconcile,
+)
 
 
 class OwnedResource(Contract):
@@ -376,9 +382,11 @@ class RunReport(Contract):
 
     @model_validator(mode="after")
     def coherent_measurements(self) -> Self:
-        """Reject summaries that the retained samples do not give."""
+        """Reject summaries or elapsed times that the retained samples do not give."""
         if self.distributions != summarize(self.samples):
             raise PydanticCustomError("distribution_samples", "distribution_samples")
+        if not elapsed(self):
+            raise PydanticCustomError("elapsed_times", "elapsed_times")
         return self
 
 

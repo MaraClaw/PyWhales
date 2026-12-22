@@ -77,9 +77,10 @@ def test_export_cli_when_simulation_is_reported_without_docker(tmp_path: Path) -
 @pytest.mark.parametrize("defect", ["rejected", "non_synthetic", "invalid"])
 def test_export_cli_when_input_is_refused_is_safe(defect: str, tmp_path: Path) -> None:
     declaration = json.loads(manifest().model_dump_json())
-    simulation = json.loads(run(manifest(), plan()).model_dump_json())
+    recipe = plan().model_copy(update={"opt_in": defect != "rejected"})
+    simulation = json.loads(run(manifest(), recipe).model_dump_json())
     if defect == "rejected":
-        simulation.update(status="rejected", reasons=["refused"])
+        assert simulation["status"] == "rejected"
     elif defect == "non_synthetic":
         declaration["provenance"] = "operator_declared"
         declaration["authorization"]["purpose"] = "operator_declared"

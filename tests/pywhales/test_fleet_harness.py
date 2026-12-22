@@ -1725,6 +1725,98 @@ def imported(raw: object) -> list[str]:
     return []
 
 
+def timing_reports() -> dict[str, RunReport]:
+    """Return one valid report for each way a load can end."""
+    refused = {"opt_in": False}
+    late = overlap_plan(at(0.0), at(25.0))
+    return {
+        "sequential": run(manifest(), plan()),
+        "sequential_duration": run(duration_manifest(), duration_plan(7.0, 3)),
+        "sequential_short": run(duration_manifest(), duration_plan(7.0, 2)),
+        "sequential_asset_limit": run(
+            overlap_manifest(assets=1),
+            sequence(at(0.0, 1.0, "create"), at(0.0, 1.0, "create")),
+        ),
+        "sequential_failure": run(
+            overlap_manifest(), sequence(at(0.0, 1.5, outcome="failed"), at(0.0))
+        ),
+        "sequential_rejected": run(manifest(), plan().model_copy(update=refused)),
+        "scheduled": overlapped(),
+        "scheduled_stopped": stopped(),
+        "scheduled_short": run(overlap_manifest(), overlap_plan(at(0.0), at(3.0))),
+        # An arrival past the deadline means that the load waited for the deadline.
+        "scheduled_duration": run(overlap_manifest(), late),
+        "scheduled_no_arrival": run(overlap_manifest(), overlap_plan(at(25.0))),
+        "scheduled_duration_limit": run(
+            overlap_manifest(2, "operation_count", 2), late
+        ),
+        # A reached operation count ends the load before that arrival is looked at.
+        "scheduled_count": run(overlap_manifest(2, "operation_count", 1), late),
+        "scheduled_count_short": run(
+            overlap_manifest(2, "operation_count", 5), overlap_plan(at(0.0), at(3.0))
+        ),
+        "scheduled_rejected": run(overlap_manifest(), late.model_copy(update=refused)),
+    }
+
+
+def test_reports_of_every_load_ending_import_unchanged() -> None:
+    reports = timing_reports()
+
+    for name, report in reports.items():
+        assert RunReport.model_validate_json(report.model_dump_json()) == report, name
+
+    # The endings really differ: a load may equal, miss or never start its duration.
+    assert {
+        name: (report.status, report.load_elapsed_seconds, report.reasons)
+        for name, report in reports.items()
+        if name not in {"sequential", "scheduled"}
+    } == {
+        "sequential_duration": ("completed", 20.0, ()),
+        "sequential_short": ("stopped", 14.0, ("plan_exhausted",)),
+        "sequential_asset_limit": ("stopped", 1.0, ("asset_limit",)),
+        "sequential_failure": ("stopped", 1.5, ("failure_limit",)),
+        "sequential_rejected": ("rejected", 0.0, ("opt_in_required",)),
+        "scheduled_stopped": ("stopped", 3.0, ("failure_limit",)),
+        "scheduled_short": ("stopped", 4.0, ("plan_exhausted",)),
+        "scheduled_duration": ("completed", 20.0, ()),
+        "scheduled_no_arrival": ("completed", 20.0, ()),
+        "scheduled_duration_limit": ("stopped", 20.0, ("duration_limit",)),
+        "scheduled_count": ("completed", 1.0, ()),
+        "scheduled_count_short": ("stopped", 4.0, ("plan_exhausted",)),
+        "scheduled_rejected": ("rejected", 0.0, ("opt_in_required",)),
+    }
+
+
+@pytest.mark.parametrize("cleanup", [0.1, 1e6, 1e9, 1e16])
+def test_report_whose_load_was_derived_from_the_total_still_imports(
+    cleanup: float,
+) -> None:
+    # Given a report saved before the load time was read from the clock directly.
+    recipe = overlap_plan(at(0.0, 19.7, "create"), timeout=30.0).model_copy(
+        update={"cleanup_seconds_per_asset": cleanup}
+    )
+    raw = json.loads(run(fractional_manifest(19.7, 1e16), recipe).model_dump_json())
+    raw["load_elapsed_seconds"] = (
+        raw["elapsed_seconds"] - raw["cleanup"]["elapsed_seconds"]
+    )
+
+    # Then its rounding, at the scale of the total, isn't taken for a contradiction.
+    assert imported(raw) == []
+
+
+def test_long_cleanup_does_not_hide_an_edited_load_time() -> None:
+    # Given a cleanup so long that the total can't resolve single seconds.
+    recipe = overlap_plan(at(0.0, 19.7, "create"), timeout=30.0).model_copy(
+        update={"cleanup_seconds_per_asset": 1e16}
+    )
+    raw = json.loads(run(fractional_manifest(19.7, 1e16), recipe).model_dump_json())
+    assert raw["load_elapsed_seconds"] == 19.7
+
+    raw["load_elapsed_seconds"] = 18.5
+
+    assert imported(raw) == ["elapsed_times"]
+
+
 @pytest.mark.parametrize("boundary", range(4))
 @pytest.mark.parametrize(
     "field",
@@ -1787,6 +1879,167 @@ def test_report_rejects_distributions_that_break_the_summary_rules(change: str) 
             summaries[0], summaries[1] = summaries[1], summaries[0]
 
     assert imported(raw) == ["distribution_samples"]
+
+
+@pytest.mark.parametrize("offset", [-0.25, 0.25])
+@pytest.mark.parametrize(
+    "path",
+    [("load_elapsed_seconds",), ("elapsed_seconds",), ("cleanup", "elapsed_seconds")],
+)
+def test_report_rejects_an_elapsed_time_its_samples_do_not_give(
+    path: tuple[str, ...], offset: float
+) -> None:
+    # Given every kind of ending, each with one elapsed time altered.
+    for name, report in timing_reports().items():
+        raw = json.loads(report.model_dump_json())
+        target = raw if len(path) == 1 else raw[path[0]]
+        target[path[-1]] += offset
+        if target[path[-1]] < 0:
+            continue
+
+        # Then no ending hides it, whether the load overlapped, stopped or never ran.
+        assert imported(raw) == ["elapsed_times"], name
+
+
+def test_report_rejects_load_and_total_moved_together() -> None:
+    # Given a load and total that agree with each other but not with the samples.
+    for name, report in timing_reports().items():
+        for offset in (-0.25, 0.25):
+            raw = json.loads(report.model_dump_json())
+            raw["load_elapsed_seconds"] += offset
+            raw["elapsed_seconds"] += offset
+            if raw["load_elapsed_seconds"] >= 0:
+                assert imported(raw) == ["elapsed_times"], (name, offset)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "outside_window",
+        "interval",
+        "reversed",
+        "overlap",
+        "gap",
+        "finished_early",
+        "duration_limit",
+        "rejected_samples",
+    ],
+)
+def test_report_rejects_sequential_times_that_contradict_each_other(
+    change: str,
+) -> None:
+    # Given three sequential inspections; the first has no readiness observation.
+    raw = json.loads(mixed().model_dump_json())
+    samples = raw["samples"]
+    assert [sample["submission"] for sample in samples] == [1, 1, 1, 2, 2, 2, 3, 3, 3]
+    match change:
+        case "outside_window":
+            # The last CLI interval keeps its length but leaves the load window.
+            samples[7].update(started_at_seconds=18.0, ended_at_seconds=19.0)
+        case "interval":
+            samples[4]["ended_at_seconds"] += 0.25
+        case "reversed":
+            assert samples[2]["seconds"] is None
+            samples[2]["started_at_seconds"] = samples[2]["ended_at_seconds"] + 0.25
+        case "overlap" | "gap":
+            # The last submission moves as a whole, and so does the reported load.
+            offset = -0.25 if change == "overlap" else 0.25
+            for sample in samples[6:]:
+                sample["started_at_seconds"] += offset
+                sample["ended_at_seconds"] += offset
+            raw["load_elapsed_seconds"] += offset
+            raw["elapsed_seconds"] += offset
+        case "finished_early":
+            # A duration run that ended at 7.5 of 20 seconds can't have completed.
+            raw.update(status="completed", reasons=[])
+        case "duration_limit":
+            raw["reasons"] = ["duration_limit"]
+        case _:
+            raw.update(status="rejected", reasons=["opt_in_required"])
+
+    assert imported(raw) == ["elapsed_times"]
+
+
+def faulted() -> RunReport:
+    """Return a run whose first fault recovers and whose second never reports it."""
+    raw = json.loads(plan().model_dump_json())
+    fault = raw["steps"][-1] | {"local_seconds": 1.0}
+    raw.update(
+        maximum_samples=20,
+        steps=[
+            fault | {"readiness_seconds": 0.5, "recovery_seconds": 0.75},
+            fault | {"readiness_seconds": None, "recovery_seconds": None},
+            fault | {"readiness_seconds": 0.5, "recovery_seconds": None},
+        ],
+    )
+    return run(manifest(), Plan.model_validate_json(json.dumps(raw)))
+
+
+@pytest.mark.parametrize("offset", [-0.25, 0.25])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ("seconds",),
+        ("started_at_seconds",),
+        ("ended_at_seconds",),
+        ("started_at_seconds", "ended_at_seconds"),
+    ],
+)
+def test_report_rejects_any_sample_time_that_moves_on_its_own(
+    fields: tuple[str, ...], offset: float
+) -> None:
+    # Given every boundary, measured and unavailable, of overlapping or serial runs.
+    reports = timing_reports() | {"mixed": mixed(), "faulted": faulted()}
+    assert {
+        (sample.boundary, sample.seconds is None)
+        for sample in reports["faulted"].samples
+    } >= {("readiness", True), ("recovery", True), ("recovery", False)}
+
+    # When one duration, edge or whole interval of one sample moves.
+    moved = 0
+    for name, report in reports.items():
+        for index in range(len(report.samples)):
+            raw = json.loads(report.model_dump_json())
+            sample = raw["samples"][index]
+            if any(sample[field] is None for field in fields) or any(
+                sample[field] + offset < 0 for field in fields
+            ):
+                continue
+            for field in fields:
+                sample[field] += offset
+            moved += 1
+
+            # Then the rest of its submission still tells that it moved.
+            assert len(codes := imported(raw)) == 1, (name, index)
+            assert codes[0] in {
+                "distribution_samples",
+                "elapsed_times",
+                "schedule_times",
+            }, (name, index)
+    assert moved > 10
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "reasons"),
+    [
+        # The load reached its duration, by working or by waiting for an arrival.
+        ("sequential_duration", "stopped", ["plan_exhausted"]),
+        ("scheduled_duration", "stopped", ["plan_exhausted"]),
+        # It submitted its one operation, or two of five.
+        ("scheduled_count", "stopped", ["plan_exhausted"]),
+        ("scheduled_count_short", "completed", []),
+        # A script only counts as exhausted when nothing else stopped the load.
+        ("scheduled_short", "stopped", ["failure_limit", "plan_exhausted"]),
+    ],
+)
+def test_report_rejects_an_ending_that_its_load_contradicts(
+    name: str, status: str, reasons: list[str]
+) -> None:
+    raw = json.loads(timing_reports()[name].model_dump_json())
+
+    raw.update(status=status, reasons=reasons)
+
+    assert imported(raw) == ["elapsed_times"]
 
 
 def generations(resources: tuple[OwnedResource, ...]) -> list[str]:

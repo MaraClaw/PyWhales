@@ -9,11 +9,12 @@ timestamp, so the scheduler's live counters and a recount from receipts agree.
 import math
 from collections import defaultdict
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Final, Literal
+from itertools import groupby
+from typing import TYPE_CHECKING, Final, Literal, assert_never
 
 from scripts.fleet_contract.workload import Action
 
-from .models import Step, schedule_version
+from .models import Step, exhausted, schedule_version
 
 if TYPE_CHECKING:
     from .records import Observation, Receipt, RunReport
@@ -389,3 +390,87 @@ def reconcile(report: RunReport) -> Code | None:
     if not timed(report, schedule.receipts):
         return "schedule_times"
     return None
+
+
+def rounding(seconds: float) -> float:
+    """Return the float noise allowed in sums and differences of this size."""
+    return max(TOLERANCE, 4 * math.ulp(seconds))
+
+
+def placed(samples: Sequence[Observation]) -> bool:
+    """Check that the samples of one submission measure the same operation.
+
+    Its wait comes first. Readiness counts from the arrival, the CLI and a measured
+    recovery from the launch. An unavailable readiness spans up to the end of the
+    phases before it; an unavailable recovery is only that instant.
+    """
+    wait = samples[0]
+    arrival, launch = wait.started_at_seconds, wait.ended_at_seconds
+    latest = arrival
+    slack = rounding(max(sample.ended_at_seconds for sample in samples))
+    for sample in samples:
+        start, end = sample.started_at_seconds, sample.ended_at_seconds
+        match sample.boundary:
+            case "queue_wait" | "readiness":
+                expected = arrival
+            case "selected_cli":
+                expected = launch
+            case "recovery":
+                expected = latest if sample.seconds is None else launch
+            case unreachable:
+                assert_never(unreachable)
+        length = latest - start if sample.seconds is None else sample.seconds
+        if (
+            start > end
+            or abs(start - expected) > slack
+            or abs(start + length - end) > slack
+        ):
+            return False
+        latest = max(latest, end)
+    return wait.boundary == "queue_wait"
+
+
+def elapsed(report: RunReport) -> bool:
+    """Check load, cleanup and total times against what the samples establish.
+
+    Operations may overlap, so their durations are never added up. A load ends
+    with its last sample, however early it stopped; only one that waited for an
+    arrival beyond the deadline ends at that deadline instead. The reasons must
+    give the ending that the runner gives this load. Older reports derived the load
+    from the total, so exactly that difference is allowed the rounding of a total.
+    """
+    total, load = report.elapsed_seconds, report.load_elapsed_seconds
+    cleanup = report.cleanup.elapsed_seconds
+    if report.status == "rejected":
+        return not report.samples and total == load == cleanup == 0
+    last = 0.0
+    for _, group in groupby(report.samples, key=lambda sample: sample.submission):
+        samples = tuple(group)
+        if not placed(samples) or (
+            report.schedule is None
+            and abs(samples[0].started_at_seconds - last) > rounding(last)
+        ):
+            return False
+        last = max(last, *(sample.ended_at_seconds for sample in samples))
+    workload = report.workload
+    duration = workload.duration_seconds
+    causes = set(report.reasons) - {"cleanup_residual"}
+    waited = causes <= {"duration_limit"} and any(
+        step.arrival_seconds is not None and step.arrival_seconds >= duration
+        for step in report.steps[: workload.termination_operations]
+    )
+    slack = rounding(total if load == total - cleanup else load)
+    if "plan_exhausted" in causes:
+        concluded = len(causes) == 1 and exhausted(workload, last, report.submitted)
+    elif causes:
+        concluded = "duration_limit" not in causes or load >= duration - slack
+    else:
+        concluded = not exhausted(workload, load + slack, report.submitted)
+    return (
+        concluded
+        and abs(total - load - cleanup) <= rounding(total)
+        and (cleanup == 0 or bool(report.cleanup.attempted))
+        and last <= load + slack
+        and abs(load - (duration if waited else last)) <= slack
+        and load <= duration + slack
+    )
