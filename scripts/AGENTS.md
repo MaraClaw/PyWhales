@@ -30,6 +30,8 @@ what lives here.
 
 - `subprocess.run` becomes a recorder and `subprocess.Popen` raises, so no Docker or child process starts. It times
   Python wrapper work, not builds. `--repetitions N` takes 1 to 1000 (default 20) and prints JSON.
-- Documented run from the root: `.venv/bin/python scripts/benchmark_docker_overhead.py`.
+- Documented runs from the root, after `uv sync --locked`: `uv run --offline --locked scripts/benchmark_docker_overhead.py`
+  and `.venv/bin/python scripts/benchmark_docker_overhead.py`. Both use the project environment, so don't add an inline
+  `# /// script` block: `uv` would then ignore the project and its lockfile. Timings are informational.
 - `SimulatedExecution.run` raises `RuntimeError` for any CLI call without a fixture response, so a scenario that adds a
   call needs one there. Test: `tests/pywhales/test_docker_overhead_benchmark.py`.

@@ -263,12 +263,21 @@ state. See Docker's [multi-platform guide](https://docs.docker.com/build/buildin
 
 ## Daemon-free wrapper benchmark
 
-From the repository root, with its existing dependencies installed:
+Install the locked project dependencies once with `uv sync --locked`. Then, from
+the repository root, launch the script through `uv` or with the project
+interpreter:
 
 ```bash
-.venv/bin/python scripts/benchmark_docker_overhead.py --help
+uv run --offline --locked scripts/benchmark_docker_overhead.py --repetitions 20
 .venv/bin/python scripts/benchmark_docker_overhead.py --repetitions 20
-.venv/bin/python -m pytest -q tests/pywhales/test_docker_overhead_benchmark.py
+```
+
+Both forms use the project environment from `pyproject.toml` and `uv.lock`, need
+no network, and report the same request counts, so you can compare revisions
+scenario by scenario. `--help` lists the options. The tests run with:
+
+```bash
+uv run --offline --locked pytest -q tests/pywhales/test_docker_overhead_benchmark.py
 ```
 
 The default is 20 iterations per scenario; the accepted range is 1..1000.

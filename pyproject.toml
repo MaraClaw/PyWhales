@@ -94,7 +94,7 @@ select = [
 
 [tool.ty.environment]
 python-version = "3.14"
-# Resolve checkout imports for the PEP 723 benchmark.
+# Resolve checkout imports for the benchmark script.
 extra-paths = ["."]
 
 [tool.ty.rules]

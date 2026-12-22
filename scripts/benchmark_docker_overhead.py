@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.14.10"
-# dependencies = []
-# ///
 """Measure simulated wrapper overhead using the checkout's installed dependencies.
 
-Run from the repository root: .venv/bin/python scripts/benchmark_docker_overhead.py
+Run from the repository root, after ``uv sync --locked``, with either
+``uv run --offline --locked scripts/benchmark_docker_overhead.py`` or
+``.venv/bin/python scripts/benchmark_docker_overhead.py``.
 No subprocess is started. This is not a Docker build speed benchmark.
 """
 

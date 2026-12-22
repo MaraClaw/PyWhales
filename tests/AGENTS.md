@@ -32,6 +32,7 @@ Paths are relative to `tests/`. Repository-wide checks and safety rules are in t
 Read module-level code and fixtures before calling a selection unit-only. Fake CLIs and real Python/shell children don't imply daemon use or process-free tests.
 `pywhales/test_delivery_workflows.py` runs a loopback HTTP server, `tar`, `python -m scripts.delivery`, and an offline `uv` install
 smoke (`UV_OFFLINE=1`), so don't call that module install-free; fleet, installer, and benchmark tests need no Docker.
+One benchmark case launches the script through both `uv run --locked` and the interpreter, offline.
 
 ## Runtime regression contracts
 
