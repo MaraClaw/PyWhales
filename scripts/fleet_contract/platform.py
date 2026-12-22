@@ -1,6 +1,7 @@
 """Endpoint, topology and asset ownership declarations; never network probes."""
 
 from ipaddress import IPv4Network, IPv6Network
+from itertools import pairwise
 from typing import Literal, Self
 
 from pydantic import model_validator
@@ -101,7 +102,12 @@ class Topology(Contract):
 
     @model_validator(mode="after")
     def coherent(self) -> Self:
-        """Require address families/pools to agree and pools not to overlap."""
+        """Require address families/pools to agree and pools not to overlap.
+
+        Each family is sorted by first address. If any two ranges overlap, so do
+        two neighbors in that order, so one pass over the neighbors decides. The
+        declared pools keep their order, which binding digests cover.
+        """
         if (
             not (self.ipv4 or self.ipv6)
             or self.ipv4 != bool(self.ipv4_pools)
@@ -111,9 +117,12 @@ class Topology(Contract):
         ):
             raise PydanticCustomError("topology_bounds", "topology_bounds")
         for pools in (self.ipv4_pools, self.ipv6_pools):
-            for index, pool in enumerate(pools):
-                if any(pool.overlaps(other) for other in pools[index + 1 :]):
-                    raise PydanticCustomError("topology_bounds", "topology_bounds")
+            ranges = sorted(
+                (int(pool.network_address), int(pool.broadcast_address))
+                for pool in pools
+            )
+            if any(first <= last for (_, last), (first, _) in pairwise(ranges)):
+                raise PydanticCustomError("topology_bounds", "topology_bounds")
         return self
 
 
