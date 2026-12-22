@@ -1719,3 +1719,18 @@ def sequence(*steps: dict[str, object], repetitions: int = 1) -> Plan:
 def generations(resources: tuple[OwnedResource, ...]) -> list[str]:
     """Return the identity of each resource, in order."""
     return [resource.identity for resource in resources]
+
+
+def test_scripted_cancellation_that_stops_the_load_is_reported() -> None:
+    # Given an operation that is launched, ends cancelled and so stops the load.
+    report = run(
+        overlap_manifest(1), overlap_plan(at(0.0, 1.0, outcome="cancelled"), at(0.5))
+    )
+
+    # Then the waiter is cancelled at that instant and the report still validates.
+    assert report.reasons == ("failure_limit",)
+    assert receipts(report) == [
+        (0.0, 0.0, 1.0, "cancelled"),
+        (0.5, None, 1.0, "cancelled"),
+    ]
+    assert RunReport.model_validate_json(report.model_dump_json()) == report

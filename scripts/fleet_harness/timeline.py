@@ -260,7 +260,8 @@ def timed(report: RunReport, receipts: Sequence[Receipt]) -> bool:
             or (
                 "asset_limit" not in report.reasons
                 and not any(
-                    r.terminal_seconds == stop and r.outcome != "cancelled"
+                    r.terminal_seconds == stop
+                    and (r.admitted_seconds is not None or r.outcome != "cancelled")
                     for r in receipts
                 )
             )
