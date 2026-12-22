@@ -101,8 +101,9 @@ Filenames in this section are relative to `pywhales/`.
 ## Runtime fixtures and shared state
 
 - `conftest.py` supplies session-scoped `docker_client`; function-scoped `ctr_client` returns that same client, not an isolated
-  daemon. It probes `<executable> version` for 10 seconds; a missing executable, failed probe, or timeout skips, or fails with
-  `--no-runtime-skip`. `--docker-exe` configures only this fixture, not global or separately built clients or plugin availability.
+  daemon. It probes `<executable> version` for 10 seconds; an executable that is missing or can't start (a directory, no execute permission), a failed probe, or a
+  timeout skips with the reason, or fails with `--no-runtime-skip`. `test_docker_client.py` checks this in nested `pytester` sessions with a fake
+  `subprocess.run`; it loads `pytester` itself, and the nested sessions load `tests.conftest` as a plugin. `--docker-exe` configures only this fixture, not global or separately built clients or plugin availability.
 - Registry fixtures can pull `mhenry07/apache2-utils` and `registry:2`, bind host port 5000, and yield `localhost:5000`. Colocate the
   runner with the disposable daemon so `localhost` registries, published ports, and bind mounts resolve; a remote `DOCKER_HOST` alone
   doesn't. `docker_registry` logs in and out with test credentials, changing local login state; `docker_registry_without_login` doesn't.

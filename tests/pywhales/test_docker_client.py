@@ -19,6 +19,26 @@ from pywhales.components.top import ContainerTopResult
 from pywhales.docker_client import Version
 from pywhales.exceptions import DockerException
 
+pytest_plugins = ["pytester"]
+
+# A nested session with two consumers of the runtime fixture and one other test.
+RUNTIME_CONSUMERS = """
+clients = []
+
+
+def test_first_consumer(docker_client):
+    assert docker_client.client_config.client_call == ["chosen-docker"]
+    clients.append(docker_client)
+
+
+def test_second_consumer(docker_client):
+    assert clients == [docker_client]
+
+
+def test_without_a_runtime():
+    pass
+"""
+
 
 @pytest.mark.parametrize("budget", [True, False, 0, -1, 1.5, "8", b"8"])
 def test_general_stream_budget_rejects_invalid_client_option_before_lookup(
@@ -413,3 +433,87 @@ def test_login_and_logout_reject_dash_server_before_lookup(
 
     assert DASH_OPERAND not in str(rejected.value)
     assert DASH_OPERAND not in repr(rejected.value.args)
+
+
+def runtime_session(pytester: pytest.Pytester, strict: bool) -> pytest.RunResult:
+    """Run the consumers in a nested session that selects `chosen-docker`."""
+    pytester.makepyfile(RUNTIME_CONSUMERS)
+    options = ["-p", "tests.conftest", "-p", "no:asyncio", "-ra"]
+    if strict:
+        options.append("--no-runtime-skip")
+    return pytester.runpytest_inprocess(*options, "--docker-exe=chosen-docker")
+
+
+def probe_exit() -> subprocess.CalledProcessError:
+    """Return a version probe that ran and failed, as an unreachable daemon does."""
+    return subprocess.CalledProcessError(
+        1, ["chosen-docker", "version"], output="", stderr="no daemon answered\n"
+    )
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (
+            PermissionError(13, "Permission denied"),
+            "could not start: Permission denied",
+        ),
+        (NotADirectoryError(20, "Not a directory"), "could not start: Not a directory"),
+        (OSError(8, "Exec format error"), "could not start: Exec format error"),
+        (FileNotFoundError(2, "No such file"), "executable not found"),
+        (probe_exit(), "exited with status 1: no daemon answered"),
+        (
+            subprocess.TimeoutExpired(["chosen-docker", "version"], 10),
+            "timed out after 10 seconds",
+        ),
+    ],
+    ids=["permission", "directory", "format", "missing", "exit", "timeout"],
+)
+def test_runtime_fixture_skips_or_fails_its_consumers_with_the_probe_failure(
+    failure: Exception, reason: str, strict: bool, pytester: pytest.Pytester
+) -> None:
+    # Given two consumers of the session fixture, one other test and a failing probe.
+    with patch("subprocess.run", side_effect=failure) as launch:
+        # When a nested session selects an executable.
+        result = runtime_session(pytester, strict)
+
+    # Then only the consumers skip or fail, both say why, and one probe ran.
+    result.assert_outcomes(
+        passed=1, skipped=0 if strict else 2, errors=2 if strict else 0
+    )
+    assert f"docker unavailable: 'chosen-docker' {reason}" in result.stdout.str()
+    assert launch.call_args_list == [
+        call(
+            ["chosen-docker", "version"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    ]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_runtime_fixture_returns_one_client_for_the_selected_executable(
+    strict: bool, pytester: pytest.Pytester
+) -> None:
+    with patch("subprocess.run") as launch:
+        result = runtime_session(pytester, strict)
+
+    result.assert_outcomes(passed=3)
+    assert [args.args[0] for args in launch.call_args_list] == [
+        ["chosen-docker", "version"]
+    ]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_runtime_fixture_leaves_a_programming_error_visible(
+    strict: bool, pytester: pytest.Pytester
+) -> None:
+    with patch("subprocess.run", side_effect=TypeError("bad probe argument")):
+        result = runtime_session(pytester, strict)
+
+    result.assert_outcomes(passed=1, errors=2)
+    assert "TypeError: bad probe argument" in result.stdout.str()
+    assert "docker unavailable" not in result.stdout.str()

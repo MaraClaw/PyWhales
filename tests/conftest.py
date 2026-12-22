@@ -96,9 +96,10 @@ def plain_launch_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
 def docker_client(pytestconfig: pytest.Config) -> DockerClient:
     """Return the session client after a ten-second Docker version probe.
 
-    A missing executable, unsuccessful probe, or timeout skips runtime-dependent
-    tests unless --no-runtime-skip requests failure. This does not gate separately
-    constructed clients, global clients, or every plugin requirement.
+    An executable that is missing or cannot start, an unsuccessful probe, or a
+    timeout skips runtime-dependent tests, with the reason, unless
+    --no-runtime-skip requests failure. This does not gate separately constructed
+    clients, global clients, or every plugin requirement.
 
     Args:
         pytestconfig: Supplies --docker-exe and --no-runtime-skip selections.
@@ -121,15 +122,17 @@ def docker_client(pytestconfig: pytest.Config) -> DockerClient:
     except (
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
-        FileNotFoundError,
+        OSError,
     ) as exc:
         match exc:
             case subprocess.CalledProcessError():
-                reason = "\n" + exc.stderr.strip()
+                reason = f"exited with status {exc.returncode}: {exc.stderr.strip()}"
             case subprocess.TimeoutExpired():
                 reason = f"timed out after {exc.timeout} seconds"
             case FileNotFoundError():
                 reason = "executable not found"
+            case OSError():
+                reason = f"could not start: {exc.strerror or exc}"
             case unreachable:
                 assert_never(unreachable)
         logger.warning(
@@ -138,9 +141,9 @@ def docker_client(pytestconfig: pytest.Config) -> DockerClient:
             reason,
         )
         if pytestconfig.getoption("--no-runtime-skip"):
-            pytest.fail("docker unavailable")
+            pytest.fail(f"docker unavailable: '{ctr_exe}' {reason}")
         else:
-            pytest.skip("docker unavailable")
+            pytest.skip(f"docker unavailable: '{ctr_exe}' {reason}")
 
     return client
 
