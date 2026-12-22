@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from shutil import copytree
 from typing import Final
+from unittest.mock import MagicMock
 
 import pytest
 from pytest_mock import MockerFixture
@@ -46,6 +47,16 @@ def docs_root(tmp_path: Path, mocker: MockerFixture) -> Path:
     mocker.patch.object(docs_utils, "docker", spec_set=())
     mocker.patch("subprocess.run", side_effect=AssertionError("external command"))
     return tmp_path
+
+
+def mock_providers(mocker: MockerFixture) -> list[MagicMock]:
+    """Replace every live provider so a test can assert that none ran."""
+    return [
+        mocker.patch.object(
+            docs_utils, f"generate_code_demo_{example}", return_value=example
+        )
+        for example in EXAMPLES
+    ]
 
 
 def snapshot_tree(root: Path) -> list[tuple[Path, bytes | None]]:
@@ -164,6 +175,35 @@ def test_generator_renders_api_when_template_is_intentionally_absent(
     assert (
         rendered.strip() == "## ::: pywhales.components.context.cli_wrapper.ContextCLI"
     )
+
+
+@pytest.mark.parametrize(
+    ("template", "page"),
+    [
+        ("user_guide/admission.md", "user_guide/admission.md"),
+        (
+            "user_guide/running_pydocker_inside_a_container.md",
+            "user_guide/running_pywhales_inside_a_container.md",
+        ),
+    ],
+)
+def test_generator_rejects_missing_guide_template_before_any_live_call(
+    template: str, page: str, docs_root: Path, mocker: MockerFixture
+) -> None:
+    autogen.mkdoc_autogen()
+    missing = docs_root / "docs" / "template" / template
+    missing.unlink()
+    previous = snapshot_tree(docs_root / "docs")
+    providers = mock_providers(mocker)
+
+    with pytest.raises(FileNotFoundError) as raised:
+        autogen.mkdoc_autogen(live_examples=True)
+
+    assert page in str(raised.value)
+    assert str(missing) in str(raised.value)
+    assert snapshot_tree(docs_root / "docs") == previous
+    for provider in providers:
+        provider.assert_not_called()
 
 
 @pytest.mark.parametrize("api", ["generator", "examples", "cli"])
