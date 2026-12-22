@@ -4140,7 +4140,7 @@ CI_LIMITS = {
         "kill_after_seconds",
         "retry_pause_seconds",
     ),
-    "ci-setup.sh": (),
+    "ci-setup.sh": ("info_seconds", "kill_after_seconds"),
 }
 
 
@@ -4362,3 +4362,15 @@ def test_ci_setup_stops_when_the_daemon_restart_fails(tmp_path: Path) -> None:
     assert run.code != 0
     assert "error: Docker daemon restart failed" in run.errors
     assert run.calls == ("service docker restart",)
+
+
+def test_ci_setup_bounds_the_final_daemon_check(tmp_path: Path) -> None:
+    run = provision(tmp_path, info=HANG, info_seconds=1, kill_after_seconds=1)
+
+    assert run.code != 0
+    assert (
+        "error: docker info failed or exceeded 1s after plugin installation"
+        in run.errors
+    )
+    assert run.calls == ("service docker restart", PROBE, INSTALL, "docker info")
+    assert not run.unshortened
