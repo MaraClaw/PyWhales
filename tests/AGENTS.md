@@ -110,10 +110,10 @@ Filenames in this section are relative to `pywhales/`.
   runner with the disposable daemon so `localhost` registries, published ports, and bind mounts resolve; a remote `DOCKER_HOST` alone
   doesn't. `docker_registry` logs in and out with test credentials, changing local login state; `docker_registry_without_login` doesn't.
   Don't run host CI provisioning scripts to fix workstation access. `swarm_mode` initializes Swarm with fixed advertise address
-  `172.31.155.129` and force-leaves during teardown.
+  `172.31.155.129` and force-leaves during teardown, only after a successful init.
 - Registry fixtures wait up to 30 seconds for `/v2/` to answer 401 with a Basic challenge before any login, retrying only refused or
-  dropped connections. The wait runs through `conftest.wait_until`, Docker calls included; test it with the `fake_clock`
-  fixture instead of sleeping.
+  dropped connections. `swarm_mode` waits up to 60 seconds for the node to report `inactive`. Both waits run through
+  `conftest.wait_until`, Docker calls included; test them with the `fake_clock` fixture instead of sleeping.
 - Integration tests include daemon-wide pruning in `pywhales/components/test_system.py` and builder-cache pruning in the Buildx suite.
   Pydantic 2 deprecation warnings are errors; component-specific collection and shared-state hazards are in the linked selection guide.
 - Documentation `pywhales/conftest.py::daemon` mocks `docs.docs_utils.docker` and `DockerClient` (named resources, inventory/name

@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import assert_never
 
@@ -22,6 +23,7 @@ import pytest
 import pywhales.utils
 from pywhales import DockerClient, InspectionPolicy, observation
 from pywhales._reclaim import _ensure_worker
+from pywhales.exceptions import DockerException
 from pywhales.telemetry._lifecycle import ExecutionTelemetry
 
 _STDLIB_RUN = subprocess.run
@@ -386,7 +388,7 @@ def _docker_registry(docker_client: DockerClient, login: bool = True) -> Generat
 
 @pytest.fixture(scope="function")
 def swarm_mode(docker_client: DockerClient) -> Generator[None]:
-    """Initialize Swarm and force-leave it during normal fixture teardown.
+    """Initialize Swarm and force-leave it during fixture teardown.
 
     Uses the fixed advertise address 172.31.155.129 and changes daemon membership.
     Requires an eligible disposable daemon rather than an existing valued Swarm.
@@ -394,10 +396,48 @@ def swarm_mode(docker_client: DockerClient) -> Generator[None]:
     Yields:
         Control while tests operate on the initialized Swarm.
     """
+    yield from _swarm_mode(docker_client)
+
+
+def _swarm_mode(docker_client: DockerClient, limit: float = 60) -> Generator[None]:
+    """Initialize Swarm, then force-leave it and wait until the node is out.
+
+    A failed init leaves nothing. The leave and every status read share one
+    deadline, and a daemon error doesn't count as having left. pytest reports a
+    failure here as a teardown error, so a failing test keeps its own.
+
+    Args:
+        docker_client: Client targeting an eligible disposable daemon.
+        limit: Seconds allowed to leave and see the node report inactive.
+
+    Yields:
+        Control while the initialized Swarm is in use.
+
+    Raises:
+        AssertionError: The node didn't report the inactive state in time.
+    """
     docker_client.swarm.init(advertise_address="172.31.155.129")
     yield
-    docker_client.swarm.leave(force=True)
-    time.sleep(1)
+
+    def membership() -> str | None:
+        try:
+            swarm = docker_client.system.info().swarm
+        except DockerException as error:
+            return f"state unknown, system info failed: {error}"
+        state = None if swarm is None else swarm.local_node_state
+        if state == "inactive":
+            return None
+        if state in (None, ""):
+            return "state unknown"
+        return f"local node state '{state}'"
+
+    wait_until(
+        membership,
+        action=partial(docker_client.swarm.leave, force=True),
+        deadline=time.monotonic() + limit,
+        failure=f"Swarm membership not confirmed inactive after {limit:g} seconds",
+        pending="state unknown",
+    )
 
 
 #

@@ -1,22 +1,28 @@
+import sys
 import time
 from collections.abc import Callable, Generator, Iterable
 from pathlib import Path
 from subprocess import CompletedProcess
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from pywhales import DockerClient, Service
 from pywhales.client_config import ClientConfig
 from pywhales.components.stack.cli_wrapper import Stack
-from pywhales.exceptions import NotASwarmManager
+from pywhales.components.system.models import SystemInfo
+from pywhales.exceptions import DockerException, NotASwarmManager
 from pywhales.utils import PROJECT_ROOT
+from tests import conftest
+from tests.conftest import FakeClock
 from tests.pywhales.components.hydration_fakes import (
     INSPECT_FAILURES,
     FakeCli,
     fake_daemon,
     identity_of,
 )
+
+pytest_plugins = ["pytester"]
 
 
 @pytest.fixture
@@ -396,3 +402,151 @@ def test_stack_deploy_rejects_operand_before_reading_env_files(tmp_path: Path) -
 
     assert "--bad" not in str(rejected.value)
     assert "--bad" not in repr(rejected.value.args)
+
+
+def _hanging_cli(hung: list[str], finished: Path) -> DockerClient:
+    """Return a client whose CLI sleeps on one command and succeeds on the others.
+
+    The sleeping child touches `finished` if nothing kills it first.
+    """
+    code = (
+        "import pathlib, sys, time\n"
+        f"if sys.argv[1:3] == {hung!r}:\n"
+        "    time.sleep(60)\n"
+        f"    pathlib.Path({str(finished)!r}).touch()\n"
+        "elif sys.argv[1:3] == ['system', 'info']:\n"
+        """    print('{"Swarm": {"LocalNodeState": "inactive"}}')\n"""
+    )
+    return DockerClient(client_call=[sys.executable, "-c", code])
+
+
+def _membership(state: str | None) -> SystemInfo:
+    swarm = {} if state is None else {"Swarm": {"LocalNodeState": state}}
+    return SystemInfo.model_validate(swarm)
+
+
+def test_consecutive_swarm_fixtures_each_confirm_inactive_membership(
+    fake_clock: FakeClock,
+) -> None:
+    client = MagicMock()
+    client.system.info.side_effect = [
+        DockerException(["docker"], 1),
+        _membership("pending"),
+        _membership("inactive"),
+        _membership("inactive"),
+    ]
+
+    for _ in range(2):
+        fixture = conftest._swarm_mode(client)
+        next(fixture)
+        assert next(fixture, None) is None
+
+    assert [name for name, *_ in client.mock_calls] == [
+        "swarm.init",
+        "swarm.leave",
+        "system.info",
+        "system.info",
+        "system.info",
+        "swarm.init",
+        "swarm.leave",
+        "system.info",
+    ]
+    assert client.swarm.leave.call_args_list == [call(force=True)] * 2
+    assert fake_clock.pauses == [0.25, 0.25]
+
+
+@pytest.mark.parametrize(
+    ("status", "report"),
+    [
+        (DockerException(["docker"], 1), "state unknown, system info failed"),
+        (_membership(""), "state unknown"),
+        (_membership(None), "state unknown"),
+        (_membership("active"), "local node state 'active'"),
+    ],
+    ids=["unreachable", "no-state", "no-swarm", "active"],
+)
+def test_swarm_teardown_expiry_does_not_take_that_for_inactive(
+    fake_clock: FakeClock, status: DockerException | SystemInfo, report: str
+) -> None:
+    client = MagicMock()
+    if isinstance(status, DockerException):
+        client.system.info.side_effect = status
+    else:
+        client.system.info.return_value = status
+    fixture = conftest._swarm_mode(client, limit=1)
+    next(fixture)
+
+    with pytest.raises(AssertionError) as expired:
+        next(fixture)
+
+    assert str(expired.value).startswith(
+        f"Swarm membership not confirmed inactive after 1 seconds: {report}"
+    )
+    assert sum(fake_clock.pauses) == 1
+
+
+def test_failed_swarm_init_leaves_nothing() -> None:
+    client = MagicMock()
+    client.swarm.init.side_effect = DockerException(["docker"], 1)
+
+    with pytest.raises(DockerException):
+        next(conftest._swarm_mode(client))
+
+    client.swarm.leave.assert_not_called()
+    client.system.info.assert_not_called()
+
+
+_FAILING_BODY_SESSION = """
+from unittest.mock import MagicMock
+
+import pytest
+
+from pywhales.components.system.models import SystemInfo
+
+
+@pytest.fixture
+def docker_client(fake_clock):
+    client = MagicMock()
+    client.system.info.return_value = SystemInfo.model_validate(
+        {"Swarm": {"LocalNodeState": "__STATE__"}}
+    )
+    yield client
+    client.swarm.leave.assert_called_once_with(force=True)
+
+
+@pytest.mark.usefixtures("swarm_mode")
+def test_body():
+    raise AssertionError("body failed")
+"""
+
+
+@pytest.mark.parametrize("state", ["inactive", "active"])
+def test_swarm_teardown_keeps_a_test_body_error_primary(
+    pytester: pytest.Pytester, state: str
+) -> None:
+    pytester.makepyfile(_FAILING_BODY_SESSION.replace("__STATE__", state))
+
+    result = pytester.runpytest_inprocess("-p", "tests.conftest", "-p", "no:asyncio")
+
+    result.assert_outcomes(failed=1, errors=int(state == "active"))
+    result.stdout.fnmatch_lines(["E *AssertionError: body failed"])
+    if state == "active":
+        result.stdout.fnmatch_lines(
+            ["E *not confirmed inactive after 60 seconds: local node state 'active'"]
+        )
+
+
+@pytest.mark.parametrize("hung", [["swarm", "leave"], ["system", "info"]])
+def test_swarm_teardown_deadline_cuts_off_a_hung_docker_call(
+    tmp_path: Path, hung: list[str]
+) -> None:
+    finished = tmp_path / "finished"
+    fixture = conftest._swarm_mode(_hanging_cli(hung, finished), limit=1)
+    next(fixture)
+
+    with pytest.raises(
+        AssertionError, match="state unknown; the last call was cut off"
+    ):
+        next(fixture)
+
+    assert not finished.exists()
