@@ -31,6 +31,7 @@ what lives here.
   `wget` failures keep their status, and INT and TERM exit 130 and 143. Requires bash, `wget`, `sha256sum` and a
   `timeout` with `--foreground` and `--kill-after`. Keep both limits as bare `name=seconds` lines:
   `tests/pywhales/test_plugin_installer.py` rewrites them in its copy.
+- A directory, or a link to one, at `docker-compose` or `docker-buildx` is refused.
 
 ## Benchmark
 

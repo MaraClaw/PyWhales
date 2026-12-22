@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -50,6 +51,17 @@ def _verified_pair(arch: str) -> dict[str, bytes]:
         f"docker-{plugin}": FIXTURE_ASSETS[f"{plugin}-{version}-{arch}"]
         for plugin, version in VERSIONS.items()
     }
+
+
+def _describe(path: Path) -> tuple[object, ...]:
+    """Describe an entry's kind, contents and permissions, following a link once."""
+    if path.is_symlink():
+        reached = _describe(path.resolve()) if path.exists() else None
+        return ("link", os.readlink(path), reached)
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if path.is_dir():
+        return ("directory", sorted(os.listdir(path)), mode)
+    return ("file", path.read_bytes(), mode)
 
 
 def _announcing_pid(command: Sequence[str]) -> list[str]:
@@ -104,6 +116,10 @@ class InstallerSandbox:
         pid = int((self.root / "downloader.pid").read_text())
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+    def snapshot(self) -> dict[str, tuple[object, ...]]:
+        """Describe every plugin-directory entry, hidden staging included."""
+        return {path.name: _describe(path) for path in self.plugins.iterdir()}
 
     def contents(self) -> dict[str, bytes]:
         """Map every entry of the plugin directory, hidden staging included."""
@@ -231,6 +247,11 @@ case "$url" in
 {routes}
     *) exit 9 ;;
 esac
+blocked="$DOCKER_CONFIG/cli-plugins/${{BLOCK_TARGET-}}"
+if [[ -n "${{BLOCK_TARGET-}}" && ! -d "$blocked" ]]; then
+    rm -f -- "$blocked"
+    mkdir -- "$blocked"
+fi
 if [[ "$asset" == "${{FAIL_ASSET-}}" ]]; then
     printf 'partial download' > "$target"
     exit 8
@@ -385,6 +406,43 @@ def test_unsupported_host_fails_before_download_or_staging(
     assert "Unsupported" in result.stderr
     assert sandbox.downloads == []
     assert sandbox.contents() == EXISTING
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["directory", "linked"])
+@pytest.mark.parametrize("name", list(EXISTING))
+def test_directory_target_fails_before_download(
+    sandbox: InstallerSandbox, name: str, linked: bool
+) -> None:
+    target = sandbox.plugins / name
+    target.unlink()
+    if linked:
+        elsewhere = sandbox.root / "elsewhere"
+        elsewhere.mkdir()
+        target.symlink_to(elsewhere)
+    else:
+        target.mkdir()
+    before = sandbox.snapshot()
+
+    result = sandbox.run()
+
+    assert result.returncode != 0
+    assert str(target) in result.stderr
+    assert sandbox.downloads == []
+    assert sandbox.snapshot() == before
+
+
+@pytest.mark.parametrize("name", list(EXISTING))
+def test_target_that_became_a_directory_fails_before_activation(
+    sandbox: InstallerSandbox, name: str
+) -> None:
+    result = sandbox.run({"BLOCK_TARGET": name})
+
+    assert result.returncode != 0
+    assert len(sandbox.downloads) == 2
+    assert list((sandbox.plugins / name).iterdir()) == []
+    assert sorted(path.name for path in sandbox.plugins.iterdir()) == sorted(EXISTING)
+    (other,) = EXISTING.keys() - {name}
+    assert (sandbox.plugins / other).read_bytes() == EXISTING[other]
 
 
 @ARCHES

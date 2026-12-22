@@ -10,6 +10,7 @@ buildx_version=${BUILDX_VERSION-0.38.1}
 # A download that ignores TERM at the deadline is killed download_kill_after later.
 download_deadline=120
 download_kill_after=10
+plugin_files=(docker-compose docker-buildx)
 
 if [[ "$(uname -s)" != Linux ]]; then
     printf 'Unsupported operating system: %s\n' "$(uname -s)" >&2
@@ -63,6 +64,17 @@ download() {
     return "$status"
 }
 
+reject_directory_targets() {
+    local name
+    for name in "${plugin_files[@]}"; do
+        # mv would move a file into a directory, or a link to one, and report success.
+        if [[ -d "$plugin_dir/$name" ]]; then
+            printf 'Plugin target is a directory: %s\n' "$plugin_dir/$name" >&2
+            return 1
+        fi
+    done
+}
+
 cleanup() {
     local pid
     trap '' INT TERM
@@ -78,6 +90,7 @@ compose_checksum=$(checksum_for compose "$compose_version" "$arch")
 buildx_checksum=$(checksum_for buildx "$buildx_version" "$arch")
 buildx_asset="buildx-v${buildx_version}.linux-${arch}"
 plugin_dir=${DOCKER_CONFIG:-"$HOME/.docker"}/cli-plugins
+reject_directory_targets
 mkdir -p -- "$plugin_dir"
 staging_dir=
 trap cleanup EXIT
@@ -89,5 +102,6 @@ download compose "https://github.com/docker/compose/releases/download/v${compose
 download buildx "https://github.com/docker/buildx/releases/download/v${buildx_version}/${buildx_asset}" "$staging_dir/docker-buildx"
 printf '%s  %s\n' "$compose_checksum" "$staging_dir/docker-compose" "$buildx_checksum" "$staging_dir/docker-buildx" | sha256sum -c -
 chmod 755 "$staging_dir/docker-compose" "$staging_dir/docker-buildx"
+reject_directory_targets
 mv -f -- "$staging_dir/docker-compose" "$plugin_dir/docker-compose"
 mv -f -- "$staging_dir/docker-buildx" "$plugin_dir/docker-buildx"
