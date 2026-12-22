@@ -22,9 +22,9 @@ what lives here.
 - `python-package.yml` calls `ci-setup.sh` from three jobs (component, other, coverage) and `download-docker-plugins.sh`
   from the amd64 and native ARM64 Compose and Buildx smoke jobs. Read those jobs before editing either script.
 - `COMPOSE_VERSION` and `BUILDX_VERSION` default to 5.6.1 and 0.38.1. The script fails before downloading unless the
-  checksum file holds exactly one 64-hex pin for that name, version and architecture, and it verifies with `sha256sum -c` in a staging
-  directory before `mv`. Keep that order. A bump changes the pin file and the plugin rows in
-  `fleet_contract/fixtures/support-matrix.json`.
+  checksum file holds exactly one 64-hex pin for that name, version and architecture (a last row without a newline
+  counts), and it verifies both downloads with `sha256sum -c` in a staging directory before replacing anything. Keep that
+  order. A bump changes the pin file and the plugin rows in `fleet_contract/fixtures/support-matrix.json`.
 
 ## Benchmark
 

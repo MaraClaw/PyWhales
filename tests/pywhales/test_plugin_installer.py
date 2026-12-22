@@ -25,6 +25,7 @@ ASSET_URLS: Final = {
     "buildx-0.38.1-arm64": f"{RELEASES}/buildx/releases/download/v0.38.1/buildx-v0.38.1.linux-arm64",
 }
 FIXTURE_ASSETS: Final = {key: f"inert {key} fixture\n".encode() for key in ASSET_URLS}
+VERSIONS: Final = {"compose": "5.6.1", "buildx": "0.38.1"}
 EXISTING: Final = {
     "docker-compose": b"existing compose",
     "docker-buildx": b"existing buildx",
@@ -32,6 +33,14 @@ EXISTING: Final = {
 ARCHES: Final = pytest.mark.parametrize(
     "machine", list(MACHINES), ids=list(MACHINES.values())
 )
+
+
+def _verified_pair(arch: str) -> dict[str, bytes]:
+    """Map the plugin directory a successful install for one architecture leaves."""
+    return {
+        f"docker-{plugin}": FIXTURE_ASSETS[f"{plugin}-{version}-{arch}"]
+        for plugin, version in VERSIONS.items()
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +415,68 @@ def test_pin_for_only_the_other_architecture_does_not_authorize_download(
 
     assert result.returncode != 0
     assert f"No checksum pin for Linux {arch}" in result.stderr
+    assert sandbox.downloads == []
+    assert sandbox.contents() == EXISTING
+
+
+def _move_pin_last(sandbox: InstallerSandbox, plugin: str, arch: str) -> str:
+    """Make one asset's pin the final, newline-terminated manifest row and return it."""
+    rows = sandbox.manifest.read_text().splitlines()
+    prefix = f"{plugin} {VERSIONS[plugin]} {arch} "
+    (selected,) = [row for row in rows if row.startswith(prefix)]
+    rows.remove(selected)
+    sandbox.manifest.write_text("".join(f"{row}\n" for row in [*rows, selected]))
+    return selected
+
+
+@ARCHES
+@pytest.mark.parametrize("plugin", list(VERSIONS))
+@pytest.mark.parametrize("ending", ["\n", ""], ids=["lf", "no-lf"])
+def test_final_pin_row_authorizes_its_asset_with_or_without_a_newline(
+    sandbox: InstallerSandbox, ending: str, plugin: str, machine: str
+) -> None:
+    arch = MACHINES[machine]
+    _move_pin_last(sandbox, plugin, arch)
+    text = sandbox.manifest.read_text().removesuffix("\n")
+    sandbox.manifest.write_text(text + ending)
+
+    result = sandbox.run(machine=machine)
+
+    assert result.returncode == 0, result.stderr
+    assert len(sandbox.downloads) == 2
+    assert sandbox.contents() == _verified_pair(arch)
+
+
+@ARCHES
+@pytest.mark.parametrize("plugin", list(VERSIONS))
+@pytest.mark.parametrize(
+    ("keeps_valid_row", "final_row"),
+    [
+        (True, "{row}"),
+        (True, "{key} not-a-digest"),
+        (False, "{key} not-a-digest"),
+        (False, "{row} extra"),
+    ],
+    ids=["duplicate", "malformed-duplicate", "malformed", "extra-field"],
+)
+def test_bad_unterminated_final_pin_fails_before_download(
+    sandbox: InstallerSandbox,
+    keeps_valid_row: bool,
+    final_row: str,
+    plugin: str,
+    machine: str,
+) -> None:
+    row = _move_pin_last(sandbox, plugin, MACHINES[machine])
+    text = sandbox.manifest.read_text()
+    if not keeps_valid_row:
+        text = text.removesuffix(f"{row}\n")
+    key = row.rsplit(" ", 1)[0]
+    sandbox.manifest.write_text(text + final_row.format(row=row, key=key))
+
+    result = sandbox.run(machine=machine)
+
+    assert result.returncode != 0
+    assert "Invalid checksum pin" in result.stderr
     assert sandbox.downloads == []
     assert sandbox.contents() == EXISTING
 

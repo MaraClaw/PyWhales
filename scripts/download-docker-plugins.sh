@@ -28,7 +28,8 @@ esac
 
 checksum_for() {
     local plugin version pin_arch digest extra checksum=
-    while read -r plugin version pin_arch digest extra; do
+    # At an unterminated last row read fails but still fills the fields.
+    while read -r plugin version pin_arch digest extra || [[ -n "$plugin" ]]; do
         if [[ "$plugin" == "$1" && "$version" == "$2" && "$pin_arch" == "$3" ]]; then
             if [[ -n "$checksum" || -n "$extra" || ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
                 printf 'Invalid checksum pin: %s %s %s\n' "$1" "$2" "$3" >&2
