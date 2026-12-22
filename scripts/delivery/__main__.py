@@ -5,9 +5,12 @@ Run with the trusted checkout's locked environment: python -m scripts.delivery.
 
 import argparse
 import os
+import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Final
 
 from pydantic import ValidationError
 
@@ -21,6 +24,84 @@ from .models import Run
 from .pages import verify_pages_tar
 from .publication import confirm, destination, prepare
 from .releases import release, released
+
+type Check = tuple[Callable[[str], object], str]
+
+
+def positive(value: str) -> bool:
+    """Accept ASCII digits above zero.
+
+    Twenty digits hold any 64-bit ID and stay far below what `int()` parses.
+    """
+    return re.fullmatch("[0-9]{1,20}", value) is not None and int(value) > 0
+
+
+def appendable(value: str) -> bool:
+    """Accept a path that can be appended to without creating directories."""
+    path = Path(value)
+    return not path.is_dir() and path.parent.is_dir()
+
+
+TOKEN: Final[Check] = (
+    re.compile("[!-~]+").fullmatch,
+    "a token without spaces or control characters",
+)
+REPOSITORY: Final[Check] = (
+    re.compile("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+").fullmatch,
+    "owner/name",
+)
+NUMBER: Final[Check] = (positive, "a positive integer")
+COMMIT: Final[Check] = (
+    re.compile("[0-9a-f]{40}").fullmatch,
+    "40 lowercase hex characters",
+)
+DIGEST: Final[Check] = (
+    re.compile("[0-9a-f]{64}").fullmatch,
+    "64 lowercase hex characters",
+)
+OUTPUT: Final[Check] = (appendable, "a file path in an existing directory")
+
+GITHUB_API: Final[dict[str, Check]] = {
+    "GH_TOKEN": TOKEN,
+    "GITHUB_REPOSITORY": REPOSITORY,
+    "GITHUB_REPOSITORY_ID": NUMBER,
+}
+# Every variable each operation reads. `smoke`, `notes` and `verify-pages` read
+# none and have no row.
+REQUIRED: Final[dict[str, dict[str, Check]]] = {
+    "seal": GITHUB_API
+    | {
+        "GITHUB_RUN_ATTEMPT": NUMBER,
+        "GITHUB_SHA": COMMIT,
+        "DIST_ARTIFACT_ID": NUMBER,
+        "DIST_ARTIFACT_DIGEST": DIGEST,
+        "SITE_ARTIFACT_ID": NUMBER,
+        "SITE_ARTIFACT_DIGEST": DIGEST,
+    },
+    "prepare": GITHUB_API | {"PRODUCER_ATTEMPT": NUMBER, "GITHUB_OUTPUT": OUTPUT},
+    "confirm": GITHUB_API
+    | {
+        "PRODUCER_ATTEMPT": NUMBER,
+        "GITHUB_RUN_ID": NUMBER,
+        "GITHUB_RUN_ATTEMPT": NUMBER,
+        "GITHUB_SHA": COMMIT,
+    },
+    "release": GITHUB_API | {"PUBLISHER_ATTEMPT": NUMBER},
+    "pages": GITHUB_API,
+}
+
+
+def require_environment(operation: str) -> None:
+    """Reject the operation's first unusable variable before it does any work.
+
+    Raises:
+        Rejected: If a variable is unset, empty or malformed. The message names
+            the variable, never its value.
+    """
+    for field, (accepts, expected) in REQUIRED[operation].items():
+        value = os.environ.get(field, "")
+        require(bool(value), f"{field} is not set")
+        require(bool(accepts(value)), f"{field} must be {expected}")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -70,6 +151,7 @@ def execute() -> int:
             "positive run ID required",
         )
         assert isinstance(arguments.run_id, int)
+        require_environment(arguments.operation)
         api = GitHub(
             Curl(),
             os.environ["GITHUB_REPOSITORY"],

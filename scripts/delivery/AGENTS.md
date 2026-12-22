@@ -8,7 +8,7 @@ Local tests drive the real decisions through a stubbed `Transport`.
 
 | File | Role |
 | --- | --- |
-| `__main__.py` | CLI: `smoke notes seal prepare confirm release pages verify-pages`; failure exits 1 as `delivery rejected: <reason>` |
+| `__main__.py` | CLI: `smoke notes seal prepare confirm release pages verify-pages`; failure exits 1 as `delivery rejected: <reason>`; `REQUIRED` maps each GitHub operation to its environment checks |
 | `api.py` | `Curl` (HTTPS only; 10 s connect, 120 s curl, 130 s supervisor; bounded `GET` retries), `GitHub.pages`; re-exports `Rejected`, `require` |
 | `failures.py`, `deadline.py` | `Rejected`, `CurlFailed` (exit code), `require`; context-local monotonic command deadline (`command_deadline`, `remaining`, `budget`, `afford`) entered once by `__main__.main` |
 | `models.py`, `limits.py` | Typed GitHub, PyPI, `Seal` and `Receipt` documents; every byte, entry, and item cap |
@@ -79,8 +79,14 @@ Pages deployment workflow. `pages` and `verify-pages` remain CLI helpers.
   (wheel, sdist) outside the checkout, 300 s each.
 - `pages` validates the receipt, destination and release, then extracts the verified tested site without rebuilding it.
   `verify-pages` compares a local tar against every site file under `limits.py` budgets. Neither helper deploys.
-- `seal`, `prepare`, `confirm`, `release`, and `pages` need `GH_TOKEN`, `GITHUB_REPOSITORY`, and `GITHUB_REPOSITORY_ID`,
-  call GitHub and PyPI, and `release` creates tags and releases. Never run them locally against production.
+- `seal`, `prepare`, `confirm`, `release`, and `pages` call GitHub and PyPI, and `release` creates tags and releases. Never
+  run them locally against production.
+- Before the first request, directory or file, `__main__` checks every variable the operation reads (`REQUIRED`). All five
+  need `GH_TOKEN`, `GITHUB_REPOSITORY` and `GITHUB_REPOSITORY_ID`; `seal` adds `GITHUB_RUN_ATTEMPT`, `GITHUB_SHA` and the
+  `DIST_`/`SITE_ARTIFACT_ID` and `_ARTIFACT_DIGEST` pairs; `prepare` adds `PRODUCER_ATTEMPT` and `GITHUB_OUTPUT`; `confirm`
+  adds `PRODUCER_ATTEMPT`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT` and `GITHUB_SHA`; `release` adds `PUBLISHER_ATTEMPT`. A
+  failure exits 1 naming the variable, never its value. A new `os.environ` read needs a row there and in the tests'
+  `OPERATION_SETTINGS`.
 
 ## Scoped Checks
 

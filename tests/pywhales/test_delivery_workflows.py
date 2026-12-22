@@ -86,6 +86,7 @@ PYPI = "https://pypi.org/pypi/pywhales/0.6.1/json"
 INTEGRITY = "https://pypi.org/integrity/pywhales/0.6.1"
 NOTES = "### Added\n\n- Sealed release notes."
 CHANGELOG = f"# Changelog\n\n## 0.6.1\n\n{NOTES}\n\n## 0.6.0\n\n- Earlier release.\n"
+TOKEN = "inert-delivery-token"
 
 
 def provenance_bundle(filename: str, digest: str) -> dict[str, JsonValue]:
@@ -372,9 +373,13 @@ class Service(Transport):
 
 
 @pytest.fixture
-def service(monkeypatch: pytest.MonkeyPatch) -> Service:
+def service(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Service:
     instance = Service()
     for key, value in {
+        "GH_TOKEN": TOKEN,
+        "GITHUB_OUTPUT": str(tmp_path_factory.mktemp("step") / "output"),
         "GITHUB_REPOSITORY": "owner/repo",
         "GITHUB_REPOSITORY_ID": "1",
         "GITHUB_RUN_ID": "200",
@@ -1596,6 +1601,259 @@ def test_real_module_cli_help_and_invalid_input() -> None:
         assert result.returncode == expected, result.stderr
         if arguments == ["--help"]:
             assert "notes" in result.stdout
+
+
+SETTINGS = (
+    "GH_TOKEN",
+    "GITHUB_REPOSITORY",
+    "GITHUB_REPOSITORY_ID",
+    "GITHUB_OUTPUT",
+    "GITHUB_RUN_ID",
+    "GITHUB_RUN_ATTEMPT",
+    "GITHUB_SHA",
+    "PRODUCER_ATTEMPT",
+    "PUBLISHER_ATTEMPT",
+    "DIST_ARTIFACT_ID",
+    "DIST_ARTIFACT_DIGEST",
+    "SITE_ARTIFACT_ID",
+    "SITE_ARTIFACT_DIGEST",
+)
+ANCHOR = ("GH_TOKEN", "GITHUB_REPOSITORY", "GITHUB_REPOSITORY_ID")
+# Written out by hand, not read from the CLI, so a dropped requirement fails.
+OPERATION_SETTINGS = {
+    "seal": (
+        *ANCHOR,
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_SHA",
+        "DIST_ARTIFACT_ID",
+        "DIST_ARTIFACT_DIGEST",
+        "SITE_ARTIFACT_ID",
+        "SITE_ARTIFACT_DIGEST",
+    ),
+    "prepare": (*ANCHOR, "PRODUCER_ATTEMPT", "GITHUB_OUTPUT"),
+    "confirm": (
+        *ANCHOR,
+        "PRODUCER_ATTEMPT",
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_SHA",
+    ),
+    "release": (*ANCHOR, "PUBLISHER_ATTEMPT"),
+    "pages": ANCHOR,
+}
+FIELDS = [
+    (operation, field)
+    for operation, fields in OPERATION_SETTINGS.items()
+    for field in fields
+]
+NUMERIC_FIELDS = [pair for pair in FIELDS if pair[1].endswith(("_ID", "_ATTEMPT"))]
+# Arabic-Indic and superscript digits pass `str.isdigit`, and 5,000 digits are
+# more than `int()` parses.
+BAD_NUMBERS = ("abc", "0", "-1", "1.5", "+1", " 1", "1_0", "\u0661", "\u00b2")
+
+
+def ready(
+    operation: str, service: Service, monkeypatch: pytest.MonkeyPatch, work: Path
+) -> list[str]:
+    """Arrange an `operation` that succeeds with exactly its documented variables.
+
+    Calls recorded during setup are cleared, so any later one is the operation's.
+
+    Returns:
+        The CLI arguments; relative outputs land in `work`, the new directory.
+    """
+    monkeypatch.chdir(work)
+    run_id = "100"
+    match operation:
+        case "seal":
+            checkout(work)
+            uploaded(service, monkeypatch)
+        case "prepare":
+            monkeypatch.setenv("GITHUB_OUTPUT", "step-output")
+        case "confirm":
+            service.published()
+        case "release" | "pages":
+            service.receipted()
+            service.released()
+            run_id = "200"
+    for key in SETTINGS:
+        if key not in OPERATION_SETTINGS[operation]:
+            monkeypatch.delenv(key, raising=False)
+    service.calls.clear()
+    return [operation, "--run-id", run_id, "--output", "result"]
+
+
+def assert_refused(
+    field: str,
+    value: str | None,
+    arguments: list[str],
+    service: Service,
+    monkeypatch: pytest.MonkeyPatch,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Assert that one bad variable is named before any request or file."""
+    if value is None:
+        monkeypatch.delenv(field)
+    else:
+        monkeypatch.setenv(field, value)
+    before = sorted(work.rglob("*"))
+    capsys.readouterr()
+
+    assert invoke(monkeypatch, *arguments) == 1, (field, value)
+
+    error = capsys.readouterr().err
+    assert error.startswith(f"delivery rejected: {field} "), error
+    assert len(error.splitlines()) == 1, error
+    assert TOKEN not in error
+    assert value is None or value == "" or value not in error
+    assert service.calls == []
+    assert sorted(work.rglob("*")) == before
+
+
+@pytest.mark.parametrize("operation", OPERATION_SETTINGS)
+def test_cli_runs_each_operation_with_exactly_its_environment(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+
+    assert invoke(monkeypatch, *arguments) == 0
+    assert service.calls
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["absent", "empty"])
+@pytest.mark.parametrize(("operation", "field"), FIELDS)
+def test_cli_refuses_a_missing_or_empty_variable_before_any_work(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    field: str,
+    value: str | None,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+
+    assert_refused(field, value, arguments, service, monkeypatch, tmp_path, capsys)
+
+
+@pytest.mark.parametrize(("operation", "field"), NUMERIC_FIELDS)
+def test_cli_refuses_a_malformed_number_before_any_work(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    field: str,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+
+    for value in (*BAD_NUMBERS, "9" * 5000):
+        assert_refused(field, value, arguments, service, monkeypatch, tmp_path, capsys)
+
+
+@pytest.mark.parametrize(
+    ("operation", "field", "value"),
+    [
+        ("seal", "GITHUB_SHA", "A" * 40),
+        ("confirm", "GITHUB_SHA", "c" * 39),
+        ("seal", "DIST_ARTIFACT_DIGEST", "sha256:" + "c" * 64),
+        ("seal", "SITE_ARTIFACT_DIGEST", "c" * 63),
+        ("pages", "GITHUB_REPOSITORY", "justaname"),
+        ("release", "GITHUB_REPOSITORY", "acme/tool/extra"),
+        ("prepare", "GITHUB_REPOSITORY", "acme /tool"),
+        ("pages", "GH_TOKEN", "two words"),
+        ("release", "GH_TOKEN", "inert\nsecond-line"),
+        ("prepare", "GITHUB_OUTPUT", "a-directory"),
+        ("prepare", "GITHUB_OUTPUT", "missing-parent/output"),
+    ],
+)
+def test_cli_refuses_a_malformed_value_before_any_work(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    field: str,
+    value: str,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+    (tmp_path / "a-directory").mkdir()
+
+    assert_refused(field, value, arguments, service, monkeypatch, tmp_path, capsys)
+
+
+@pytest.mark.parametrize(
+    ("operation", "field", "reason"),
+    [
+        ("prepare", "PRODUCER_ATTEMPT", "triggering producer attempt mismatch"),
+        ("confirm", "PRODUCER_ATTEMPT", "triggering producer attempt mismatch"),
+        ("release", "PUBLISHER_ATTEMPT", "triggering publisher attempt mismatch"),
+    ],
+)
+def test_cli_still_refuses_a_well_formed_attempt_that_does_not_match(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    field: str,
+    reason: str,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+    monkeypatch.setenv(field, "2")
+    capsys.readouterr()
+
+    assert invoke(monkeypatch, *arguments) == 1
+    assert capsys.readouterr().err == f"delivery rejected: {reason}\n"
+    assert not (tmp_path / "result").exists()
+
+
+@pytest.mark.parametrize("operation", ["smoke", "verify-pages"])
+def test_cli_local_operations_need_no_github_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    for key in SETTINGS:
+        monkeypatch.delenv(key, raising=False)
+    ran: list[object] = []
+    monkeypatch.setattr(cli, "smoke", ran.append)
+    monkeypatch.setattr(cli, "verify_pages_tar", lambda *paths: ran.append(paths))
+
+    assert invoke(monkeypatch, operation, "--archive", str(tmp_path / "a.tar")) == 0
+    assert ran
+
+
+def test_real_module_names_a_missing_variable_without_a_traceback(
+    tmp_path: Path,
+) -> None:
+    # No `curl` can be found, so a gap in validation can't reach the network.
+    environment = {
+        "PATH": str(tmp_path / "no-tools"),
+        "PYTHONPATH": str(ROOT),
+        "GH_TOKEN": TOKEN,
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_REPOSITORY_ID": "1",
+        "PRODUCER_ATTEMPT": "1",
+    }
+    command = ["-m", "scripts.delivery", "prepare", "--run-id", "100"]
+
+    result = subprocess.run(
+        [sys.executable, *command, "--output", "upload"],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr == "delivery rejected: GITHUB_OUTPUT is not set\n"
+    assert result.stdout == ""
+    assert not list(tmp_path.iterdir())
 
 
 def test_file_hashes_reject_repacked_tampering_with_valid_archive_digest(

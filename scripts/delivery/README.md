@@ -88,6 +88,14 @@ release or deployment operations locally against the production repository.
    `publisher_run_id` and invokes precisely the same checks. Non-main dispatch
    refs cannot enter the privileged job.
 
+Before its first request, directory or file, each GitHub-facing operation checks
+the variables it reads (`REQUIRED` in `__main__.py`). `seal`, `prepare`,
+`confirm`, `release` and `pages` need the token, the `owner/name` repository and
+its numeric ID; the first four also need their own attempt, commit, artifact or
+`GITHUB_OUTPUT` values. A missing, empty or malformed one exits 1 as
+`delivery rejected: <NAME> ...` without printing the value. `smoke`, `notes` and
+`verify-pages` need none.
+
 ## Fail-Closed Reruns And Retention
 
 GitHub artifacts are run-scoped, not attempt-scoped. Attempt-qualified names,
