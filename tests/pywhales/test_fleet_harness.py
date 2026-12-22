@@ -1582,6 +1582,33 @@ def lasting(declaration: RunnableManifest, seconds: float) -> RunnableManifest:
     return RunnableManifest.model_validate_json(json.dumps(raw))
 
 
+@pytest.mark.parametrize(
+    ("arrival", "local", "phase", "duration"),
+    [
+        (0.1, 1e8, {"recovery_seconds": 0.1}, 4e8),
+        (70000000.1, 3e8, {"readiness_seconds": 0.3}, 1e9),
+        # Cut at the deadline, which the remaining time added to the clock misses.
+        (40000000.3, 1e9, {}, 200000000.1),
+    ],
+)
+def test_scheduled_run_at_a_large_offset_passes_its_own_checks(
+    arrival: float, local: float, phase: dict[str, object], duration: float
+) -> None:
+    # Given times whose float spacing exceeds the tolerance of an import.
+    step = at(arrival, local, "fault", fault="synthetic-fault-not-authority", **phase)
+
+    report = run(
+        lasting(duration_manifest(), duration), overlap_plan(step, timeout=duration)
+    )
+
+    # Then every sample starts and ends exactly at a clock reading of its receipt.
+    (receipt,) = schedule(report).receipts
+    ends = {sample.ended_at_seconds for sample in report.samples}
+    assert max(ends) == receipt.terminal_seconds == report.load_elapsed_seconds
+    assert {sample.started_at_seconds for sample in report.samples} <= ends | {arrival}
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
 def test_operation_cut_at_its_deadline_times_out_exactly_there() -> None:
     # Given a removal from 1.1 seconds, cut by a deadline that rounding just misses.
     assert 1.1 + (5.2 - 1.1) < 5.2

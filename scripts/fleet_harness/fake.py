@@ -190,7 +190,11 @@ class FakeDriver:
         return None
 
     def finish(self, operation: Operation) -> tuple[Observation, ...]:
-        """Settle a drained operation: commit a removal in time, then record samples."""
+        """Settle a drained operation: commit a removal in time, then record samples.
+
+        Samples start and end at clock readings. Deriving one from a duration would
+        round at the scale of the clock and contradict the receipt far from zero.
+        """
         step, launch, end = operation.step, operation.launch, operation.end
         outcome = operation.outcome
         if step.action == "remove" and outcome == "succeeded" and end < launch.deadline:
@@ -200,23 +204,17 @@ class FakeDriver:
                 outcome = "failed"
         if end >= launch.deadline:
             outcome = "timed_out"
-        start, queue_end = launch.arrival, operation.admitted
+        arrival, admitted = launch.arrival, operation.admitted
+        local_end = operation.phases[0][1]
+        ready_end = local_end if operation.ready is None else operation.phases[1][1]
         values: list[Value] = [
-            ("queue_wait", launch.queue, start, queue_end),
-            ("selected_cli", operation.local, queue_end, queue_end + operation.local),
-            (
-                "readiness",
-                operation.ready,
-                start,
-                queue_end + operation.local
-                if operation.ready is None
-                else start + operation.ready,
-            ),
+            ("queue_wait", launch.queue, arrival, admitted),
+            ("selected_cli", operation.local, admitted, local_end),
+            ("readiness", operation.ready, arrival, ready_end),
         ]
         if step.action == "fault":
-            values.append(
-                ("recovery", operation.recovery, end - (operation.recovery or 0.0), end)
-            )
+            recovering = end if operation.recovery is None else admitted
+            values.append(("recovery", operation.recovery, recovering, end))
         return observations(step, launch, outcome, values)
 
     def lapse(
