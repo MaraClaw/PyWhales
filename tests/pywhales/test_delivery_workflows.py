@@ -4,6 +4,7 @@ All distribution archives and site files are synthetic. No test publishes,
 dispatches, deploys, runs Docker or contacts a production service.
 """
 
+import ast
 import base64
 import contextlib
 import io
@@ -698,6 +699,49 @@ def test_native_arm64_smoke_job_is_required_and_runs_the_modern_suite() -> None:
     assert {"build-linux-test-modern", "build-linux-test-modern-arm64"} <= jobs[
         "delivery-eligible"
     ].needs
+
+
+PIPE_MODULE = "tests/pywhales/test_telemetry_stop_runtime.py"
+PIPE_CASES = (
+    "test_a_paused_stand_in_delivers_exact_bytes_up_to_eof",
+    "test_real_deadline_projects_the_same_reason_across_execution_families",
+    "test_cancellation_stops_a_silent_stand_in",
+    "test_a_blocked_upload_is_stopped",
+    "test_a_missed_stop_fails_the_deadline_case_through_its_rescue",
+)
+
+
+def test_windows_job_runs_the_real_pipe_cases_beside_its_other_checks() -> None:
+    jobs = workflow_jobs()
+    job = jobs["build-windows"]
+    steps = [" ".join(s.split()) for s in re.split(r"(?m)^      - ", job.text)[1:]]
+    cases = " ".join(f"{PIPE_MODULE}::{case}" for case in PIPE_CASES)
+
+    assert job.names == {"build-windows"}
+    assert job.runs_on == "windows-latest"
+    assert job.keys == {"runs-on", "steps"}
+    assert job.ident in jobs["delivery-eligible"].needs
+    assert "name: Install locked dependencies run: uv sync --locked" in steps
+    # Whole steps, so a condition, a filter or an ignored failure can't slip in.
+    assert steps[-3:] == [
+        "name: Test capped pipe capture run: uv run --locked pytest -q "
+        f"{PIPE_MODULE}::test_client_capture_cap_records_one_response_stop",
+        "name: Test pipe pauses and shutdown run: >- "
+        f"uv run --locked pytest -vv -ra {cases}",
+        "name: Run single test run: | uv run --locked pytest -vv --no-runtime-skip "
+        "tests/pywhales/components/test_volume.py::test_simple_volume",
+    ]
+
+
+def test_windows_pipe_cases_have_no_way_to_skip() -> None:
+    module = ast.parse((ROOT / PIPE_MODULE).read_text(encoding="utf-8"))
+    names = {node.id for node in ast.walk(module) if isinstance(node, ast.Name)}
+    names |= {n.attr for n in ast.walk(module) if isinstance(n, ast.Attribute)}
+
+    assert set(PIPE_CASES) <= {
+        node.name for node in module.body if isinstance(node, ast.FunctionDef)
+    }
+    assert names.isdisjoint({"skip", "skipif", "importorskip", "xfail", "pytestmark"})
 
 
 def test_release_notes_job_is_a_dedicated_required_check() -> None:
