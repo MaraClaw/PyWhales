@@ -5,10 +5,13 @@ dispatches, deploys, runs Docker or contacts a production service.
 """
 
 import base64
+import contextlib
 import io
 import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -4120,3 +4123,242 @@ def test_release_requests_send_unicode_notes_as_ascii_json_bytes(
     assert fake.current == Release(
         id=1, tag_name="v0.6.1", draft=False, prerelease=False, body=JSON_NOTES
     )
+
+
+SCRIPTS = ROOT / "scripts"
+PROBE = "docker version --format {{.Server.Version}}"
+INSTALL = "download-docker-plugins.sh"
+ANSWER = "echo 29.9.3"
+REFUSE = "echo 'Cannot connect to the Docker daemon' >&2; exit 1"
+# Ignores TERM, so only `timeout --kill-after` or the harness cutoff ends it.
+HANG = 'echo $$ >> "$HUNG"; trap "" TERM; exec /bin/sleep 60'
+PROVISION_CUTOFF = 20
+CI_LIMITS = {
+    "add-local-docker-registry.sh": (
+        "daemon_wait_seconds",
+        "probe_seconds",
+        "kill_after_seconds",
+        "retry_pause_seconds",
+    ),
+    "ci-setup.sh": (),
+}
+
+
+def answers_after(probes: int, until_then: str) -> str:
+    """Return `docker version` stub code that answers once `probes` probes failed."""
+    return (
+        f"(( $(grep -c '^docker version' \"$CALLS\") > {probes} )) && "
+        f"{{ {ANSWER}; exit 0; }}\n{until_then}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Provisioning:
+    """Outcome of one sandboxed `ci-setup.sh` run."""
+
+    code: int
+    errors: tuple[str, ...]
+    calls: tuple[str, ...]
+    daemon_json: str | None
+    unshortened: tuple[str, ...]
+
+
+def provision(
+    root: Path,
+    *,
+    version: str = ANSWER,
+    info: str = "true",
+    restart: str = "true",
+    **shortened: int,
+) -> Provisioning:
+    """Run copies of the CI provisioning scripts against inert commands.
+
+    The copies keep `daemon.json` under `root`, and the `sudo` stub only runs
+    `tee` there or the `service` stub, so the host is never touched.
+
+    Args:
+        root: Empty directory for the copies, the stubs and their records.
+        version: Shell code the `docker version` stub runs after recording.
+        info: Shell code the `docker info` stub runs after recording.
+        restart: Shell code the `service` stub runs after recording.
+        shortened: Values that replace the same-named limits in the copies.
+
+    Returns:
+        The exit code, stderr lines, recorded commands in order, the written
+        `daemon.json` and the requested limits a script doesn't declare.
+
+    Raises:
+        subprocess.TimeoutExpired: If the run outlives the cutoff; its
+            processes are killed first.
+    """
+    copy, stubs = root / "scripts", root / "bin"
+    copy.mkdir()
+    stubs.mkdir()
+    daemon_json, calls, hung = root / "daemon.json", root / "calls", root / "hung"
+    calls.touch()
+    record = f"CALLS={shlex.quote(str(calls))}\nHUNG={shlex.quote(str(hung))}\n"
+
+    def executable(path: Path, body: str) -> None:
+        path.write_text(f"#!/usr/bin/env bash\n{record}{body}\n")
+        path.chmod(0o755)
+
+    executable(
+        stubs / "sudo",
+        'case "$1" in\n'
+        f'tee) [[ "$2" == {shlex.quote(str(root))}/* ]] || exit 97; exec tee "$2" ;;\n'
+        f'service) shift; exec {shlex.quote(str(stubs / "service"))} "$@" ;;\n'
+        "*) exit 97 ;;\n"
+        "esac",
+    )
+    executable(stubs / "service", f'echo "service $*" >> "$CALLS"\n{restart}')
+    executable(
+        stubs / "docker",
+        'echo "docker $*" >> "$CALLS"\n'
+        f'case "$1" in\nversion) {version} ;;\ninfo) {info} ;;\n*) exit 64 ;;\nesac',
+    )
+    executable(stubs / "sleep", 'echo "sleep $*" >> "$CALLS"\nexec /bin/sleep "$@"')
+    executable(copy / INSTALL, f'echo {INSTALL} >> "$CALLS"')
+
+    unshortened: list[str] = []
+    for script, names in CI_LIMITS.items():
+        text = (SCRIPTS / script).read_text()
+        text = text.replace("/etc/docker/daemon.json", shlex.quote(str(daemon_json)))
+        assert "/etc/" not in text
+        for limit in shortened.keys() & set(names):
+            text, found = re.subn(
+                rf"(?m)^{limit}=\d+$", f"{limit}={shortened[limit]}", text
+            )
+            if found != 1:
+                unshortened.append(f"{script}:{limit}")
+        (copy / script).write_text(text)
+        (copy / script).chmod(0o755)
+
+    process = subprocess.Popen(
+        [str(copy / "ci-setup.sh")],
+        cwd=root,
+        env={"PATH": f"{stubs}:/usr/bin:/bin", "LC_ALL": "C"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        # Returns only once every process holding the pipes exited, so a hung
+        # stub that outlives its limit trips the cutoff too.
+        _, errors = process.communicate(timeout=PROVISION_CUTOFF)
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            # `timeout` moves its command into another process group.
+            for pid in hung.read_text().split() if hung.exists() else ():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), signal.SIGKILL)
+            process.communicate()
+    return Provisioning(
+        code=process.returncode,
+        errors=tuple(errors.splitlines()),
+        calls=tuple(calls.read_text().splitlines()),
+        daemon_json=daemon_json.read_text() if daemon_json.exists() else None,
+        unshortened=tuple(unshortened),
+    )
+
+
+def test_ci_setup_continues_on_the_first_daemon_answer(tmp_path: Path) -> None:
+    run = provision(tmp_path)
+
+    assert run.code == 0, run.errors
+    assert run.calls == ("service docker restart", PROBE, INSTALL, "docker info")
+    assert run.daemon_json == '{"insecure-registries" : [ "localhost:5000" ]}\n'
+
+
+def test_ci_setup_pauses_between_failed_probes_until_the_daemon_answers(
+    tmp_path: Path,
+) -> None:
+    run = provision(
+        tmp_path,
+        version=answers_after(2, REFUSE),
+        daemon_wait_seconds=30,
+        retry_pause_seconds=1,
+    )
+
+    assert run.code == 0, run.errors
+    assert run.calls == (
+        "service docker restart",
+        PROBE,
+        "sleep 1",
+        PROBE,
+        "sleep 1",
+        PROBE,
+        INSTALL,
+        "docker info",
+    )
+    assert not run.unshortened
+
+
+def test_ci_setup_kills_a_probe_that_ignores_term_and_probes_again(
+    tmp_path: Path,
+) -> None:
+    run = provision(
+        tmp_path,
+        version=answers_after(1, HANG),
+        daemon_wait_seconds=30,
+        probe_seconds=2,
+        kill_after_seconds=1,
+        retry_pause_seconds=1,
+    )
+
+    assert run.code == 0, run.errors
+    assert run.calls == (
+        "service docker restart",
+        PROBE,
+        "sleep 1",
+        PROBE,
+        INSTALL,
+        "docker info",
+    )
+    assert not run.unshortened
+
+
+def test_ci_setup_stops_before_the_installer_when_the_daemon_never_answers(
+    tmp_path: Path,
+) -> None:
+    run = provision(
+        tmp_path, version=REFUSE, daemon_wait_seconds=4, retry_pause_seconds=1
+    )
+
+    assert run.code != 0
+    assert "error: Docker daemon did not answer within 4s of its restart" in run.errors
+    restart, *attempts = run.calls
+    assert restart == "service docker restart"
+    # Spaced a second apart rather than spinning. `SECONDS` counts whole seconds,
+    # so one pause can cross two of them and leave no time for another probe.
+    assert 1 <= attempts.count(PROBE) <= 5
+    assert attempts == ([PROBE, "sleep 1"] * len(attempts))[: len(attempts)]
+    assert not run.unshortened
+
+
+def test_ci_setup_shortens_a_hung_probe_to_what_is_left_of_the_wait(
+    tmp_path: Path,
+) -> None:
+    run = provision(
+        tmp_path,
+        version=HANG,
+        daemon_wait_seconds=3,
+        probe_seconds=100,
+        kill_after_seconds=1,
+    )
+
+    assert run.code != 0
+    assert "error: Docker daemon did not answer within 3s of its restart" in run.errors
+    assert run.calls == ("service docker restart", PROBE)
+    assert not run.unshortened
+
+
+def test_ci_setup_stops_when_the_daemon_restart_fails(tmp_path: Path) -> None:
+    run = provision(tmp_path, restart="exit 3")
+
+    assert run.code != 0
+    assert "error: Docker daemon restart failed" in run.errors
+    assert run.calls == ("service docker restart",)

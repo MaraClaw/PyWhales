@@ -42,6 +42,12 @@ what lives here.
   status. The file is removed on success, failure, HUP, INT and TERM (the signals exit 129, 130, 143); a signal sent only
   to the script takes effect after `curl` or the installer returns. `python-package.yml` doesn't call it: it installs uv
   with the pinned `setup-uv` action.
+- `add-local-docker-registry.sh` restarts Docker, then polls `docker version --format '{{.Server.Version}}'` (it fails while
+  only the client answers) until the first success. Each probe gets 10 s or what is left of the 60 s wait, with KILL 5 s
+  after TERM and 1 s between failed probes. A failed restart or an exhausted wait (about 65 s at worst) exits 1, so
+  `ci-setup.sh` stops before `download-docker-plugins.sh`.
+  The script and its tests need a `timeout` that supports `--kill-after` (GNU coreutils on the runners). Keep the
+  limits as bare `name=seconds` assignments: `tests/pywhales/test_delivery_workflows.py` rewrites them in copies.
 
 ## Benchmark
 

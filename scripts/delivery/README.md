@@ -224,8 +224,10 @@ uv run --locked python -m scripts.delivery --help
 
 The tests drive the real helper decisions and CLI against stubbed REST,
 artifact-download, PyPI and release boundaries. They do not pin YAML prose or
-publish production packages. The parent CI still owns full SDK integration,
-documentation, package builds, and destructive disposable-daemon coverage.
+publish production packages. The same module runs copies of the CI provisioning
+scripts against stubbed `sudo`, `service`, `docker` and plugin installer. The
+parent CI still owns full SDK integration, documentation, package builds, and
+destructive disposable-daemon coverage.
 
 ## API Contracts
 
