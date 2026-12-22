@@ -10,7 +10,7 @@ what lives here.
 | Path | Role |
 | --- | --- |
 | `ci-setup.sh`, `add-local-docker-registry.sh`, `download-docker-plugins.sh`, `docker-plugin-checksums.txt` | CI provisioning and plugin pins |
-| `install-uv.sh` | Pipes the remote uv installer into `sh` |
+| `install-uv.sh` | Downloads the uv installer to a private file, then runs it once with `sh` |
 | `benchmark_docker_overhead.py` | Simulated wrapper-overhead profiler |
 | `fleet_contract/` | Contract editing map in `fleet_contract/AGENTS.md`; commands and semantics in its `README.md` |
 | `fleet_harness/` | Simulation, transport decisions, and CLI contracts in `fleet_harness/AGENTS.md` |
@@ -37,6 +37,11 @@ what lives here.
   Rollback restores copies, not the original inodes, and isn't crash safety or an atomic two-file swap: SIGKILL or power
   loss can leave a mixed pair plus `.download.*` or `.backup.*`, a concurrent reader can see one new and one old plugin,
   and concurrent runs aren't locked.
+- `install-uv.sh` downloads `https://astral.sh/uv/install.sh` with `curl` (10 s to connect, 60 s in total) into a
+  `mktemp` file and runs it with `sh` only if `curl` succeeded and the file isn't empty, returning the installer's
+  status. The file is removed on success, failure, HUP, INT and TERM (the signals exit 129, 130, 143); a signal sent only
+  to the script takes effect after `curl` or the installer returns. `python-package.yml` doesn't call it: it installs uv
+  with the pinned `setup-uv` action.
 
 ## Benchmark
 

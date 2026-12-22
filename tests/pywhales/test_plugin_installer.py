@@ -1,11 +1,13 @@
-"""Plugin-installer shell regressions using local assets and a fake downloader.
+"""Shell regressions for the CI plugin installer and the uv bootstrap.
 
-Tests run Bash in a temporary sandbox, not Docker or real network downloads.
-Installed plugin files are inert fixture bytes rather than executable plugins.
+Tests run copies of the scripts in a temporary sandbox with fake downloaders, not
+Docker or real network downloads. Installed plugin files and the downloaded uv
+installer are inert fixtures.
 """
 
 import contextlib
 import hashlib
+import itertools
 import os
 import shlex
 import shutil
@@ -43,6 +45,11 @@ WGET_LIMITS: Final = [
     "--tries=3",
     "--waitretry=5",
 ]
+UV_URL: Final = "https://astral.sh/uv/install.sh"
+INERT_INSTALLER: Final = """\
+printf 'ran\\n' >> "$FIXTURE_ROOT/executed"
+exit "${INSTALLER_STATUS:-0}"
+"""
 PRIOR_STATES: Final = [
     "both",
     "compose-only",
@@ -944,3 +951,130 @@ def test_well_formed_incorrect_pin_rejects_downloaded_bytes(
     assert result.returncode != 0
     assert "FAILED" in result.stdout + result.stderr
     assert sandbox.contents() == EXISTING
+
+
+def _copy_uv_bootstrap(sandbox: InstallerSandbox, response: str) -> Path:
+    """Copy the uv bootstrap and give it a fake ``curl`` that delivers ``response``.
+
+    The fake writes to ``--output``, or to stdout without one, then signals the
+    installer with ``CURL_SIGNAL`` if set and exits with ``CURL_STATUS``.
+
+    Returns:
+        The copied script, with the permissions of the shipped one.
+    """
+    script = Path(shutil.copy(SCRIPTS / "install-uv.sh", sandbox.root / "scripts"))
+    (sandbox.root / "tmp").mkdir()
+    (sandbox.root / "response").write_text(response)
+    transport = sandbox.root / "bin" / "curl"
+    transport.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+(IFS=$'\\t'; printf '%s\\n' "$*" >> "$FIXTURE_ROOT/curl-arguments")
+output=/dev/stdout
+while (($#)); do
+    if [[ $1 == -o || $1 == --output ]]; then
+        output=$2
+        shift
+    fi
+    shift
+done
+cat "$FIXTURE_ROOT/response" >> "$output"
+if [[ -n "${CURL_SIGNAL-}" ]]; then
+    kill -"$CURL_SIGNAL" "$INSTALLER_PID"
+fi
+exit "${CURL_STATUS:-0}"
+"""
+    )
+    transport.chmod(0o755)
+    return script
+
+
+def _bootstrap(
+    sandbox: InstallerSandbox,
+    command: Sequence[str],
+    overrides: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run the copied uv bootstrap with the fake ``curl`` and a private ``TMPDIR``."""
+    environment = {
+        **os.environ,
+        "HOME": str(sandbox.root / "home"),
+        "TMPDIR": str(sandbox.root / "tmp"),
+        "PATH": f"{sandbox.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        "FIXTURE_ROOT": str(sandbox.root),
+        **(overrides or {}),
+    }
+    return sandbox.launch(command, environment)
+
+
+def _installer_runs(sandbox: InstallerSandbox) -> int:
+    """Count how often the downloaded fixture installer ran."""
+    log = sandbox.root / "executed"
+    return len(log.read_text().splitlines()) if log.exists() else 0
+
+
+@pytest.mark.parametrize("interpreter", [[], ["sh"]], ids=["executed", "sh"])
+def test_uv_installer_runs_once_after_a_complete_download(
+    sandbox: InstallerSandbox, interpreter: list[str]
+) -> None:
+    script = _copy_uv_bootstrap(sandbox, INERT_INSTALLER)
+
+    result = _bootstrap(sandbox, [*interpreter, str(script)])
+
+    assert result.returncode == 0, result.stderr
+    assert _installer_runs(sandbox) == 1
+    assert list((sandbox.root / "tmp").iterdir()) == []
+    (call,) = (sandbox.root / "curl-arguments").read_text().splitlines()
+    arguments = call.split("\t")
+    values = dict(itertools.pairwise(arguments))
+    assert values["--connect-timeout"] == "10"
+    assert values["--max-time"] == "60"
+    assert "--fail" in arguments
+    assert UV_URL in arguments
+
+
+@pytest.mark.parametrize(
+    ("response", "curl_status", "status"),
+    [("", 0, 1), ("", 7, 7), (INERT_INSTALLER, 18, 18)],
+    ids=["empty", "unreachable", "cut-off"],
+)
+def test_incomplete_uv_download_runs_nothing(
+    sandbox: InstallerSandbox, response: str, curl_status: int, status: int
+) -> None:
+    script = _copy_uv_bootstrap(sandbox, response)
+
+    result = _bootstrap(sandbox, ["sh", str(script)], {"CURL_STATUS": str(curl_status)})
+
+    assert result.returncode == status
+    assert _installer_runs(sandbox) == 0
+    assert list((sandbox.root / "tmp").iterdir()) == []
+
+
+def test_uv_installer_failure_status_is_returned(sandbox: InstallerSandbox) -> None:
+    script = _copy_uv_bootstrap(sandbox, INERT_INSTALLER)
+
+    result = _bootstrap(sandbox, ["sh", str(script)], {"INSTALLER_STATUS": "7"})
+
+    assert result.returncode == 7
+    assert _installer_runs(sandbox) == 1
+    assert list((sandbox.root / "tmp").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("signal_name", "status"),
+    [("HUP", 129), ("INT", 130), ("TERM", 143)],
+    ids=["hup", "int", "term"],
+)
+def test_interrupted_uv_download_runs_nothing(
+    sandbox: InstallerSandbox, signal_name: str, status: int
+) -> None:
+    script = _copy_uv_bootstrap(sandbox, INERT_INSTALLER)
+
+    result = _bootstrap(
+        sandbox,
+        _announcing_pid(["sh", str(script)]),
+        {"CURL_SIGNAL": signal_name},
+    )
+
+    assert result.returncode == status
+    assert _installer_runs(sandbox) == 0
+    assert list((sandbox.root / "tmp").iterdir()) == []
