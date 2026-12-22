@@ -113,8 +113,9 @@ Filenames in this section are relative to `pywhales/`.
   `172.31.155.129` and force-leaves during teardown.
 - Integration tests include daemon-wide pruning in `pywhales/components/test_system.py` and builder-cache pruning in the Buildx suite.
   Pydantic 2 deprecation warnings are errors; component-specific collection and shared-state hazards are in the linked selection guide.
-- Documentation `pywhales/conftest.py::daemon` mocks `docs.docs_utils.docker` (named resources, context cleanup, inventory/name helpers)
-  and makes `subprocess.run` raise `AssertionError`. `pywhales/test_docs_live.py` exercises that mock, not a live daemon.
+- Documentation `pywhales/conftest.py::daemon` mocks `docs.docs_utils.docker` and `DockerClient` (named resources, inventory/name
+  helpers) and makes `subprocess.run` raise `AssertionError`; `docker_cli` runs a real client over `FakeDockerCLI`. Neither uses a
+  live daemon. Bounded live launches bypass `subprocess.run`, so any other fake also needs the `launches` fixture.
 
 ## JSON fixture rules
 

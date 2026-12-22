@@ -8,14 +8,18 @@ import runpy
 import sys
 from pathlib import Path
 from shutil import copytree
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import MagicMock
 
 import pytest
 from pytest_mock import MockerFixture
 
 from docs import autogen, docs_utils
+from pywhales.exceptions import DockerTimeout
 from pywhales.utils import PROJECT_ROOT
+
+if TYPE_CHECKING:
+    from tests.pywhales.conftest import FakeDockerCLI, Launches
 
 EXAMPLES: Final = (
     "plugins",
@@ -31,12 +35,13 @@ EXAMPLES: Final = (
 
 
 @pytest.fixture
-def docs_root(tmp_path: Path, mocker: MockerFixture) -> Path:
+def docs_root(tmp_path: Path, mocker: MockerFixture, launches: Launches) -> Path:
     """Copy templates into a temporary project and reject external operations.
 
     Args:
         tmp_path: Per-test project root owned by pytest.
         mocker: Redirects generator paths and disables real Docker/subprocess use.
+        launches: Routes bounded launches to the rejecting subprocess replacement.
 
     Returns:
         The root containing the copied docs/template tree.
@@ -395,6 +400,20 @@ def test_generation_preserves_previous_tree_when_live_provider_fails(
     assert snapshot_tree(docs_root / "docs") == previous
     first_provider.assert_called_once_with()
     later_provider.assert_not_called()
+
+
+def test_generation_preserves_previous_tree_when_live_command_stalls(
+    docs_root: Path, docker_cli: FakeDockerCLI
+) -> None:
+    autogen.mkdoc_autogen()
+    (docs_root / "docs/generated_sources/retired.bin").write_bytes(b"\x00\xff")
+    previous = snapshot_tree(docs_root / "docs")
+    docker_cli.stalled = {"buildx ls"}
+
+    with pytest.raises(DockerTimeout):
+        autogen.mkdoc_autogen(live_examples=True)
+
+    assert snapshot_tree(docs_root / "docs") == previous
 
 
 @pytest.mark.parametrize("published", [False, True])

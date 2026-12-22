@@ -5,19 +5,25 @@ tests exercise live-provider code without a real Docker daemon.
 """
 
 from collections.abc import Callable
-from typing import Final
+from pathlib import Path
+from typing import TYPE_CHECKING, Final
 from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
 from pytest_mock import MockerFixture
 
-from docs import docs_utils
+from docs import autogen, docs_utils
 from pywhales.components.system.models import SystemInfo
-from pywhales.exceptions import DockerException
+from pywhales.exceptions import DockerException, DockerTimeout
+from pywhales.utils import PROJECT_ROOT
+
+if TYPE_CHECKING:
+    from tests.pywhales.conftest import FakeDockerCLI
 
 DEMOS: Final[dict[str, Callable[[], str]]] = {
     "networks": docs_utils.generate_code_demo_networks,
+    "configs": docs_utils.generate_code_demo_configs,
     "services": docs_utils.generate_code_demo_services,
     "volumes": docs_utils.generate_code_demo_volumes,
     "builders": docs_utils.generate_code_demo_builders,
@@ -151,3 +157,89 @@ def test_live_volume_demo_formats_useful_values_when_requested(
     assert output.startswith(
         "In [4]: super_print(volume.name)\ntype = <class 'str'>, value = volume-name\n"
     )
+
+
+def test_live_demo_keeps_the_first_timeout_when_a_release_also_stalls(
+    docker_cli: FakeDockerCLI,
+) -> None:
+    docker_cli.stalled = {"network inspect", "container rm"}
+
+    with pytest.raises(DockerTimeout) as raised:
+        docs_utils.generate_code_demo_networks()
+
+    assert raised.value.docker_command[3:5] == ["network", "inspect"]
+    assert any("DockerTimeout" in note for note in raised.value.__notes__)
+    assert [
+        command.split()[:2]
+        for command in docker_cli.commands()
+        if command.startswith(("container rm", "network remove", "image rm"))
+    ] == [["container", "rm"], ["network", "remove"], ["image", "rm"]]
+
+
+def test_live_demo_keeps_the_rendering_error_when_a_release_fails(
+    daemon: MagicMock, mocker: MockerFixture
+) -> None:
+    mocker.patch.object(docs_utils, "write_code", side_effect=LookupError("rendering"))
+    daemon.example_container.remove.side_effect = DockerException(["docker", "rm"], 1)
+
+    with pytest.raises(LookupError, match="rendering") as raised:
+        docs_utils.generate_code_demo_containers()
+
+    assert "DockerException" in raised.value.__notes__[0]
+    daemon.image.remove.assert_called_once()
+
+
+def test_live_demo_reports_a_release_failure_after_releasing_the_rest(
+    daemon: MagicMock,
+) -> None:
+    failure = DockerException(["docker", "rm"], 1)
+    daemon.example_container.remove.side_effect = failure
+
+    with pytest.raises(DockerException) as raised:
+        docs_utils.generate_code_demo_containers()
+
+    assert raised.value is failure
+    daemon.image.remove.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("demo", "prerequisites"),
+    [
+        ("networks", ["image.pull", "image.remove"]),
+        ("images", ["image.pull", "image.remove"]),
+        ("containers", ["image.pull", "image.remove"]),
+        ("configs", ["swarm.init", "swarm.leave"]),
+        ("services", ["swarm.init", "image.pull", "image.remove", "swarm.leave"]),
+    ],
+)
+def test_direct_live_demo_owns_its_prerequisites_on_every_call(
+    demo: str, prerequisites: list[str], daemon: MagicMock
+) -> None:
+    DEMOS[demo]()
+    DEMOS[demo]()
+
+    recorded = ("image.pull", "image.remove", "swarm.init", "swarm.leave")
+    assert [
+        call[0] for call in daemon.mock_calls if call[0] in recorded
+    ] == prerequisites * 2
+
+
+def test_live_run_keeps_releasing_when_a_shared_release_fails(
+    daemon: MagicMock, tmp_path: Path
+) -> None:
+    autogen.md_generate(autogen.pages, PROJECT_ROOT / "docs" / "template", tmp_path)
+    failure = DockerException(["docker", "image", "rm"], 1)
+
+    def remove(name: str, **kwargs: object) -> None:
+        if name == "ubuntu":
+            raise failure
+
+    daemon.image.remove.side_effect = remove
+
+    with pytest.raises(DockerException) as raised:
+        docs_utils.add_all_code_examples(tmp_path, live_examples=True)
+
+    assert raised.value is failure
+    daemon.service.create.assert_called_once()
+    daemon.swarm.leave.assert_called_once_with(force=True)
+    assert daemon.mock_calls[-1][0] == "swarm.leave"

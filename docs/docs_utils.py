@@ -5,19 +5,26 @@ providers requires the CLI and daemon; builders also require Buildx, and Swarm
 examples need manager access or permission to initialize an inactive daemon.
 Providers can create and remove resources or install a plugin. Use a disposable
 daemon; cleanup preserves borrowed state rather than restoring arbitrary changes.
+Every live CLI launch is limited to LIVE_COMMAND_TIMEOUT seconds, which doesn't
+cancel work the daemon has already accepted.
 """
 
 import tempfile
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import replace
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Final, Protocol, override
 from uuid import uuid4
 
-from pywhales import Builder, Container, Image, Volume, docker
+from pywhales import Builder, Container, DockerClient, Image, Volume, docker
 from pywhales.exceptions import NoSuchImage
 from pywhales.utils import run
 
+# Seconds each live CLI launch may take, a pull or plugin install included.
+LIVE_COMMAND_TIMEOUT: Final = 300.0
 _EXAMPLE_MARKER: Final = "@INSERT_GENERATED_CODE@"
 
 
@@ -28,17 +35,119 @@ class DisplayValue(Protocol):
     def __str__(self) -> str: ...
 
 
-def _example_names(command: Sequence[str]) -> list[str]:
+class _LiveRun:
+    """State the providers of one live run, or of one direct call, share.
+
+    A shared prerequisite is acquired when a provider first asks for it and
+    released when the run ends, latest first. Each provider releases whatever
+    depends on it before that.
+
+    Attributes:
+        ubuntu: Return the run's Ubuntu image, borrowing or pulling it once.
+        join_swarm: Ensure Swarm membership, initializing an inactive one once.
+    """
+
+    def __init__(self, shared: ExitStack) -> None:
+        """Register the shared releases on the given exit stack."""
+        self.ubuntu = cache(
+            lambda: shared.enter_context(_example_image(self.client, "ubuntu"))
+        )
+        self.join_swarm = cache(
+            lambda: shared.enter_context(_example_swarm(self.client))
+        )
+
+    @cached_property
+    def client(self) -> DockerClient:
+        """Copy of the shared client's settings that bounds every CLI launch."""
+        return DockerClient(
+            client_config=replace(
+                docker.client_config, default_timeout=LIVE_COMMAND_TIMEOUT
+            )
+        )
+
+
+_live_run: ContextVar[_LiveRun] = ContextVar("pywhales_docs_live_run")
+
+
+@contextmanager
+def _live_scope() -> Generator[None]:
+    """Join the active live run, or own a new one until this block exits."""
+    if _live_run.get(None) is not None:
+        yield
+        return
+    with ExitStack() as shared:
+        token = _live_run.set(_LiveRun(shared))
+        try:
+            yield
+        finally:
+            _live_run.reset(token)
+
+
+@contextmanager
+def _released(release: Callable[[], None]) -> Generator[None]:
+    """Run a release on exit without replacing the error leaving the block.
+
+    Args:
+        release: Free what the block owns; it runs on success and on any error.
+
+    Raises:
+        Exception: Whatever release raises when the block succeeded. After a
+            failed block that error propagates instead, with the release failure
+            attached to it as a note.
+    """
+    try:
+        yield
+    except BaseException as error:
+        try:
+            release()
+        except Exception as failure:
+            error.add_note(f"Cleanup also failed: {type(failure).__name__}: {failure}")
+        raise
+    release()
+
+
+@contextmanager
+def _reclaiming[Resource](
+    create: Callable[[], Resource],
+    find: Callable[[], Resource | None],
+    release: Callable[[Resource], None],
+) -> Generator[Resource]:
+    """Create a resource and release it on exit, searching if creation raised.
+
+    Args:
+        create: Acquire the resource.
+        find: Return what a raised create left behind, or None.
+        release: Remove the resource.
+
+    Yields:
+        The created resource, valid within the context.
+    """
+    created: list[Resource] = []
+
+    def reclaim() -> None:
+        resource = created[0] if created else find()
+        if resource is not None:
+            release(resource)
+
+    with _released(reclaim):
+        created.append(create())
+        yield created[0]
+
+
+def _example_names(client: DockerClient, command: Sequence[str]) -> list[str]:
     """Run a Docker inventory command and return its output lines."""
-    return run([*docker.docker_cmd, *command]).splitlines()
+    return run([*client.docker_cmd, *command]).splitlines()
 
 
 def _example_inventory[Resource](
-    command: Sequence[str], reference: Callable[[str], Resource]
+    client: DockerClient,
+    command: Sequence[str],
+    reference: Callable[[str], Resource],
 ) -> Mapping[str, Resource]:
     """Map tab-separated inventory names to resource handles.
 
     Args:
+        client: Client of the live run.
         command: Docker subcommand producing one name and identifier per line.
         reference: Construct a handle from each identifier without acquiring it.
 
@@ -48,7 +157,7 @@ def _example_inventory[Resource](
     return {
         name: reference(identifier)
         for name, identifier in (
-            line.split("\t", 1) for line in _example_names(command)
+            line.split("\t", 1) for line in _example_names(client, command)
         )
     }
 
@@ -63,7 +172,8 @@ def _created_example[Resource](
 
     Borrowed resources are left untouched. On exit, release the acquired handle;
     if creation raised before returning it, recheck the generated name and release
-    a matching partial acquisition. Inventory and cleanup failures propagate.
+    a matching partial acquisition. Inventory and cleanup failures propagate
+    unless another error is already leaving the context.
 
     Args:
         create: Acquire a resource using the generated name.
@@ -79,22 +189,14 @@ def _created_example[Resource](
     if borrowed is not None:
         yield borrowed
         return
-    acquired: list[Resource] = []
-    try:
-        resource = create(name)
-        acquired.append(resource)
+    with _reclaiming(
+        lambda: create(name), lambda: inventory().get(name), release
+    ) as resource:
         yield resource
-    finally:
-        if acquired:
-            release(acquired[0])
-        else:
-            candidate = inventory().get(name)
-            if candidate is not None:
-                release(candidate)
 
 
 @contextmanager
-def _example_image(name: str) -> Generator[Image]:
+def _example_image(client: DockerClient, name: str) -> Generator[Image]:
     """Borrow an image or pull it on context entry and clean up its tag.
 
     Existing images are not removed. After an attempted pull, remove the image
@@ -102,41 +204,48 @@ def _example_image(name: str) -> Generator[Image]:
     including when metadata loading failed after the pull.
 
     Args:
+        client: Client of the live run.
         name: Untagged image repository used by the example.
 
     Yields:
         The inspected or pulled image handle for use inside the context.
     """
+
+    def remove_pulled() -> None:
+        if f"{name}:latest" in _example_names(
+            client, ["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"]
+        ):
+            client.image.remove(name, force=True, prune=False)
+
     try:
-        image = docker.image.inspect(name)
+        image = client.image.inspect(name)
     except NoSuchImage:
-        try:
-            yield docker.image.pull(name)
-        finally:
-            if f"{name}:latest" in _example_names(
-                ["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"]
-            ):
-                docker.image.remove(name, force=True, prune=False)
+        with _released(remove_pulled):
+            yield client.image.pull(name)
     else:
         yield image
 
 
 @contextmanager
-def _example_swarm() -> Generator[None]:
+def _example_swarm(client: DockerClient) -> Generator[None]:
     """Initialize an inactive Swarm on entry and leave only that Swarm on exit.
 
     Existing membership and non-inactive states are preserved. A failed init
     registers no leave operation; successful initialization registers force-leave
     cleanup even if the example fails. Requires a disposable Docker daemon.
 
+    Args:
+        client: Client of the live run.
+
     Yields:
         Control while Swarm-dependent example operations run.
     """
-    with ExitStack() as cleanup:
-        swarm = docker.system.info().swarm
-        if swarm is not None and swarm.local_node_state == "inactive":
-            docker.swarm.init()
-            cleanup.callback(docker.swarm.leave, force=True)
+    swarm = client.system.info().swarm
+    if swarm is None or swarm.local_node_state != "inactive":
+        yield
+        return
+    client.swarm.init()
+    with _released(lambda: client.swarm.leave(force=True)):
         yield
 
 
@@ -157,22 +266,25 @@ type = {type(value)}, value = {value}
     return string
 
 
+@_live_scope()
 def generate_code_demo_networks() -> str:
     """Render live network properties using a temporary attached container.
 
-    Requires Docker. Release the acquired container before its network and any
-    image pulled for the example; an existing Ubuntu image is preserved.
+    Requires Docker. Release the acquired container before its network. The
+    Ubuntu image belongs to the live run and outlives both.
 
     Returns:
         Notebook-style property output captured before cleanup.
     """
+    live = _live_run.get()
+    client = live.client
     result = []
 
+    live.ubuntu()
     with (
-        _example_image("ubuntu"),
-        docker.network.create(f"pywhales-docs-{uuid4().hex}") as network,
+        client.network.create(f"pywhales-docs-{uuid4().hex}") as network,
         _created_example(
-            lambda name: docker.run(
+            lambda name: client.run(
                 "ubuntu",
                 ["sleep", "infinity"],
                 name=name,
@@ -181,6 +293,7 @@ def generate_code_demo_networks() -> str:
                 pull="never",
             ),
             lambda: _example_inventory(
+                client,
                 [
                     "container",
                     "list",
@@ -190,7 +303,7 @@ def generate_code_demo_networks() -> str:
                     "{{.Names}}\t{{.ID}}",
                 ],
                 lambda identifier: Container(
-                    docker.client_config, identifier, is_immutable_id=True
+                    client.client_config, identifier, is_immutable_id=True
                 ),
             ),
             lambda container: container.remove(force=True),
@@ -223,20 +336,22 @@ def generate_code_demo_networks() -> str:
     return "\n".join(result)
 
 
-@_example_swarm()
+@_live_scope()
 def generate_code_demo_nodes() -> str:
     """Render properties of the first live Swarm node.
 
-    Requires manager access. Initialize and later force-leave Swarm only when
-    the daemon starts inactive; preserve existing membership. Print the node ID
-    as progress output without removing the node.
+    Requires manager access. Swarm membership belongs to the live run, which
+    preserves an existing one. Print the node ID as progress output without
+    removing the node.
 
     Returns:
         Notebook-style node property output.
     """
+    live = _live_run.get()
     result = []
 
-    node = docker.node.list()[0]
+    live.join_swarm()
+    node = live.client.node.list()[0]
     print(node.id)
 
     to_evaluate = [
@@ -275,22 +390,25 @@ def generate_code_demo_nodes() -> str:
     return "\n".join(result)
 
 
-@_example_swarm()
+@_live_scope()
 def generate_code_demo_services() -> str:
     """Render a temporary live Swarm service and release acquired resources.
 
     Requires Docker and manager access or an inactive disposable daemon. Remove
-    the service before a newly pulled BusyBox image, then leave any Swarm created
-    by the example. Existing images and Swarm membership are preserved.
+    the service before a newly pulled BusyBox image; Swarm membership belongs to
+    the live run and outlives both. Existing images and membership are preserved.
 
     Returns:
         Notebook-style service property output; the service ID is also printed.
     """
+    live = _live_run.get()
+    client = live.client
     result = []
 
+    live.join_swarm()
     with (
-        _example_image("busybox"),
-        docker.service.create("busybox", ["ping", "www.google.com"]) as service,
+        _example_image(client, "busybox"),
+        client.service.create("busybox", ["ping", "www.google.com"]) as service,
     ):
         print(service.id)
 
@@ -326,23 +444,26 @@ def generate_code_demo_services() -> str:
     return "\n".join(result)
 
 
-@_example_swarm()
+@_live_scope()
 def generate_code_demo_configs() -> str:
     """Render a uniquely named live Swarm config from temporary file content.
 
-    Requires Docker and manager access or an inactive disposable daemon. Register
-    config removal after creation returns, and leave any Swarm initialized by
-    this call when rendering exits. The config ID is also printed.
+    Requires Docker and manager access or an inactive disposable daemon. Remove
+    the config after rendering; Swarm membership belongs to the live run and
+    outlives it. The config ID is also printed.
 
     Returns:
         Notebook-style config property output captured before cleanup.
     """
+    live = _live_run.get()
+    client = live.client
     result = []
 
+    live.join_swarm()
     with tempfile.TemporaryDirectory() as tmp_dir, ExitStack() as cleanup:
         config_file = Path(tmp_dir) / "file.conf"
         config_file.write_text("Hello world!")
-        config = docker.config.create(
+        config = client.config.create(
             f"pywhales-docs-{uuid4().hex}", config_file, labels={"hello": "world"}
         )
         cleanup.callback(config.remove)
@@ -365,6 +486,7 @@ def generate_code_demo_configs() -> str:
     return "\n".join(result)
 
 
+@_live_scope()
 def generate_code_demo_volumes() -> str:
     """Render live volume properties and release the example's acquisition.
 
@@ -374,14 +496,16 @@ def generate_code_demo_volumes() -> str:
     Returns:
         Notebook-style volume property output captured before cleanup.
     """
+    client = _live_run.get().client
     result = []
 
     with _created_example(
-        lambda name: docker.volume.create(name),
+        lambda name: client.volume.create(name),
         lambda: _example_inventory(
+            client,
             ["volume", "ls", "--format", "{{.Name}}\t{{.Name}}"],
             lambda identifier: Volume(
-                docker.client_config, identifier, is_immutable_id=True
+                client.client_config, identifier, is_immutable_id=True
             ),
         ),
         lambda volume: volume.remove(),
@@ -404,6 +528,7 @@ def generate_code_demo_volumes() -> str:
     return "\n".join(result)
 
 
+@_live_scope()
 def generate_code_demo_builders() -> str:
     """Render live builder properties and release the example's acquisition.
 
@@ -413,14 +538,16 @@ def generate_code_demo_builders() -> str:
     Returns:
         Notebook-style builder property output captured before cleanup.
     """
+    client = _live_run.get().client
     result = []
 
     with _created_example(
-        lambda name: docker.buildx.create(name=name),
+        lambda name: client.buildx.create(name=name),
         lambda: _example_inventory(
+            client,
             ["buildx", "ls", "--format", "{{.Name}}\t{{.Name}}"],
             lambda identifier: Builder(
-                docker.client_config, identifier, is_immutable_id=True
+                client.client_config, identifier, is_immutable_id=True
             ),
         ),
         lambda builder: builder.remove(),
@@ -447,51 +574,53 @@ def generate_code_demo_builders() -> str:
     return "\n".join(result)
 
 
+@_live_scope()
 def generate_code_demo_images() -> str:
     """Render live Ubuntu image properties without removing a borrowed image.
 
-    Requires Docker. Pull a missing image and remove its acquired latest tag
-    after rendering, including failure cleanup. Image tags are also printed.
+    Requires Docker. The image belongs to the live run, which pulls a missing one
+    and removes that latest tag when it ends. Image tags are also printed.
 
     Returns:
         Notebook-style image property output captured before cleanup.
     """
     result = []
 
-    with _example_image("ubuntu") as image:
-        print(f"Generating example for {image.repo_tags}")
-        to_evaluate = [
-            "image.id",
-            "image.repo_tags",
-            "image.repo_digests",
-            "image.parent",
-            "image.comment",
-            "image.created",
-            "image.container",
-            "image.container_config",
-            "image.docker_version",
-            "image.author",
-            "image.config",
-            "image.architecture",
-            "image.os",
-            "image.os_version",
-            "image.size",
-            "image.virtual_size",
-            "image.graph_driver.name",
-            "image.graph_driver.data",
-            "image.root_fs.type",
-            "image.root_fs.layers",
-            "image.root_fs.base_layer",
-            "image.metadata",
-        ]
+    image = _live_run.get().ubuntu()
+    print(f"Generating example for {image.repo_tags}")
+    to_evaluate = [
+        "image.id",
+        "image.repo_tags",
+        "image.repo_digests",
+        "image.parent",
+        "image.comment",
+        "image.created",
+        "image.container",
+        "image.container_config",
+        "image.docker_version",
+        "image.author",
+        "image.config",
+        "image.architecture",
+        "image.os",
+        "image.os_version",
+        "image.size",
+        "image.virtual_size",
+        "image.graph_driver.name",
+        "image.graph_driver.data",
+        "image.root_fs.type",
+        "image.root_fs.layers",
+        "image.root_fs.base_layer",
+        "image.metadata",
+    ]
 
-        for i, attribute_access in enumerate(to_evaluate):
-            value = eval(attribute_access)
-            result.append(write_code(i + 4, attribute_access, value))
+    for i, attribute_access in enumerate(to_evaluate):
+        value = eval(attribute_access)
+        result.append(write_code(i + 4, attribute_access, value))
 
     return "\n".join(result)
 
 
+@_live_scope()
 def generate_code_demo_plugins() -> str:
     """Render a live volume plugin, installing it only when not already present.
 
@@ -502,21 +631,35 @@ def generate_code_demo_plugins() -> str:
     Returns:
         Notebook-style plugin property output captured before cleanup.
     """
+    client = _live_run.get().client
     result = []
 
     name = "mochoa/s3fs-volume-plugin"
     borrowed = next(
         (
             plugin
-            for plugin in docker.plugin.list()
+            for plugin in client.plugin.list()
             if plugin.name in (name, f"{name}:latest")
         ),
         None,
     )
     acquired = []
-    try:
+
+    def release() -> None:
+        if borrowed is None and (
+            acquired
+            or any(
+                installed_name in (name, f"{name}:latest")
+                for installed_name in _example_names(
+                    client, ["plugin", "list", "--format", "{{.Name}}"]
+                )
+            )
+        ):
+            client.plugin.remove(name, force=True)
+
+    with _released(release):
         if borrowed is None:
-            plugin = docker.plugin.install(name)
+            plugin = client.plugin.install(name)
             acquired.append(plugin)
         else:
             plugin = borrowed
@@ -533,54 +676,45 @@ def generate_code_demo_plugins() -> str:
         for i, attribute_access in enumerate(to_evaluate):
             value = eval(attribute_access)
             result.append(write_code(i + 4, attribute_access, value))
-    finally:
-        if borrowed is None and (
-            acquired
-            or any(
-                installed_name in (name, f"{name}:latest")
-                for installed_name in _example_names(
-                    ["plugin", "list", "--format", "{{.Name}}"]
-                )
-            )
-        ):
-            docker.plugin.remove(name, force=True)
 
     return "\n".join(result)
 
 
+@_live_scope()
 def generate_code_demo_containers() -> str:
     """Render a live sleeping Ubuntu container and release acquired resources.
 
-    Requires Docker. Remove the acquired container forcibly before removing any
-    image pulled by this call; preserve borrowed containers and images.
+    Requires Docker. Remove the acquired container forcibly. The Ubuntu image
+    belongs to the live run and outlives it. Borrowed state is preserved.
 
     Returns:
         Notebook-style container property output captured before cleanup.
     """
+    live = _live_run.get()
+    client = live.client
     result = []
 
-    with (
-        _example_image("ubuntu"),
-        _created_example(
-            lambda name: docker.run(
-                "ubuntu", ["sleep", "infinity"], name=name, detach=True, pull="never"
+    live.ubuntu()
+    with _created_example(
+        lambda name: client.run(
+            "ubuntu", ["sleep", "infinity"], name=name, detach=True, pull="never"
+        ),
+        lambda: _example_inventory(
+            client,
+            [
+                "container",
+                "list",
+                "--all",
+                "--no-trunc",
+                "--format",
+                "{{.Names}}\t{{.ID}}",
+            ],
+            lambda identifier: Container(
+                client.client_config, identifier, is_immutable_id=True
             ),
-            lambda: _example_inventory(
-                [
-                    "container",
-                    "list",
-                    "--all",
-                    "--no-trunc",
-                    "--format",
-                    "{{.Names}}\t{{.ID}}",
-                ],
-                lambda identifier: Container(
-                    docker.client_config, identifier, is_immutable_id=True
-                ),
-            ),
-            lambda container: container.remove(force=True),
-        ) as container,
-    ):
+        ),
+        lambda container: container.remove(force=True),
+    ) as container:
         to_evaluate = [
             "container.id",
             "container.created",
@@ -777,7 +911,9 @@ def add_all_code_examples(destination: Path, live_examples: bool = False) -> Non
 
     Pages are rewritten in provider order without rollback. Live mode invokes
     Docker-backed providers and can create resources, install a plugin, or
-    initialize Swarm; use a disposable daemon with the required plugins.
+    initialize Swarm; use a disposable daemon with the required plugins. The
+    providers of one live call share Ubuntu and Swarm membership, acquired when
+    first needed and released after the last page or the first failure.
 
     Args:
         destination: Existing generated documentation root.
@@ -805,13 +941,15 @@ def add_all_code_examples(destination: Path, live_examples: bool = False) -> Non
             page = destination / "objects" / markdown_file
             if _EXAMPLE_MARKER not in page.read_text(encoding="utf-8"):
                 raise ValueError(f"{page} has no {_EXAMPLE_MARKER} for its example")
-    for markdown_file, provider in examples.items():
-        code = (
-            provider()
-            if live_examples
-            else (
-                "# Live Docker output omitted. Run `uv run --locked python -m docs.autogen "
-                "--live-examples` with Docker available to generate it.\n"
+    with _live_scope() if live_examples else nullcontext():
+        for markdown_file, provider in examples.items():
+            code = (
+                provider()
+                if live_examples
+                else (
+                    "# Live Docker output omitted. Run `uv run --locked python -m "
+                    "docs.autogen --live-examples` with Docker available to generate "
+                    "it.\n"
+                )
             )
-        )
-        add_code_example(destination, markdown_file, code)
+            add_code_example(destination, markdown_file, code)
