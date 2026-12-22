@@ -145,6 +145,105 @@ def test_generator_removes_stale_entries_when_replacing_existing_tree(
     }
 
 
+def fail_renames(
+    mocker: MockerFixture, destination: Path, failures: dict[str, BaseException]
+) -> None:
+    """Raise once for each named publication rename: aside, install or restore."""
+    rename = Path.rename
+
+    def failing(source: Path, target: Path) -> Path:
+        if source == destination:
+            step = "aside"
+        elif source.name == destination.name:
+            step = "install"
+        else:
+            step = "restore"
+        if (error := failures.pop(step, None)) is not None:
+            raise error
+        return rename(source, target)
+
+    mocker.patch.object(Path, "rename", autospec=True, side_effect=failing)
+
+
+@pytest.mark.parametrize(
+    ("step", "failure"),
+    [
+        ("aside", OSError("aside")),
+        ("install", OSError("install")),
+        ("install", KeyboardInterrupt()),
+    ],
+)
+def test_generator_restores_previous_tree_when_publication_fails(
+    step: str, failure: BaseException, docs_root: Path, mocker: MockerFixture
+) -> None:
+    destination = docs_root / "docs" / "generated_sources"
+    autogen.mkdoc_autogen()
+    (destination / "retired.bin").write_bytes(b"\x00\xff")
+    previous = snapshot_tree(docs_root / "docs")
+    fail_renames(mocker, destination, {step: failure})
+
+    with pytest.raises(type(failure)) as raised:
+        autogen.mkdoc_autogen()
+
+    assert raised.value is failure
+    assert snapshot_tree(docs_root / "docs") == previous
+
+    autogen.mkdoc_autogen()
+
+    assert not (destination / "retired.bin").exists()
+    assert set((docs_root / "docs").iterdir()) == {
+        docs_root / "docs" / "template",
+        destination,
+    }
+
+
+def test_generator_keeps_reported_backup_when_restoring_also_fails(
+    docs_root: Path, mocker: MockerFixture
+) -> None:
+    destination = docs_root / "docs" / "generated_sources"
+    autogen.mkdoc_autogen()
+    (destination / "retired.bin").write_bytes(b"\x00\xff")
+    previous = snapshot_tree(destination)
+    install, restore = OSError("install"), OSError("restore")
+    fail_renames(mocker, destination, {"install": install, "restore": restore})
+
+    with pytest.raises(ExceptionGroup) as raised:
+        autogen.mkdoc_autogen()
+
+    assert raised.value.exceptions == (install, restore)
+    (backup,) = (
+        path for path in (docs_root / "docs").iterdir() if path.name != "template"
+    )
+    assert str(backup) in str(raised.value)
+    assert snapshot_tree(backup) == previous
+
+    autogen.mkdoc_autogen()
+
+    assert destination.is_dir()
+    assert snapshot_tree(backup) == previous
+
+
+@pytest.mark.parametrize("failure", [OSError("install"), KeyboardInterrupt()])
+def test_generator_leaves_no_partial_tree_when_first_publication_fails(
+    failure: BaseException, docs_root: Path, mocker: MockerFixture
+) -> None:
+    destination = docs_root / "docs" / "generated_sources"
+    previous = snapshot_tree(docs_root / "docs")
+    fail_renames(mocker, destination, {"install": failure})
+
+    with pytest.raises(type(failure)):
+        autogen.mkdoc_autogen()
+
+    assert snapshot_tree(docs_root / "docs") == previous
+
+    autogen.mkdoc_autogen()
+
+    assert set((docs_root / "docs").iterdir()) == {
+        docs_root / "docs" / "template",
+        destination,
+    }
+
+
 def test_generator_preserves_guide_body_when_template_name_differs(
     docs_root: Path,
 ) -> None:

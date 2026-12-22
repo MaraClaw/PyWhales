@@ -22,8 +22,11 @@
   `add_all_code_examples()` fills example markers before the generated tree is replaced.
 - Rendering happens in a temporary staging directory beside `docs/generated_sources/`.
   Template or provider failure during rendering leaves the previous tree intact.
-- After rendering succeeds, the generator deletes the old tree with `rmtree()` and renames the staged tree.
-  This replacement isn't atomic; don't describe it as an atomic swap or retain hand-added output files.
+- After rendering succeeds, `autogen._publish()` renames the old tree to `docs/.generated_sources-backup-<hex>`,
+  renames the staged tree into place, and then deletes the backup. A failed or interrupted install renames the backup
+  back; if that fails too, the backup is kept and the raised `BaseExceptionGroup` names it. This isn't atomic or crash
+  safe (a killed process can leave only the backup), so don't describe it as an atomic swap. A successful replacement
+  still drops hand-added output files.
 - `docs/mkdocs.yml` reads `generated_sources` and writes `../site`, relative to the config file.
 - Run MkDocs from the repository root, too: the homepage snippet resolves `README.md`,
   and `pymdownx.snippets` has `check_paths: true`, so a missing include fails the build.
@@ -57,7 +60,7 @@ All four modules are under `tests/pywhales/` and run without a real Docker daemo
 
 | Module | Coverage |
 | --- | --- |
-| `test_docs_generation.py` | Offline repeatability, markers, page mapping, fallback and missing templates, stale-tree removal, staged-render failures, and mocked live dispatch. |
+| `test_docs_generation.py` | Offline repeatability, markers, page mapping, fallback and missing templates, stale-tree removal, publication recovery, staged-render failures, and mocked live dispatch. |
 | `test_docs_live.py` | Mocked provider rendering, cleanup, borrowed state, and failure paths; not real-Docker integration. |
 | `test_docs_acquisition.py` | Partial acquisitions, reused names, Swarm ownership, cleanup order, and volume formatting. |
 | `test_docs_malformed_metadata.py` | Fake CLI responses with invalid inspection metadata; cleanup of owned resources and preservation of borrowed state. |

@@ -12,6 +12,7 @@ from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory
 from typing import Final
+from uuid import uuid4
 
 from pywhales.utils import PROJECT_ROOT
 
@@ -135,12 +136,53 @@ def md_generate(
         target_file_path.write_text(filedata, encoding="utf-8")
 
 
+def _publish(staging_path: Path, destination_path: Path) -> None:
+    """Install the staged tree, keeping the previous one until that succeeds.
+
+    The previous tree is renamed to a uniquely named backup beside the
+    destination, which no temporary directory owns, and deleted only after the
+    staged tree takes its place. A failed install renames the backup back.
+
+    Args:
+        staging_path: Completely rendered tree.
+        destination_path: Published location, which may not exist yet.
+
+    Raises:
+        BaseExceptionGroup: If restoring also fails. It holds the install and
+            restore errors and names the backup, which is kept.
+        OSError: If a rename fails with the previous tree left in place, or the
+            backup can't be deleted after the new tree is published.
+    """
+    if not destination_path.exists():
+        staging_path.rename(destination_path)
+        return
+    backup_path = destination_path.with_name(
+        f".{destination_path.name}-backup-{uuid4().hex}"
+    )
+    destination_path.rename(backup_path)
+    try:
+        staging_path.rename(destination_path)
+    except BaseException as install_error:
+        try:
+            backup_path.rename(destination_path)
+        except BaseException as restore_error:
+            raise BaseExceptionGroup(
+                f"Could not publish {destination_path} or restore the previous "
+                f"tree, which is kept at {backup_path}",
+                [install_error, restore_error],
+            ) from None
+        raise
+    rmtree(backup_path)
+
+
 def mkdoc_autogen(live_examples: bool = False) -> None:
     """Render documentation in staging before replacing generated sources.
 
     Template or provider failures during rendering leave the previous tree intact.
-    Successful rendering deletes that tree before renaming staging into place;
-    replacement is not atomic and removes hand-added generated files.
+    Successful rendering replaces that tree, removing hand-added generated files.
+    A failed replacement restores it, or keeps it in a backup directory when
+    restoring fails too. The replacement isn't atomic or crash safe: a killed
+    process can leave no generated tree, only the backup.
 
     Args:
         live_examples: Invoke Docker-backed providers instead of offline
@@ -151,6 +193,8 @@ def mkdoc_autogen(live_examples: bool = False) -> None:
         FileNotFoundError: If a page without API symbols has no template, or an
             object page that takes an example is missing.
         ValueError: If live_examples is true and such a page lacks its marker.
+        BaseExceptionGroup: If publication and restoring the previous tree both
+            fail. The message names the kept backup.
     """
     template_path = PROJECT_ROOT / "docs" / "template"
     destination_path = PROJECT_ROOT / "docs" / "generated_sources"
@@ -166,9 +210,7 @@ def mkdoc_autogen(live_examples: bool = False) -> None:
             )
 
         add_all_code_examples(staging_path, live_examples=live_examples)
-        if destination_path.exists():
-            rmtree(destination_path)
-        staging_path.rename(destination_path)
+        _publish(staging_path, destination_path)
 
 
 if __name__ == "__main__":
