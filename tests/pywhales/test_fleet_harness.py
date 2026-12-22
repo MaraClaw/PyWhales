@@ -1566,3 +1566,57 @@ def test_ambiguous_ownership_is_rejected_in_either_order_before_the_driver(
     assert report.ledger == report.cleanup.attempted == ()
     with pytest.raises(ValidationError):
         RunnableManifest.model_validate_json(ambiguous.model_dump_json())
+
+
+def lasting(declaration: RunnableManifest, seconds: float) -> RunnableManifest:
+    """Return the manifest with this load duration, its later bounds raised to fit."""
+    raw = json.loads(declaration.model_dump_json())
+    raw["workload"]["duration_seconds"] = seconds
+    raw["budgets"]["sustained_duration_seconds"] = seconds
+    for group, field in (
+        ("budgets", "early_stop_duration_seconds"),
+        ("authorization", "maximum_run_seconds"),
+        ("authorization", "expires_after_seconds"),
+    ):
+        raw[group][field] = max(raw[group][field], seconds)
+    return RunnableManifest.model_validate_json(json.dumps(raw))
+
+
+def test_operation_cut_at_its_deadline_times_out_exactly_there() -> None:
+    # Given a removal from 1.1 seconds, cut by a deadline that rounding just misses.
+    assert 1.1 + (5.2 - 1.1) < 5.2
+    recipe = overlap_plan(at(0.0, 0.1, "create"), at(1.1, 9.0, "remove"))
+
+    report = run(lasting(overlap_manifest(error_fraction=1.0), 5.2), recipe)
+
+    # Then it neither succeeds an instant early nor removes the resource.
+    assert receipts(report)[1] == (1.1, 1.1, 5.2, "timed_out")
+    assert generations(report.cleanup.attempted) == ["fake-1"]
+    assert report.status == "completed"
+
+
+def test_sequential_wait_cut_at_its_deadline_launches_nothing() -> None:
+    # Given a second submission whose wait outlasts the same kind of deadline.
+    recipe = sequence(at(0.0, 1.1), at(0.0, 1.0, queue_seconds=9.0))
+
+    report = run(lasting(overlap_manifest(error_fraction=1.0), 5.2), recipe)
+
+    assert (report.submitted, report.command_count) == (2, 1)
+    assert report.outcomes.timed_out == 1
+    assert report.load_elapsed_seconds == 5.2
+
+
+def sequence(*steps: dict[str, object], repetitions: int = 1) -> Plan:
+    """Return a sequential plan of `at` steps, their arrival offsets removed."""
+    recipe = overlap_plan(*(step | {"arrival_seconds": None} for step in steps))
+    return Plan.model_validate_json(
+        json.dumps(
+            json.loads(recipe.model_dump_json())
+            | {"repetitions": repetitions, "maximum_samples": 1000}
+        )
+    )
+
+
+def generations(resources: tuple[OwnedResource, ...]) -> list[str]:
+    """Return the identity of each resource, in order."""
+    return [resource.identity for resource in resources]

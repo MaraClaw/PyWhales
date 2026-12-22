@@ -102,6 +102,18 @@ class Inventory:
         return tuple(reversed(self.order))
 
 
+def reach(now: float, seconds: float, deadline: float) -> tuple[float, float]:
+    """Return the clock after `seconds`, cut at `deadline`, and the seconds spent.
+
+    A cut lands on the deadline itself: adding the remaining time to `now` can
+    round to either side of it, and work cut short would then not time out.
+    """
+    remaining = max(0.0, deadline - now)
+    if seconds >= remaining:
+        return max(now, deadline), remaining
+    return now + seconds, seconds
+
+
 class FakeDriver:
     """Mutable fake clock and resource inventory owned by one simulation run."""
 
@@ -115,8 +127,7 @@ class FakeDriver:
 
     def advance(self, seconds: float, deadline: float) -> float:
         """Consume only remaining simulated time, including exact deadline edges."""
-        elapsed = min(seconds, max(0.0, deadline - self.now))
-        self.now += elapsed
+        self.now, elapsed = reach(self.now, seconds, deadline)
         return elapsed
 
     def begin(self, step: Step, launch: Launch) -> Operation:
@@ -153,8 +164,7 @@ class FakeDriver:
         for phase, seconds in scripted:
             if seconds is None:
                 continue
-            span = min(seconds, max(0.0, launch.deadline - at))
-            at += span
+            at, span = reach(at, seconds, launch.deadline)
             phases.append((phase, at))
             spans.append(span)
         return Operation(
