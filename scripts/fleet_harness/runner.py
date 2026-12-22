@@ -1,7 +1,5 @@
 """Preflight-gated offline execution with bounded load and exact cleanup."""
 
-import hashlib
-import json
 import math
 import platform
 from importlib.metadata import version
@@ -32,6 +30,7 @@ from .records import (
     RunReport,
     Schedule,
     fingerprint,
+    operation_digest,
     terminal_outcomes,
 )
 from .scheduler import Simulation
@@ -160,22 +159,6 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
         if cleanup.residual:
             reasons.append("cleanup_residual")
         status = "stopped" if reasons else "completed"
-    keys = {"scenario", "endpoint", "action", "asset", "fault"}
-    if plan.scheduled:
-        keys.add("arrival_seconds")
-    keys.update(
-        {
-            "queue_lease_seconds",
-            "max_queue_attempts",
-            "queue_retry_backoff_seconds",
-            "queue_retry_exponential",
-        }
-    )
-    operations = [step.model_dump(include=keys) for step in plan.steps]
-    operation_digest = (
-        "sha256:"
-        + hashlib.sha256(json.dumps(operations, sort_keys=True).encode()).hexdigest()
-    )
     environment = Environment(
         python=platform.python_version(),
         library=version("pywhales"),
@@ -188,7 +171,7 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
         reasons=tuple(sorted(set(reasons))),
         manifest_revision=manifest.identity.revision,
         workload_digest=manifest.identity.workload_digest,
-        operation_digest=operation_digest,
+        operation_digest=operation_digest(plan.steps),
         workload=manifest.workload,
         repetitions=plan.repetitions,
         steps=plan.steps,

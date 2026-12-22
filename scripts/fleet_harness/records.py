@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Self, assert_never
 
@@ -117,6 +118,32 @@ def fingerprint(value: Contract) -> str:
         ensure_ascii=True,
         allow_nan=False,
     ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def operation_digest(steps: Sequence[Step]) -> str:
+    """Hash the operations and retry policies of a plan's steps, in order.
+
+    Runs and imported reports share this projection. Scripted outcomes and
+    timings are left out. Arrival offsets count only in a scheduled plan, and a
+    lease, backoff or jitter setting only where it is declared, so sequential and
+    older reports keep their digests. A match shows consistency, not authenticity.
+    """
+    keys = {
+        "scenario",
+        "endpoint",
+        "action",
+        "asset",
+        "fault",
+        "queue_lease_seconds",
+        "max_queue_attempts",
+        "queue_retry_backoff_seconds",
+        "queue_retry_exponential",
+    }
+    if any(step.arrival_seconds is not None for step in steps):
+        keys.add("arrival_seconds")
+    operations = [step.model_dump(include=keys) for step in steps]
+    encoded = json.dumps(operations, sort_keys=True).encode()
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
