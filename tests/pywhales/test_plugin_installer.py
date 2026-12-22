@@ -4,12 +4,15 @@ Tests run Bash in a temporary sandbox, not Docker or real network downloads.
 Installed plugin files are inert fixture bytes rather than executable plugins.
 """
 
+import contextlib
 import hashlib
 import os
+import shlex
 import shutil
+import signal
 import subprocess
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
@@ -33,6 +36,12 @@ EXISTING: Final = {
 ARCHES: Final = pytest.mark.parametrize(
     "machine", list(MACHINES), ids=list(MACHINES.values())
 )
+WGET_LIMITS: Final = [
+    "--connect-timeout=10",
+    "--read-timeout=30",
+    "--tries=3",
+    "--waitretry=5",
+]
 
 
 def _verified_pair(arch: str) -> dict[str, bytes]:
@@ -43,11 +52,17 @@ def _verified_pair(arch: str) -> dict[str, bytes]:
     }
 
 
+def _announcing_pid(command: Sequence[str]) -> list[str]:
+    """Prefix a command so that it sees its own process ID as ``INSTALLER_PID``."""
+    return ["sh", "-c", 'export INSTALLER_PID=$$; exec "$@"', "sh", *command]
+
+
 @dataclass(frozen=True, slots=True)
 class InstallerSandbox:
     """Temporary installer checkout with isolated homes, assets, and plugin files."""
 
     root: Path
+    process_groups: list[int] = field(default_factory=list)
 
     @property
     def plugins(self) -> Path:
@@ -62,6 +77,33 @@ class InstallerSandbox:
         """Return the URLs the fake wget was asked for, in request order."""
         log = self.root / "downloads"
         return log.read_text().splitlines() if log.exists() else []
+
+    @property
+    def download_arguments(self) -> list[list[str]]:
+        """Return each fake wget invocation's argument list, in request order."""
+        lines = (self.root / "arguments").read_text().splitlines()
+        return [line.split("\t") for line in lines]
+
+    def shorten_deadline(self) -> None:
+        """Give the copied installer a two-second deadline and one-second hard kill.
+
+        Only the sandbox copy is rewritten: the shipped script reads no override.
+        """
+        script = self.root / "scripts" / "download-docker-plugins.sh"
+        text = script.read_text()
+        for production, shortened in (
+            ("\ndownload_deadline=120\n", "\ndownload_deadline=2\n"),
+            ("\ndownload_kill_after=10\n", "\ndownload_kill_after=1\n"),
+        ):
+            assert text.count(production) == 1, f"installer lost {production!r}"
+            text = text.replace(production, shortened)
+        script.write_text(text)
+
+    def assert_downloader_gone(self) -> None:
+        """Assert the fake download that recorded its process ID no longer exists."""
+        pid = int((self.root / "downloader.pid").read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
     def contents(self) -> dict[str, bytes]:
         """Map every entry of the plugin directory, hidden staging included."""
@@ -80,8 +122,8 @@ class InstallerSandbox:
         """Run the copied installer with sandboxed paths and capture its result.
 
         A fake wget copies local fixture assets and a fake uname reports the
-        requested host. The real Bash child has a ten-second timeout; nonzero
-        exit status is returned rather than raised.
+        requested host. The real Bash child runs under the cutoff of ``launch``;
+        nonzero exit status is returned rather than raised.
 
         Args:
             overrides: Environment values applied after sandbox defaults, or
@@ -106,25 +148,57 @@ class InstallerSandbox:
             FIXTURE_SYSTEM=system,
         )
         environment.update(overrides or {})
-        return subprocess.run(
-            ["bash", str(self.root / "scripts" / "download-docker-plugins.sh")],
-            env=environment,
-            capture_output=True,
+        script = self.root / "scripts" / "download-docker-plugins.sh"
+        return self.launch(_announcing_pid(["bash", str(script)]), environment)
+
+    def launch(
+        self, command: Sequence[str], environment: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a command in its own process group with a ten-second cutoff.
+
+        The cutoff kills the whole group, so a hung script fails the test and leaves
+        nothing behind. Survivors of a finished run live until fixture teardown, so
+        that a test can observe them first.
+
+        Returns:
+            The result with captured text stdout and stderr.
+
+        Raises:
+            subprocess.TimeoutExpired: If the command outlives the cutoff.
+        """
+        with subprocess.Popen(
+            command,
+            env=dict(environment),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=10,
-            check=False,
-        )
+            start_new_session=True,
+        ) as process:
+            self.process_groups.append(process.pid)
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+    def kill_leftovers(self) -> None:
+        """Kill whatever finished or failed runs left in their process groups."""
+        for group in self.process_groups:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGKILL)
 
 
 @pytest.fixture
-def sandbox(tmp_path: Path) -> InstallerSandbox:
+def sandbox(tmp_path: Path) -> Iterator[InstallerSandbox]:
     """Prepare a copied installer, local assets, and inert existing plugin files.
 
     Rewrite copied checksums for fixture bytes and install a fake wget and uname
     on the sandbox PATH. Pytest owns the temporary tree; preparation starts no
-    process.
+    process. Teardown kills any process a run left behind.
 
-    Returns:
+    Yields:
         A sandbox ready to launch the copied Bash installer without downloading.
     """
     for directory in ("scripts", "bin", "assets", "home"):
@@ -148,25 +222,51 @@ def sandbox(tmp_path: Path) -> InstallerSandbox:
     transport.write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
-[[ $# == 4 && $1 == -q && $3 == -O ]]
-printf '%s\\n' "$2" >> "$FIXTURE_ROOT/downloads"
-case "$2" in
+[[ $1 == -q && ${{@:$#-1:1}} == -O ]]
+url=${{@:$#-2:1}}
+target=${{@:$#}}
+printf '%s\\n' "$url" >> "$FIXTURE_ROOT/downloads"
+(IFS=$'\\t'; printf '%s\\n' "$*" >> "$FIXTURE_ROOT/arguments")
+case "$url" in
 {routes}
     *) exit 9 ;;
 esac
 if [[ "$asset" == "${{FAIL_ASSET-}}" ]]; then
-    printf 'partial download' > "$4"
+    printf 'partial download' > "$target"
     exit 8
 fi
+if [[ "$asset" == "${{KILL_ASSET-}}" ]]; then
+    kill -KILL $$
+fi
+case "$asset" in
+    "${{SIGNAL_ASSET-}}" | "${{STALL_ASSET-}}" | "${{TRICKLE_ASSET-}}")
+        printf '%s' "$$" > "$FIXTURE_ROOT/downloader.pid"
+        printf 'partial download' > "$target"
+        ;;
+esac
+if [[ "$asset" == "${{STALL_ASSET-}}" && -n "${{STALL_IGNORES_TERM-}}" ]]; then
+    trap '' TERM
+fi
 if [[ "$asset" == "${{SIGNAL_ASSET-}}" ]]; then
-    printf 'partial download' > "$4"
-    kill -"$SIGNAL" "$PPID"
+    kill -"$SIGNAL" "$INSTALLER_PID"
+    [[ "$asset" == "${{STALL_ASSET-}}" ]] || exit 0
+fi
+if [[ "$asset" == "${{STALL_ASSET-}}" ]]; then
+    # No output pipes: the harness must see the installer exit even if this lives on.
+    exec sleep 30 > /dev/null 2>&1
+fi
+if [[ "$asset" == "${{TRICKLE_ASSET-}}" ]]; then
+    for ((tick = 0; tick < 200; tick++)); do
+        printf x >> "$target"
+        printf x >> "$FIXTURE_ROOT/trickled"
+        sleep 0.1
+    done
     exit 0
 fi
 if [[ -n "${{SERVE_ARCH-}}" ]]; then
     asset=${{asset%-*}}-$SERVE_ARCH
 fi
-cp "$FIXTURE_ROOT/assets/$asset" "$4"
+cp "$FIXTURE_ROOT/assets/$asset" "$target"
 """
     )
     transport.chmod(0o755)
@@ -184,7 +284,8 @@ esac
     instance.plugins.mkdir(parents=True)
     for filename, content in EXISTING.items():
         (instance.plugins / filename).write_bytes(content)
-    return instance
+    yield instance
+    instance.kill_leftovers()
 
 
 def test_release_manifest_contains_only_verified_current_pins() -> None:
@@ -325,8 +426,123 @@ def test_download_failure_stops_and_preserves_both_existing_plugins(
     )
 
     assert result.returncode == 8
+    assert "Timed out" not in result.stderr
     assert len(sandbox.downloads) == 2
     assert sandbox.contents() == EXISTING
+
+
+def test_each_download_is_given_connect_read_and_retry_limits(
+    sandbox: InstallerSandbox,
+) -> None:
+    result = sandbox.run()
+
+    assert result.returncode == 0, result.stderr
+    calls = sandbox.download_arguments
+    assert [call[:-2] for call in calls] == [
+        ["-q", *WGET_LIMITS, ASSET_URLS[f"{plugin}-{version}-amd64"]]
+        for plugin, version in VERSIONS.items()
+    ]
+    assert [(call[-2], Path(call[-1]).name) for call in calls] == [
+        ("-O", "docker-compose"),
+        ("-O", "docker-buildx"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("plugin", "ignores_term"),
+    [("compose", False), ("buildx", False), ("buildx", True)],
+    ids=["first", "second", "second-needs-kill"],
+)
+def test_stalled_download_times_out_and_preserves_both_existing_plugins(
+    sandbox: InstallerSandbox, plugin: str, ignores_term: bool
+) -> None:
+    sandbox.shorten_deadline()
+
+    result = sandbox.run(
+        {
+            "STALL_ASSET": f"{plugin}-{VERSIONS[plugin]}-amd64",
+            "STALL_IGNORES_TERM": "1" if ignores_term else "",
+        }
+    )
+
+    assert result.returncode == 124
+    assert f"Timed out downloading {plugin}" in result.stderr
+    assert len(sandbox.downloads) == list(VERSIONS).index(plugin) + 1
+    assert sandbox.contents() == EXISTING
+    sandbox.assert_downloader_gone()
+
+
+def test_hard_kill_status_of_gnu_timeout_is_reported_as_a_timeout(
+    sandbox: InstallerSandbox,
+) -> None:
+    # GNU timeout exits 137, not 124, after its hard kill; BSD timeout exits 124.
+    real = shutil.which("timeout")
+    assert real is not None
+    wrapper = sandbox.root / "bin" / "timeout"
+    wrapper.write_text(
+        f"""#!/usr/bin/env bash
+status=0
+{shlex.quote(real)} "$@" || status=$?
+if [[ $status == 124 ]]; then status=137; fi
+exit "$status"
+"""
+    )
+    wrapper.chmod(0o755)
+    sandbox.shorten_deadline()
+
+    result = sandbox.run({"STALL_ASSET": "compose-5.6.1-amd64"})
+
+    assert result.returncode == 124
+    assert "Timed out downloading compose" in result.stderr
+    assert sandbox.contents() == EXISTING
+
+
+def test_slow_progress_does_not_extend_the_deadline(
+    sandbox: InstallerSandbox,
+) -> None:
+    sandbox.shorten_deadline()
+
+    result = sandbox.run({"TRICKLE_ASSET": "buildx-0.38.1-amd64"})
+
+    assert result.returncode == 124
+    assert "Timed out downloading buildx" in result.stderr
+    assert len((sandbox.root / "trickled").read_text()) > 1
+    assert sandbox.contents() == EXISTING
+    sandbox.assert_downloader_gone()
+
+
+def test_downloader_killed_from_outside_is_not_reported_as_a_timeout(
+    sandbox: InstallerSandbox,
+) -> None:
+    result = sandbox.run({"KILL_ASSET": "buildx-0.38.1-amd64"})
+
+    assert result.returncode == 137
+    assert "Timed out" not in result.stderr
+    assert sandbox.contents() == EXISTING
+
+
+@pytest.mark.parametrize(
+    ("signal_name", "status"), [("TERM", 143), ("INT", 130)], ids=["term", "int"]
+)
+@pytest.mark.parametrize("ignores_term", [False, True], ids=["stops", "needs-kill"])
+def test_interruption_stops_a_stalled_download_before_cleaning_up(
+    sandbox: InstallerSandbox, ignores_term: bool, signal_name: str, status: int
+) -> None:
+    if ignores_term:
+        sandbox.shorten_deadline()
+
+    result = sandbox.run(
+        {
+            "STALL_ASSET": "buildx-0.38.1-amd64",
+            "STALL_IGNORES_TERM": "1" if ignores_term else "",
+            "SIGNAL_ASSET": "buildx-0.38.1-amd64",
+            "SIGNAL": signal_name,
+        }
+    )
+
+    assert result.returncode == status
+    assert sandbox.contents() == EXISTING
+    sandbox.assert_downloader_gone()
 
 
 @ARCHES

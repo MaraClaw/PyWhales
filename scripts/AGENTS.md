@@ -25,6 +25,12 @@ what lives here.
   checksum file holds exactly one 64-hex pin for that name, version and architecture (a last row without a newline
   counts), and it verifies both downloads with `sha256sum -c` in a staging directory before replacing anything. Keep that
   order. A bump changes the pin file and the plugin rows in `fleet_contract/fixtures/support-matrix.json`.
+- Each plugin download has one deadline across all attempts: 120 s (`download_deadline`), with KILL 10 s after TERM
+  (`download_kill_after`), so at most 260 s for both inside the smoke jobs' 10 minutes. `wget` gets
+  `--connect-timeout=10 --read-timeout=30 --tries=3 --waitretry=5`. A deadline exits 124 and names the plugin, other
+  `wget` failures keep their status, and INT and TERM exit 130 and 143. Requires bash, `wget`, `sha256sum` and a
+  `timeout` with `--foreground` and `--kill-after`. Keep both limits as bare `name=seconds` lines:
+  `tests/pywhales/test_plugin_installer.py` rewrites them in its copy.
 
 ## Benchmark
 

@@ -6,6 +6,10 @@ umask 077
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 compose_version=${COMPOSE_VERSION-5.6.1}
 buildx_version=${BUILDX_VERSION-0.38.1}
+# One deadline per plugin, covering all wget attempts and the waits between them.
+# A download that ignores TERM at the deadline is killed download_kill_after later.
+download_deadline=120
+download_kill_after=10
 
 if [[ "$(uname -s)" != Linux ]]; then
     printf 'Unsupported operating system: %s\n' "$(uname -s)" >&2
@@ -45,18 +49,44 @@ checksum_for() {
     printf '%s' "$checksum"
 }
 
+download() {
+    local plugin=$1 url=$2 target=$3 status=0 started=$SECONDS
+    # A background job, so that INT and TERM traps run while it is still downloading.
+    timeout --foreground --kill-after="$download_kill_after" "$download_deadline" \
+        wget -q --connect-timeout=10 --read-timeout=30 --tries=3 --waitretry=5 "$url" -O "$target" &
+    wait "$!" || status=$?
+    # GNU timeout exits 137 after its hard kill, but so does an outside SIGKILL.
+    if ((status == 124 || (status == 137 && SECONDS - started >= download_deadline))); then
+        printf 'Timed out downloading %s after %s seconds\n' "$plugin" "$download_deadline" >&2
+        return 124
+    fi
+    return "$status"
+}
+
+cleanup() {
+    local pid
+    trap '' INT TERM
+    # A download is still running only after a signal. Stop it before removing its target.
+    for pid in $(jobs -p); do
+        kill "$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    rm -rf -- "$staging_dir"
+}
+
 compose_checksum=$(checksum_for compose "$compose_version" "$arch")
 buildx_checksum=$(checksum_for buildx "$buildx_version" "$arch")
 buildx_asset="buildx-v${buildx_version}.linux-${arch}"
 plugin_dir=${DOCKER_CONFIG:-"$HOME/.docker"}/cli-plugins
 mkdir -p -- "$plugin_dir"
-staging_dir=$(mktemp -d "$plugin_dir/.download.XXXXXX")
-trap 'rm -rf -- "$staging_dir"' EXIT
+staging_dir=
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+staging_dir=$(mktemp -d "$plugin_dir/.download.XXXXXX")
 
-wget -q "https://github.com/docker/compose/releases/download/v${compose_version}/${compose_asset}" -O "$staging_dir/docker-compose"
-wget -q "https://github.com/docker/buildx/releases/download/v${buildx_version}/${buildx_asset}" -O "$staging_dir/docker-buildx"
+download compose "https://github.com/docker/compose/releases/download/v${compose_version}/${compose_asset}" "$staging_dir/docker-compose"
+download buildx "https://github.com/docker/buildx/releases/download/v${buildx_version}/${buildx_asset}" "$staging_dir/docker-buildx"
 printf '%s  %s\n' "$compose_checksum" "$staging_dir/docker-compose" "$buildx_checksum" "$staging_dir/docker-buildx" | sha256sum -c -
 chmod 755 "$staging_dir/docker-compose" "$staging_dir/docker-buildx"
 mv -f -- "$staging_dir/docker-compose" "$plugin_dir/docker-compose"
