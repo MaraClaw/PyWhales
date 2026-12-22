@@ -77,6 +77,22 @@ def test_export_refuses_changed_declaration_under_same_revision(
         export_result(report, changed)
 
 
+@pytest.mark.parametrize("field", ["namespace", "marker", "kind"])
+def test_export_refuses_resources_that_the_manifest_does_not_own(field: str) -> None:
+    # Given a report whose ledger and cleanup were edited alike, so they agree.
+    raw = json.loads(run(manifest(), plan()).model_dump_json())
+    cleanup = raw["cleanup"]
+    entries = [*raw["ledger"], *cleanup["attempted"], *cleanup["removed"]]
+    assert len(entries) == 3
+    for resource in entries:
+        resource[field] = "volume" if field == "kind" else "someone-else"
+    report = RunReport.model_validate_json(json.dumps(raw))
+
+    # Then only the manifest shows that this run could not have acquired them.
+    with pytest.raises(ExportRefused):
+        export_result(report, manifest())
+
+
 def test_export_accepts_normalized_equivalent_and_preserves_array_order() -> None:
     declaration = manifest()
     raw = json.loads(declaration.model_dump_json())

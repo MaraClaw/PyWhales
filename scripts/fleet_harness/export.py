@@ -20,6 +20,8 @@ class ExportRefused(Exception):
 
 def export_result(report: RunReport, manifest: RunnableManifest) -> RunResult:
     """Convert a fake run to synthetic evidence without inventing receipts."""
+    scope = manifest.authorization
+    kinds = {asset.id: asset.kind for asset in manifest.ownership.assets}
     if (
         manifest.provenance != "synthetic"
         or report.status == "rejected"
@@ -28,6 +30,11 @@ def export_result(report: RunReport, manifest: RunnableManifest) -> RunResult:
         or report.manifest_revision != manifest.identity.revision
         or report.workload_digest != manifest.identity.workload_digest
         or report.workload != manifest.workload
+        or any(
+            (item.namespace, item.marker, item.kind)
+            != (scope.run_namespace, scope.ownership_marker, kinds.get(item.slot))
+            for item in report.ledger
+        )
     ):
         raise ExportRefused
     boundaries: tuple[tuple[Boundary, Population], ...] = (
