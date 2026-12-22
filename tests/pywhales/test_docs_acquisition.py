@@ -88,6 +88,44 @@ def test_live_demo_reclaims_partial_acquisition_when_metadata_loading_fails(
         daemon.image.remove.assert_called_once()
 
 
+@pytest.mark.parametrize("demo", ["networks", "configs", "services"])
+def test_live_demo_releases_a_labelled_resource_when_its_create_response_is_lost(
+    demo: str,
+    daemon: MagicMock,
+    lose_create: Callable[..., list[MagicMock]],
+) -> None:
+    found = lose_create(demo[:-1], lambda name, labels: [(name, labels)])
+
+    with pytest.raises(LookupError, match="response lost"):
+        DEMOS[demo]()
+
+    getattr(daemon, demo[:-1]).list.assert_called_once_with()
+    found[0].remove.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("demo", "removal"),
+    [
+        ("networks", "network remove network-id"),
+        ("configs", "config rm config-id"),
+        ("services", "service remove service-id"),
+    ],
+)
+def test_live_demo_finds_a_lost_create_by_its_ownership_label(
+    demo: str, removal: str, docker_cli: FakeDockerCLI
+) -> None:
+    docker_cli.dropped = {f"{demo[:-1]} create"}
+
+    with pytest.raises(DockerException):
+        DEMOS[demo]()
+
+    commands = docker_cli.commands()
+    assert sum(" --filter label=" in command for command in commands) == 1
+    assert commands.count(removal) == 1
+    for _, timeout in docker_cli.launches:
+        assert timeout == docs_utils.LIVE_COMMAND_TIMEOUT
+
+
 @pytest.mark.parametrize("demo", ["volumes", "builders", "containers"])
 def test_live_demo_does_not_remove_reused_named_resources_when_name_exists(
     demo: str, daemon: MagicMock, mocker: MockerFixture

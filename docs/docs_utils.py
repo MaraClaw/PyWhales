@@ -10,7 +10,7 @@ cancel work the daemon has already accepted.
 """
 
 import tempfile
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
@@ -19,13 +19,24 @@ from pathlib import Path
 from typing import Final, Protocol, override
 from uuid import uuid4
 
-from pywhales import Builder, Container, DockerClient, Image, Volume, docker
+from pywhales import (
+    Builder,
+    Config,
+    Container,
+    DockerClient,
+    Image,
+    Network,
+    Service,
+    Volume,
+    docker,
+)
 from pywhales.exceptions import NoSuchImage
 from pywhales.utils import run
 
 # Seconds each live CLI launch may take, a pull or plugin install included.
 LIVE_COMMAND_TIMEOUT: Final = 300.0
 _EXAMPLE_MARKER: Final = "@INSERT_GENERATED_CODE@"
+_OWNER_LABEL: Final = "pywhales.docs.owner"
 
 
 class DisplayValue(Protocol):
@@ -143,8 +154,8 @@ def _example_inventory[Resource](
     client: DockerClient,
     command: Sequence[str],
     reference: Callable[[str], Resource],
-) -> Mapping[str, Resource]:
-    """Map tab-separated inventory names to resource handles.
+) -> list[tuple[str, Resource]]:
+    """Pair tab-separated inventory names with resource handles.
 
     Args:
         client: Client of the live run.
@@ -152,20 +163,20 @@ def _example_inventory[Resource](
         reference: Construct a handle from each identifier without acquiring it.
 
     Returns:
-        Handles keyed by the names reported by the CLI.
+        Each reported name with its handle, repeated names included.
     """
-    return {
-        name: reference(identifier)
+    return [
+        (name, reference(identifier))
         for name, identifier in (
             line.split("\t", 1) for line in _example_names(client, command)
         )
-    }
+    ]
 
 
 @contextmanager
 def _created_example[Resource](
     create: Callable[[str], Resource],
-    inventory: Callable[[], Mapping[str, Resource]],
+    inventory: Callable[[], Sequence[tuple[str, Resource]]],
     release: Callable[[Resource], None],
 ) -> Generator[Resource]:
     """Borrow or acquire a uniquely named resource on context entry.
@@ -185,12 +196,63 @@ def _created_example[Resource](
         The borrowed or newly acquired resource, valid within the context.
     """
     name = f"pywhales-docs-{uuid4().hex}"
-    borrowed = inventory().get(name)
+    borrowed = dict(inventory()).get(name)
     if borrowed is not None:
         yield borrowed
         return
     with _reclaiming(
-        lambda: create(name), lambda: inventory().get(name), release
+        lambda: create(name), lambda: dict(inventory()).get(name), release
+    ) as resource:
+        yield resource
+
+
+@contextmanager
+def _labelled_example[Resource](
+    client: DockerClient,
+    listing: Sequence[str],
+    reference: Callable[[str], Resource],
+    create: Callable[[str, dict[str, str]], Resource],
+    release: Callable[[Resource], None],
+) -> Generator[Resource]:
+    """Acquire a resource that stays attributable when its create fails.
+
+    Every request gets a generated name and an ownership label holding a fresh
+    token. If creation raises, one inventory lookup filtered by that label runs,
+    and a match is released only if it is the only one and carries that name.
+    Cleanup follows the rules of the other acquisitions: once per created
+    resource, without replacing an error already leaving the context.
+
+    Args:
+        client: Client of the live run.
+        listing: Docker subcommand listing resources of this kind.
+        reference: Construct a handle from a listed identifier.
+        create: Acquire a resource with the given name and labels.
+        release: Remove a resource owned by this context.
+
+    Yields:
+        The created resource, valid within the context.
+    """
+    name = f"pywhales-docs-{uuid4().hex}"
+    token = uuid4().hex
+
+    def find() -> Resource | None:
+        match _example_inventory(
+            client,
+            [
+                *listing,
+                "--filter",
+                f"label={_OWNER_LABEL}={token}",
+                "--format",
+                "{{.Name}}\t{{.ID}}",
+            ],
+            reference,
+        ):
+            case [(found, resource)] if found == name:
+                return resource
+        return None
+
+    with _reclaiming(
+        lambda: create(name, {_OWNER_LABEL: token}), find, release
     ) as resource:
         yield resource
 
@@ -282,7 +344,15 @@ def generate_code_demo_networks() -> str:
 
     live.ubuntu()
     with (
-        client.network.create(f"pywhales-docs-{uuid4().hex}") as network,
+        _labelled_example(
+            client,
+            ["network", "ls", "--no-trunc"],
+            lambda identifier: Network(
+                client.client_config, identifier, is_immutable_id=True
+            ),
+            lambda name, labels: client.network.create(name, labels=labels),
+            lambda network: network.remove(),
+        ) as network,
         _created_example(
             lambda name: client.run(
                 "ubuntu",
@@ -408,7 +478,17 @@ def generate_code_demo_services() -> str:
     live.join_swarm()
     with (
         _example_image(client, "busybox"),
-        client.service.create("busybox", ["ping", "www.google.com"]) as service,
+        _labelled_example(
+            client,
+            ["service", "ls"],
+            lambda identifier: Service(
+                client.client_config, identifier, is_immutable_id=True
+            ),
+            lambda name, labels: client.service.create(
+                "busybox", ["ping", "www.google.com"], name=name, labels=labels
+            ),
+            lambda service: service.remove(),
+        ) as service,
     ):
         print(service.id)
 
@@ -460,28 +540,35 @@ def generate_code_demo_configs() -> str:
     result = []
 
     live.join_swarm()
-    with tempfile.TemporaryDirectory() as tmp_dir, ExitStack() as cleanup:
+    with tempfile.TemporaryDirectory() as tmp_dir:
         config_file = Path(tmp_dir) / "file.conf"
         config_file.write_text("Hello world!")
-        config = client.config.create(
-            f"pywhales-docs-{uuid4().hex}", config_file, labels={"hello": "world"}
-        )
-        cleanup.callback(config.remove)
-        print(config.id)
+        with _labelled_example(
+            client,
+            ["config", "ls"],
+            lambda identifier: Config(
+                client.client_config, identifier, is_immutable_id=True
+            ),
+            lambda name, labels: client.config.create(
+                name, config_file, labels={"hello": "world", **labels}
+            ),
+            lambda config: config.remove(),
+        ) as config:
+            print(config.id)
 
-        to_evaluate = [
-            "config.id",
-            "config.version.index",
-            "config.created_at",
-            "config.updated_at",
-            "config.spec.name",
-            "config.spec.labels",
-            "config.spec.data",
-            "config.spec.templating",
-        ]
-        for i, attribute_access in enumerate(to_evaluate):
-            value = eval(attribute_access)
-            result.append(write_code(i + 4, attribute_access, value))
+            to_evaluate = [
+                "config.id",
+                "config.version.index",
+                "config.created_at",
+                "config.updated_at",
+                "config.spec.name",
+                "config.spec.labels",
+                "config.spec.data",
+                "config.spec.templating",
+            ]
+            for i, attribute_access in enumerate(to_evaluate):
+                value = eval(attribute_access)
+                result.append(write_code(i + 4, attribute_access, value))
 
     return "\n".join(result)
 

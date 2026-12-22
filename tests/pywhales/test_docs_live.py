@@ -274,6 +274,64 @@ def test_stalled_live_demo_leaves_a_borrowed_image_alone(
     )
 
 
+@pytest.mark.parametrize("demo", ["networks", "configs", "services"])
+@pytest.mark.parametrize(
+    "listed",
+    [
+        pytest.param(lambda name, labels: [], id="absent"),
+        pytest.param(lambda name, labels: [(name, {})], id="pre-existing"),
+        pytest.param(lambda name, labels: [(name, labels)] * 2, id="ambiguous"),
+        pytest.param(lambda name, labels: [("other", labels)], id="conflicting"),
+    ],
+)
+def test_live_demo_leaves_resources_it_cannot_attribute(
+    demo: str,
+    listed: Callable[[str, dict[str, str]], list[tuple[str, dict[str, str]]]],
+    daemon: MagicMock,
+    lose_create: Callable[..., list[MagicMock]],
+) -> None:
+    found = lose_create(demo[:-1], listed)
+
+    with pytest.raises(LookupError, match="response lost"):
+        DEMOS[demo]()
+
+    getattr(daemon, demo[:-1]).list.assert_called_once_with()
+    for resource in found:
+        resource.remove.assert_not_called()
+
+
+@pytest.mark.parametrize("demo", ["networks", "configs", "services"])
+def test_live_demo_keeps_the_create_error_when_the_recovery_lookup_fails(
+    demo: str, daemon: MagicMock
+) -> None:
+    api = getattr(daemon, demo[:-1])
+    api.create.side_effect = LookupError("response lost")
+    api.list.side_effect = DockerException(["docker", "ls"], 1)
+
+    with pytest.raises(LookupError, match="response lost") as raised:
+        DEMOS[demo]()
+
+    assert "DockerException" in raised.value.__notes__[0]
+    if demo != "networks":
+        daemon.swarm.leave.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize("format_fails", [False, True])
+@pytest.mark.parametrize("demo", ["networks", "configs", "services"])
+def test_live_demo_does_not_search_after_a_successful_create(
+    demo: str, format_fails: bool, daemon: MagicMock, mocker: MockerFixture
+) -> None:
+    if format_fails:
+        mocker.patch.object(docs_utils, "write_code", side_effect=LookupError)
+        with pytest.raises(LookupError):
+            DEMOS[demo]()
+    else:
+        DEMOS[demo]()
+
+    getattr(daemon, demo[:-1]).list.assert_not_called()
+    getattr(daemon, f"example_{demo[:-1]}").remove.assert_called_once_with()
+
+
 FRESH_RUN: Final = [
     "plugin remove",
     "swarm init",

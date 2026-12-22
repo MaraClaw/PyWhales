@@ -46,6 +46,8 @@
 - Providers use a copy of `docker.client_config` with `default_timeout=LIVE_COMMAND_TIMEOUT`, so every CLI launch,
   cleanup included, has its own deadline; the shared client isn't changed. Killing the CLI doesn't cancel work the daemon
   accepted, which can still complete after cleanup has looked for it.
+- Network, config and service creates carry a generated name and a `pywhales.docs.owner` token label. After a failed
+  create, one lookup by that label removes a match only if it is the only one and has that name; anything else stays.
 - One `add_all_code_examples()` live call shares Ubuntu and Swarm membership: each is acquired by the first provider
   that needs it and released, latest first, after the last page or the first failure. Providers release what depends on
   them before that; BusyBox stays local to the services provider. A direct provider call owns and releases its own.
@@ -69,12 +71,12 @@ All four modules are under `tests/pywhales/` and run without a real Docker daemo
 | --- | --- |
 | `test_docs_generation.py` | Offline repeatability, markers, page mapping, fallback and missing templates, stale-tree removal, publication recovery, staged-render failures, and mocked live dispatch. |
 | `test_docs_live.py` | Provider rendering, cleanup, borrowed state, failure paths, launch bounds, and shared-resource lifecycles over doubles; not real-Docker integration. |
-| `test_docs_acquisition.py` | Partial acquisitions, reused names, Swarm ownership, cleanup order and failures, and volume formatting. |
+| `test_docs_acquisition.py` | Partial acquisitions and label recovery, reused names, Swarm ownership, cleanup order and failures, and volume formatting. |
 | `test_docs_malformed_metadata.py` | Fake CLI responses with invalid inspection metadata; cleanup of owned resources and preservation of borrowed state. |
 
 The `daemon` fixture in `tests/pywhales/conftest.py` supplies mocked Docker resources and rejects real
-subprocess commands. `docker_cli` runs a real
-client over `FakeDockerCLI`, which can stall chosen commands. Generation tests separately reject external
+subprocess commands; `lose_create` makes one of its creates fail after the resource exists. `docker_cli` runs a real
+client over `FakeDockerCLI`, which can stall or drop chosen commands. Generation tests separately reject external
 commands; malformed-metadata tests stub the subprocess boundary. Bounded launches bypass `subprocess.run`, so a test
 that stubs it for live providers must also use the `launches` fixture (`daemon` and `docker_cli` already do).
 
