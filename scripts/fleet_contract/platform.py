@@ -162,9 +162,20 @@ class Ownership(Contract):
     backup_restore_owner: Text
     maximum_created_assets: Count
 
+    @property
+    def unambiguous(self) -> bool:
+        """Report whether every asset ID names exactly one declaration."""
+        return len({asset.id for asset in self.assets}) == len(self.assets)
+
     @model_validator(mode="after")
     def coherent(self) -> Self:
-        """Reject a created-asset ledger exceeding its declared cap."""
+        """Reject repeated asset IDs and a created-asset ledger exceeding its cap.
+
+        An ID is one slot with one owner and one retention rule, so a repeat is
+        rejected across kinds and ownership modes, even if the entries are equal.
+        """
+        if not self.unambiguous:
+            raise PydanticCustomError("duplicate_asset", "duplicate_asset")
         if (
             sum(asset.ownership == "created" for asset in self.assets)
             > self.maximum_created_assets

@@ -5,9 +5,11 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from scripts.fleet_harness.__main__ import main
 from scripts.fleet_harness.experiment import Comparison, Experiment
 from scripts.fleet_harness.runner import run
 from tests.pywhales.fleet_cli_fakes import invoke
@@ -221,3 +223,39 @@ def test_decision_cli_when_baseline_is_absent_emits_no_go(tmp_path: Path) -> Non
     assert result.returncode == 0
     assert report["decision"] == "no_go" and report["candidate_launches"] == 0
     assert report["selected_route"] == "cli" and report["simulation"] is True
+
+
+@pytest.mark.parametrize("borrowed_first", [False, True])
+def test_run_cli_when_an_asset_id_repeats_rejects_before_simulation(
+    borrowed_first: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Given a removable and a borrowed asset that share one private-looking ID.
+    declaration = json.loads((FIXTURES / "manifest.json").read_text())
+    assets = declaration["ownership"]["assets"]
+    for asset in assets:
+        asset["id"] = "private-canary"
+    if borrowed_first:
+        assets.reverse()
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(declaration))
+
+    # When the command loads it with every simulation entry point forbidden.
+    with patch(
+        "scripts.fleet_harness.__main__.run", side_effect=AssertionError("simulated")
+    ):
+        status = main(
+            ["run", "--manifest", str(path), "--input", str(FIXTURES / "plan.json")]
+        )
+
+    # Then a fixed code names the ledger, never the ID, and nothing was called.
+    output = capsys.readouterr()
+    assert status == 2
+    assert json.loads(output.out) == {
+        "provider_calls": 0,
+        "connections": 0,
+        "status": "rejected",
+        "simulation": True,
+    }
+    assert json.loads(output.err) == {
+        "errors": [{"code": "invalid", "path": "$.ownership"}]
+    }

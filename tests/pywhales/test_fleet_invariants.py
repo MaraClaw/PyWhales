@@ -13,7 +13,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from scripts.fleet_contract.__main__ import safe_errors
-from scripts.fleet_contract.platform import Topology
+from scripts.fleet_contract.platform import Ownership, Topology
 from scripts.fleet_contract.report import Evidence, classify
 from scripts.fleet_contract.results import RunResult, Sample
 
@@ -315,6 +315,58 @@ def test_observed_versions_rejected_when_they_contain_pending_markers(
 
     with pytest.raises(ValidationError):
         Evidence.model_validate_json(raw)
+
+
+def ownership(*assets: tuple[str, str], cap: int = 9) -> str:
+    """Return the fixture evidence owning one asset per (ID, template) pair."""
+    data = JSON_OBJECT.validate_json((FIXTURES / "synthetic-runnable.json").read_text())
+    ledger = data["ownership"]
+    assert isinstance(ledger, dict) and isinstance(ledger["assets"], list)
+    templates = dict(zip(("removable", "borrowed"), ledger["assets"], strict=True))
+    rows: list[JsonValue] = []
+    for name, template in assets:
+        row = templates[template]
+        assert isinstance(row, dict)
+        rows.append({**row, "id": name})
+    ledger.update(assets=rows, maximum_created_assets=cap)
+    auth = data["authorization"]
+    assert isinstance(auth, dict)
+    auth["maximum_created_assets"] = cap
+    return changed((("manifest", data),))
+
+
+@pytest.mark.parametrize(
+    "assets",
+    [
+        (("shared", "borrowed"), ("shared", "removable")),
+        (("shared", "removable"), ("shared", "borrowed")),
+        (("shared", "removable"), ("shared", "removable")),
+        (("shared", "borrowed"), ("other", "removable"), ("shared", "borrowed")),
+    ],
+)
+def test_asset_ledger_rejects_a_repeated_id_in_any_order_kind_or_ownership(
+    assets: tuple[tuple[str, str], ...],
+) -> None:
+    with pytest.raises(ValidationError) as caught:
+        Evidence.model_validate_json(ownership(*assets))
+
+    assert "duplicate_asset" in {error["type"] for error in caught.value.errors()}
+
+
+def test_asset_ledger_accepts_distinct_ids_of_one_kind_and_keeps_the_cap() -> None:
+    assets = (("first", "removable"), ("second", "removable"), ("kept", "borrowed"))
+
+    evidence = Evidence.model_validate_json(ownership(*assets, cap=2))
+
+    assert isinstance(evidence.manifest.ownership, Ownership)
+    assert [asset.id for asset in evidence.manifest.ownership.assets] == [
+        "first",
+        "second",
+        "kept",
+    ]
+    with pytest.raises(ValidationError) as caught:
+        Evidence.model_validate_json(ownership(*assets, cap=1))
+    assert "asset_cap" in {error["type"] for error in caught.value.errors()}
 
 
 def pools(ipv4: tuple[str, ...], ipv6: tuple[str, ...]) -> dict[str, JsonValue]:
