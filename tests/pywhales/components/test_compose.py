@@ -15,12 +15,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
+from collections import defaultdict
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from os import makedirs, remove
 from pathlib import Path
-from types import FrameType
-from typing import Never
 from unittest.mock import Mock, patch
 
 import pytest
@@ -28,15 +28,23 @@ import pytz
 from pytest_mock import MockerFixture
 
 import pywhales
-from pywhales import Container, DockerClient, DockerException
+from pywhales import (
+    Container,
+    DockerClient,
+    DockerException,
+    InspectionPolicy,
+    observation,
+)
 from pywhales.client_config import ParsingError
 from pywhales.components.compose import cli_wrapper as compose_cli
 from pywhales.components.compose.models import ComposeConfig, ComposeEvent
 from pywhales.components.container.models import ContainerState
 from pywhales.components.top import ComposeTopResult, TopParseError
-from pywhales.exceptions import NoSuchImage
+from pywhales.exceptions import DockerTimeout, NoSuchImage
 from pywhales.test_utils import get_all_jsons, random_name
-from pywhales.utils import PROJECT_ROOT, stream_stdout_and_stderr
+from pywhales.utils import PROJECT_ROOT, ProcessStream, stream_stdout_and_stderr
+from tests.pywhales.components.argv_fakes import calls, records
+from tests.pywhales.components.compose_logs_fakes import fake_compose_cli
 from tests.pywhales.components.log_cap_fakes import (
     LOG_CAP_CASES,
     STREAM_CASE,
@@ -252,10 +260,6 @@ def _container_state(container: Container) -> ContainerState:
 def _collect_logs(logs: Iterable[tuple[str, bytes]] | None) -> list[tuple[str, bytes]]:
     assert logs is not None
     return list(logs)
-
-
-def mock_KeyboardInterrupt(signum: int, frame: FrameType | None) -> Never:
-    raise KeyboardInterrupt("Time is up")
 
 
 def test_build_empty_list_of_services() -> None:
@@ -1468,72 +1472,342 @@ def test_streaming_compose_logs_retain_caller_ownership(
         assert all(not thread.is_alive() for thread in raw._threads)
 
 
-def test_compose_logs_simple_use_case() -> None:
-    docker = DockerClient(
-        compose_files=[PROJECT_ROOT / "tests/pywhales/components/compose_logs.yml"],
-        compose_compatibility=True,
+COMPOSE_LOGS_FILE = PROJECT_ROOT / "tests/pywhales/components/compose_logs.yml"
+STDOUT_MARKER = b"compose-logs-stdout-marker"
+STDERR_MARKER = b"compose-logs-stderr-marker"
+LATER_MARKER = b"compose-logs-later-marker"
+LOGS_POLICY = InspectionPolicy(
+    max_references=100, max_argv_bytes=64 * 1024, max_response_bytes=8 * 1024 * 1024
+)
+# Everything a logs test waits for shares one deadline; removal gets its own.
+LOGS_DEADLINE_SECONDS = 90
+LOGS_REMOVAL_SECONDS = 60
+# A held my_service ends after this long even if its test died before triggering it.
+LOGS_HOLD_SECONDS = 180
+
+
+@dataclass
+class _LogsProject:
+    """One project of compose_logs.yml and the log streams read from it."""
+
+    client: DockerClient
+    deadline: float
+    streams: list[ProcessStream] = field(default_factory=list)
+
+    def remaining(self) -> float:
+        """Return the seconds left before the deadline, for a per-call timeout."""
+        return max(self.deadline - time.monotonic(), 0.001)
+
+    def stream_logs(self, *, follow: bool = False) -> ProcessStream:
+        """Start a logs stream, which removing the project closes."""
+        stream = self.client.compose.logs(
+            follow=follow, stream=True, timeout=self.remaining()
+        )
+        self.streams.append(stream)
+        return stream
+
+    def remove(self) -> None:
+        """Close the streams, then remove the project within a deadline of its own."""
+        try:
+            for stream in self.streams:
+                stream.close()
+        finally:
+            deadline = time.monotonic() + LOGS_REMOVAL_SECONDS
+            with observation(LOGS_POLICY, deadline=deadline):
+                self.client.compose.down(timeout=1, volumes=True, quiet=True)
+
+
+@contextlib.contextmanager
+def _owned_logs_project(
+    client_call: list[str], *, hold: int | None = None
+) -> Generator[_LogsProject]:
+    """Run compose_logs.yml as a uniquely named project and remove it on every exit.
+
+    Removal is in place before ``up``, so a partly created project goes too. An
+    error from ``up`` or the body, an interrupt included, is the one raised; a
+    removal that then fails too is added to it as a note.
+
+    Args:
+        client_call: Docker executable prefix.
+        hold: Seconds ``my_service`` waits at most for a trigger, in a detached
+            project. ``None`` runs every service to completion before the body.
+
+    Yields:
+        The started project.
+    """
+    project = _LogsProject(
+        DockerClient(
+            client_call=client_call,
+            compose_files=[COMPOSE_LOGS_FILE],
+            compose_project_name=f"compose-logs-{random_name()}",
+            compose_compatibility=True,
+            environment={"PYWHALES_LOGS_HOLD": "" if hold is None else str(hold)},
+        ),
+        time.monotonic() + LOGS_DEADLINE_SECONDS,
     )
-    docker.compose.up(detach=True)
-    # Wait some seconds to let the container to complete the execution of ping
-    # and print the statistics
-    time.sleep(15)
-    full_output = docker.compose.logs()
-    assert "error with my_other_service" in full_output
-    assert "--- www.google.com ping statistics ---" in full_output
-    docker.compose.down(timeout=1)
-
-
-def test_compose_logs_stream() -> None:
-    docker = DockerClient(
-        compose_files=[PROJECT_ROOT / "tests/pywhales/components/compose_logs.yml"],
-        compose_compatibility=True,
-    )
-    docker.compose.up(detach=True)
-    time.sleep(15)
-    logs = docker.compose.logs(stream=True)
-    logs = list(logs)
-    assert any("error with my_other_service" in log[1].decode() for log in logs)
-    assert any(
-        "--- www.google.com ping statistics ---" in log[1].decode() for log in logs
-    )
-
-    docker.compose.down(timeout=1)
-
-
-def test_compose_logs_follow() -> None:
-    docker = DockerClient(
-        compose_files=[PROJECT_ROOT / "tests/pywhales/components/compose_logs.yml"],
-        compose_compatibility=True,
-    )
-    docker.compose.up(detach=True)
-
-    signal.signal(signal.SIGALRM, mock_KeyboardInterrupt)
-    signal.alarm(15)
-
-    start = datetime.now()
-    full_output = ""
     try:
-        for _output_type, current_output in docker.compose.logs(
-            follow=True, stream=True
-        ):
-            full_output += current_output.decode()
-        # interrupt the alarm in case the command ends before the timeout
-        signal.alarm(0)
-    # catch and ignore the exception when the command is interruped by the timeout
-    except KeyboardInterrupt:
-        pass
+        with observation(LOGS_POLICY, deadline=project.deadline):
+            project.client.compose.up(detach=hold is not None, quiet=True)
+        yield project
+    except BaseException as error:
+        try:
+            project.remove()
+        except Exception as failure:
+            error.add_note(f"Removing the Compose project also failed: {failure!r}")
+        raise
+    else:
+        project.remove()
 
-    end = datetime.now()
 
-    # 5 seconds because the command can end before the timeout (set to 15 seconds)...
-    # but it is enough to verify that the follow flag was working
-    # otherwise the logs command should completed in much less than 5 seconds
-    assert (end - start).seconds >= 5
+def _read_until(
+    stream: Iterator[tuple[str, bytes]],
+    seen: defaultdict[str, bytearray],
+    wanted: Mapping[bytes, int],
+) -> None:
+    """Read log records into ``seen`` until it holds the wanted markers.
 
-    assert "error with my_other_service" in full_output
-    assert "--- www.google.com ping statistics ---" in full_output
+    ``compose logs`` merges both output channels of a container into its own
+    stdout, so the marker names the container's channel, not the pipe it came on.
 
-    docker.compose.down(timeout=1)
+    Args:
+        stream: A logs stream; reading stops as soon as nothing is missing.
+        seen: Bytes read so far from each pipe of the CLI, extended in place.
+        wanted: Minimum occurrences for each marker, on either pipe.
+
+    Raises:
+        AssertionError: The stream ended, or reached its deadline, first.
+    """
+
+    def missing() -> list[str]:
+        found = {
+            marker: sum(output.count(marker) for output in seen.values())
+            for marker in wanted
+        }
+        return [
+            f"{marker!r} ({found[marker]} of {count})"
+            for marker, count in wanted.items()
+            if found[marker] < count
+        ]
+
+    expired = None
+    try:
+        for pipe, record in stream:
+            seen[pipe] += record
+            if not missing():
+                return
+    except DockerTimeout as error:
+        expired = error
+    if absent := missing():
+        raise AssertionError(
+            f"compose logs never showed {', '.join(absent)}; "
+            f"stdout held {bytes(seen['stdout'])!r}, "
+            f"stderr held {bytes(seen['stderr'])!r}"
+        ) from expired
+
+
+def _assert_buffered_logs(project: _LogsProject) -> None:
+    output = project.client.compose.logs(timeout=project.remaining())
+    for channel, marker in (("stdout", STDOUT_MARKER), ("stderr", STDERR_MARKER)):
+        assert marker.decode() in output, (
+            f"{marker!r}, written to {channel}, is missing from logs(): {output!r}"
+        )
+
+
+def _assert_streamed_logs(project: _LogsProject) -> None:
+    stream = project.stream_logs()
+    _read_until(stream, defaultdict(bytearray), {STDOUT_MARKER: 4, STDERR_MARKER: 2})
+    list(stream)  # A failing exit status surfaces only at the end of the stream.
+
+
+def _assert_followed_logs(project: _LogsProject) -> None:
+    stream = project.stream_logs(follow=True)
+    seen: defaultdict[str, bytearray] = defaultdict(bytearray)
+    # One early marker for each of my_service's 4 replicas: all are waiting.
+    _read_until(stream, seen, {STDOUT_MARKER: 4, STDERR_MARKER: 2})
+    assert not any(LATER_MARKER in output for output in seen.values())
+
+    project.client.compose.execute(
+        "my_service",
+        ["sh", "-c", "test -p /tmp/go && echo go > /tmp/go"],
+        tty=False,
+        timeout=project.remaining(),
+    )
+
+    _read_until(stream, seen, {LATER_MARKER: 1})
+    stream.close()
+    assert stream._process.poll() is not None
+
+
+def test_compose_logs_simple_use_case(docker_client: DockerClient) -> None:
+    with _owned_logs_project(docker_client.client_config.client_call) as project:
+        _assert_buffered_logs(project)
+
+
+def test_compose_logs_stream(docker_client: DockerClient) -> None:
+    with _owned_logs_project(docker_client.client_config.client_call) as project:
+        _assert_streamed_logs(project)
+
+
+def test_compose_logs_follow(docker_client: DockerClient) -> None:
+    with _owned_logs_project(
+        docker_client.client_config.client_call, hold=LOGS_HOLD_SECONDS
+    ) as project:
+        _assert_followed_logs(project)
+
+
+def _fake_logs_cli(
+    tmp_path: Path,
+    *,
+    stderr: str = (STDERR_MARKER.decode() + "\n") * 2,
+    failing: str | None = None,
+) -> tuple[list[str], Path]:
+    return fake_compose_cli(
+        tmp_path,
+        stdout=(STDOUT_MARKER.decode() + "\n") * 4,
+        stderr=stderr,
+        later=LATER_MARKER.decode() + "\n",
+        failing=failing,
+    )
+
+
+def _assert_removed_once(state: Path) -> None:
+    """Check the project ``up`` named got one ``down`` and nothing of it is left."""
+    recorded = calls(state / "calls.jsonl")
+    [up] = [argv for argv in recorded if "up" in argv]
+    [down] = [argv for argv in recorded if "down" in argv]
+    assert down[down.index("--project-name") + 1] == up[up.index("--project-name") + 1]
+    assert down[down.index("down") :] == ["down", "--timeout", "1", "--volumes"]
+    assert list(state.glob("*.created")) == []
+
+
+@pytest.mark.parametrize(
+    ("check", "hold"),
+    [
+        (_assert_buffered_logs, None),
+        (_assert_streamed_logs, None),
+        (_assert_followed_logs, 60),
+    ],
+    ids=["buffered", "streamed", "followed"],
+)
+def test_owned_logs_project_passes_each_live_check_and_is_removed(
+    check: Callable[[_LogsProject], None], hold: int | None, tmp_path: Path
+) -> None:
+    client_call, state = _fake_logs_cli(tmp_path)
+
+    with _owned_logs_project(client_call, hold=hold) as project:
+        check(project)
+
+    up = records(state / "calls.jsonl")[0]
+    assert up["hold"] == ("" if hold is None else str(hold))
+    assert ("--detach" in calls(state / "calls.jsonl")[0]) is (hold is not None)
+    assert all(stream._process.poll() is not None for stream in project.streams)
+    _assert_removed_once(state)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [AssertionError("deliberate"), KeyboardInterrupt()],
+    ids=["failed-assertion", "interrupt"],
+)
+def test_owned_logs_project_is_removed_when_the_body_raises(
+    failure: BaseException, tmp_path: Path
+) -> None:
+    client_call, state = _fake_logs_cli(tmp_path)
+    projects: list[_LogsProject] = []
+
+    with (
+        pytest.raises(type(failure)) as raised,
+        _owned_logs_project(client_call, hold=60) as project,
+    ):
+        projects.append(project)
+        # Attached: the fake now waits for a trigger that never comes.
+        next(project.stream_logs(follow=True))
+        raise failure
+
+    assert raised.value is failure
+    [stream] = projects[0].streams
+    assert stream._process.poll() is not None
+    _assert_removed_once(state)
+
+
+def test_owned_logs_project_after_a_failed_one_finds_nothing_of_it(
+    tmp_path: Path,
+) -> None:
+    client_call, state = _fake_logs_cli(tmp_path)
+    projects: list[_LogsProject] = []
+
+    with (
+        pytest.raises(AssertionError, match="deliberate"),
+        _owned_logs_project(client_call, hold=60) as failed,
+    ):
+        projects.append(failed)
+        next(failed.stream_logs(follow=True))
+        raise AssertionError("deliberate")
+
+    with _owned_logs_project(client_call) as project:
+        [created] = state.glob("*.created")
+        assert created.stem == project.client.client_config.compose_project_name
+        assert created.stem != projects[0].client.client_config.compose_project_name
+        assert projects[0].streams[0]._process.poll() is not None
+        _assert_streamed_logs(project)
+
+    assert list(state.glob("*.created")) == []
+
+
+def test_owned_logs_project_names_a_marker_missing_at_the_deadline(
+    tmp_path: Path,
+) -> None:
+    client_call, state = _fake_logs_cli(tmp_path, stderr="")
+    projects: list[_LogsProject] = []
+
+    with (
+        pytest.raises(AssertionError) as raised,
+        _owned_logs_project(client_call, hold=60) as project,
+    ):
+        projects.append(project)
+        project.deadline = time.monotonic() + 1
+        _assert_followed_logs(project)
+
+    assert f"never showed {STDERR_MARKER!r} (0 of 2);" in str(raised.value)
+    assert isinstance(raised.value.__cause__, DockerTimeout)
+    [stream] = projects[0].streams
+    assert stream._process.poll() is not None
+    _assert_removed_once(state)
+
+
+def test_owned_logs_project_is_removed_when_up_fails_after_creating(
+    tmp_path: Path,
+) -> None:
+    client_call, state = _fake_logs_cli(tmp_path, failing="up")
+
+    with pytest.raises(DockerException) as raised, _owned_logs_project(client_call):
+        pytest.fail("the body must not run when up fails")
+
+    assert "fake compose: up failed" in (raised.value.stderr or "")
+    _assert_removed_once(state)
+
+
+@pytest.mark.parametrize("body_fails", [True, False], ids=["body-fails", "body-passes"])
+def test_owned_logs_project_reports_a_failed_removal(
+    body_fails: bool, tmp_path: Path
+) -> None:
+    client_call, state = _fake_logs_cli(tmp_path, failing="down")
+    body_error = AssertionError("deliberate")
+
+    with (
+        pytest.raises(AssertionError if body_fails else DockerException) as raised,
+        _owned_logs_project(client_call),
+    ):
+        if body_fails:
+            raise body_error
+
+    if body_fails:
+        assert raised.value is body_error
+        assert "Removing the Compose project" in raised.value.__notes__[0]
+    else:
+        assert isinstance(raised.value, DockerException)
+        assert "fake compose: down failed" in (raised.value.stderr or "")
+    assert sum("down" in argv for argv in calls(state / "calls.jsonl")) == 1
 
 
 def test_compose_events() -> None:
