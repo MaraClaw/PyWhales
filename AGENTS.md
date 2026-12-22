@@ -129,7 +129,7 @@ After the build, CI runs `python -m scripts.delivery smoke`. The seal, prepare, 
 ## Safety And Generated Files
 
 - The integration suite is destructive: use a disposable Docker daemon, not one holding valuable containers, images, volumes, or Swarm state.
-- `--no-runtime-skip` only affects the session `docker_client` fixture in `tests/conftest.py`: a missing executable, failed version probe, or timeout fails instead of skipping. CI passes it, but it doesn't gate separately built or global clients, plugins, or the collection-time `compose.is_installed()` skip in `tests/pywhales/components/test_compose.py`, which skips independently. See `tests/AGENTS.md`.
+- `--no-runtime-skip` only affects the session `docker_client` fixture in `tests/conftest.py`: an executable that is missing or can't start, a failed version probe, or a timeout fails instead of skipping, with the reason. CI passes it, but it doesn't gate separately built or global clients, plugins, or the collection-time `compose.is_installed()` skip in `tests/pywhales/components/test_compose.py`, which skips independently. See `tests/AGENTS.md`.
 - `scripts/ci-setup.sh` calls `scripts/add-local-docker-registry.sh`, which overwrites `/etc/docker/daemon.json` and restarts Docker with sudo.
 - That setup also installs plugins; it's CI provisioning, not safe workstation setup. Don't run it casually.
 - `scripts/download-docker-plugins.sh` downloads checksum-pinned Linux amd64 or arm64 plugins into `$DOCKER_CONFIG/cli-plugins` (default `~/.docker/cli-plugins`). Treat it as CI provisioning too.

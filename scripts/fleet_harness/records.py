@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Self, assert_never
 
@@ -28,8 +30,15 @@ from scripts.fleet_contract.workload import (
     Workload,
 )
 
+from .inventory import reconciled
 from .models import Metric, Step
-from .timeline import action_peak_counts, is_ordered, peak_counts, reconcile
+from .timeline import (
+    action_peak_counts,
+    elapsed,
+    is_ordered,
+    peak_counts,
+    reconcile,
+)
 
 
 class OwnedResource(Contract):
@@ -66,6 +75,38 @@ class Distribution(Contract):
     p50_seconds: Amount | None
     p95_seconds: Amount | None
     maximum_seconds: Amount | None
+
+
+def summarize(samples: tuple[Observation, ...]) -> tuple[Distribution, ...]:
+    """Summarize each boundary including failure timings and unavailable counts."""
+    boundaries: tuple[Boundary, ...] = (
+        "queue_wait",
+        "selected_cli",
+        "readiness",
+        "recovery",
+    )
+    summaries: list[Distribution] = []
+    for boundary in boundaries:
+        matching = [sample for sample in samples if sample.boundary == boundary]
+        values = tuple(
+            sorted(sample.seconds for sample in matching if sample.seconds is not None)
+        )
+        summaries.append(
+            Distribution(
+                boundary=boundary,
+                recorded=len(matching),
+                unavailable=sum(sample.seconds is None for sample in matching),
+                values_seconds=values,
+                p50_seconds=values[math.ceil(len(values) * 0.5) - 1]
+                if values
+                else None,
+                p95_seconds=values[math.ceil(len(values) * 0.95) - 1]
+                if values
+                else None,
+                maximum_seconds=values[-1] if values else None,
+            )
+        )
+    return tuple(summaries)
 
 
 class Cleanup(Contract):
@@ -117,6 +158,32 @@ def fingerprint(value: Contract) -> str:
         ensure_ascii=True,
         allow_nan=False,
     ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def operation_digest(steps: Sequence[Step]) -> str:
+    """Hash the operations and retry policies of a plan's steps, in order.
+
+    Runs and imported reports share this projection. Scripted outcomes and
+    timings are left out. Arrival offsets count only in a scheduled plan, and a
+    lease, backoff or jitter setting only where it is declared, so sequential and
+    older reports keep their digests. A match shows consistency, not authenticity.
+    """
+    keys = {
+        "scenario",
+        "endpoint",
+        "action",
+        "asset",
+        "fault",
+        "queue_lease_seconds",
+        "max_queue_attempts",
+        "queue_retry_backoff_seconds",
+        "queue_retry_exponential",
+    }
+    if any(step.arrival_seconds is not None for step in steps):
+        keys.add("arrival_seconds")
+    operations = [step.model_dump(include=keys) for step in steps]
+    encoded = json.dumps(operations, sort_keys=True).encode()
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
@@ -305,6 +372,29 @@ class RunReport(Contract):
         code = reconcile(self)
         if code is not None:
             raise PydanticCustomError(code, code)
+        return self
+
+    @model_validator(mode="after")
+    def coherent_operations(self) -> Self:
+        """Reject steps edited apart from their digest, or a digest on its own."""
+        if self.operation_digest != operation_digest(self.steps):
+            raise PydanticCustomError("operation_digest", "operation_digest")
+        return self
+
+    @model_validator(mode="after")
+    def coherent_measurements(self) -> Self:
+        """Reject summaries or elapsed times that the retained samples do not give."""
+        if self.distributions != summarize(self.samples):
+            raise PydanticCustomError("distribution_samples", "distribution_samples")
+        if not elapsed(self):
+            raise PydanticCustomError("elapsed_times", "elapsed_times")
+        return self
+
+    @model_validator(mode="after")
+    def coherent_cleanup(self) -> Self:
+        """Reject a ledger or cleanup receipt that the live inventory contradicts."""
+        if not reconciled(self):
+            raise PydanticCustomError("cleanup_receipts", "cleanup_receipts")
         return self
 
 

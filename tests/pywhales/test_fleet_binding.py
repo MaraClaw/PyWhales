@@ -77,6 +77,22 @@ def test_export_refuses_changed_declaration_under_same_revision(
         export_result(report, changed)
 
 
+@pytest.mark.parametrize("field", ["namespace", "marker", "kind"])
+def test_export_refuses_resources_that_the_manifest_does_not_own(field: str) -> None:
+    # Given a report whose ledger and cleanup were edited alike, so they agree.
+    raw = json.loads(run(manifest(), plan()).model_dump_json())
+    cleanup = raw["cleanup"]
+    entries = [*raw["ledger"], *cleanup["attempted"], *cleanup["removed"]]
+    assert len(entries) == 3
+    for resource in entries:
+        resource[field] = "volume" if field == "kind" else "someone-else"
+    report = RunReport.model_validate_json(json.dumps(raw))
+
+    # Then only the manifest shows that this run could not have acquired them.
+    with pytest.raises(ExportRefused):
+        export_result(report, manifest())
+
+
 def test_export_accepts_normalized_equivalent_and_preserves_array_order() -> None:
     declaration = manifest()
     raw = json.loads(declaration.model_dump_json())
@@ -294,3 +310,98 @@ def test_comparison_rejects_exponential_candidate_with_changed_policy(
     )
     assert "scope.operation_digest" in decision.mismatches
     assert decision.decision == "no_go" and decision.candidate_launches == 0
+
+
+def policies() -> RunReport:
+    """Return a run whose steps, all launched at once, carry every retry policy."""
+    lease = {"queue_lease_seconds": 1.0, "max_queue_attempts": 3}
+    return run(
+        overlap_manifest(4, "operation_count", 4),
+        overlap_plan(
+            at(0.0),
+            at(0.0) | lease,
+            at(0.0) | lease | {"queue_retry_backoff_seconds": 1.0},
+            at(0.0)
+            | lease
+            | {
+                "queue_retry_exponential": {
+                    "initial_seconds": 1.0,
+                    "max_seconds": 4.0,
+                    "jitter": {"seed": 7, "fraction": 0.5},
+                }
+            },
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("scheduled", "step", "field", "value"),
+    [
+        (False, 0, "scenario", "other"),
+        (False, 0, "endpoint", "example-context"),
+        (False, 0, "action", "pull"),
+        (False, 0, "asset", "other"),
+        (False, 2, "fault", "other"),
+        (True, 0, "scenario", "other"),
+        (True, 1, "queue_lease_seconds", 2.0),
+        (True, 1, "max_queue_attempts", 4),
+        (True, 2, "queue_retry_backoff_seconds", 2.0),
+        (
+            True,
+            3,
+            "queue_retry_exponential",
+            {
+                "initial_seconds": 1.0,
+                "max_seconds": 4.0,
+                "jitter": {"seed": 8, "fraction": 0.5},
+            },
+        ),
+        (False, None, "operation_digest", "sha256:" + "f" * 64),
+        (True, None, "operation_digest", "sha256:" + "f" * 64),
+    ],
+)
+def test_report_import_rejects_a_digest_its_steps_do_not_give(
+    scheduled: bool, step: int | None, field: str, value: object
+) -> None:
+    # Given a report in which one digested step field, or only the digest, changed.
+    report = policies() if scheduled else run(manifest(), plan())
+    raw = json.loads(report.model_dump_json())
+    (raw if step is None else raw["steps"][step])[field] = value
+
+    # When it is imported, then the digest check names the contradiction.
+    with pytest.raises(ValidationError) as caught:
+        RunReport.model_validate_json(json.dumps(raw))
+    assert [error["type"] for error in caught.value.errors()] == ["operation_digest"]
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_operation_digest_survives_omitted_fields_and_ignores_scripted_timings(
+    scheduled: bool,
+) -> None:
+    # Given a valid report, saved without the step fields that hold their defaults.
+    report = policies() if scheduled else run(manifest(), plan())
+    raw = json.loads(report.model_dump_json())
+    for item, step in zip(raw["steps"], report.steps, strict=True):
+        for name in item.keys() - step.model_dump(exclude_defaults=True).keys():
+            del item[name]
+
+    # When it is imported, then it is the same report under the same digest.
+    assert RunReport.model_validate_json(json.dumps(raw)) == report
+
+    # And a retained timing, which the digest excludes, changes nothing about it.
+    for item in raw["steps"]:
+        item.update(local_seconds=0.75, readiness_seconds=0.75)
+    timed = RunReport.model_validate_json(json.dumps(raw))
+    assert timed.steps != report.steps
+    assert timed.operation_digest == report.operation_digest
+
+
+def test_operation_digest_is_checked_apart_from_the_content_binding() -> None:
+    raw = json.loads(run(manifest(), plan()).model_dump_json())
+    raw["steps"][0]["scenario"] = "other"
+    del raw["binding"]
+
+    with pytest.raises(ValidationError) as unbound:
+        RunReport.model_validate_json(json.dumps(raw))
+
+    assert [error["type"] for error in unbound.value.errors()] == ["operation_digest"]

@@ -1,13 +1,12 @@
 """Deterministic in-memory driver; never imports a process or network adapter."""
 
-from collections import OrderedDict, defaultdict
-from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal, assert_never
 
 from scripts.fleet_contract.results import Outcome
 from scripts.fleet_contract.workload import Boundary
 
+from .inventory import Inventory
 from .models import Plan, Step
 from .records import Cleanup, Observation, OwnedResource
 
@@ -55,51 +54,16 @@ class Operation:
         return self.phases[-1][1]
 
 
-class Inventory:
-    """Live owned identities in acquisition order, indexed by slot and endpoint.
+def reach(now: float, seconds: float, deadline: float) -> tuple[float, float]:
+    """Return the clock after `seconds`, cut at `deadline`, and the seconds spent.
 
-    Membership, removal and `latest` take constant time, so a long run never
-    rescans the inventory. Identities compare by value, as the list this
-    replaces did; each is unique per launch (`fake-<submission>`).
+    A cut lands on the deadline itself: adding the remaining time to `now` can
+    round to either side of it, and work cut short would then not time out.
     """
-
-    def __init__(self) -> None:
-        """Start empty."""
-        self.order: OrderedDict[OwnedResource, None] = OrderedDict()
-        self.by_slot: defaultdict[tuple[str, str], OrderedDict[OwnedResource, None]] = (
-            defaultdict(OrderedDict)
-        )
-
-    def __contains__(self, resource: object) -> bool:
-        """Report whether this exact identity is live."""
-        return resource in self.order
-
-    def __iter__(self) -> Iterator[OwnedResource]:
-        """Yield the live identities, oldest acquisition first."""
-        return iter(self.order)
-
-    def __len__(self) -> int:
-        """Return the number of live identities."""
-        return len(self.order)
-
-    def add(self, resource: OwnedResource) -> None:
-        """Record an acquisition as the newest of its slot and endpoint."""
-        self.order[resource] = None
-        self.by_slot[resource.slot, resource.endpoint][resource] = None
-
-    def remove(self, resource: OwnedResource) -> None:
-        """Forget a live identity; the previous one of its slot becomes the latest."""
-        del self.order[resource]
-        del self.by_slot[resource.slot, resource.endpoint][resource]
-
-    def latest(self, slot: str, endpoint: str) -> OwnedResource | None:
-        """Return the newest live identity of the slot at the effective endpoint."""
-        group = self.by_slot.get((slot, endpoint))
-        return None if group is None else next(reversed(group), None)
-
-    def newest_first(self) -> tuple[OwnedResource, ...]:
-        """Snapshot the live identities, newest first, to remove while walking."""
-        return tuple(reversed(self.order))
+    remaining = max(0.0, deadline - now)
+    if seconds >= remaining:
+        return max(now, deadline), remaining
+    return now + seconds, seconds
 
 
 class FakeDriver:
@@ -115,8 +79,7 @@ class FakeDriver:
 
     def advance(self, seconds: float, deadline: float) -> float:
         """Consume only remaining simulated time, including exact deadline edges."""
-        elapsed = min(seconds, max(0.0, deadline - self.now))
-        self.now += elapsed
+        self.now, elapsed = reach(self.now, seconds, deadline)
         return elapsed
 
     def begin(self, step: Step, launch: Launch) -> Operation:
@@ -153,8 +116,7 @@ class FakeDriver:
         for phase, seconds in scripted:
             if seconds is None:
                 continue
-            span = min(seconds, max(0.0, launch.deadline - at))
-            at += span
+            at, span = reach(at, seconds, launch.deadline)
             phases.append((phase, at))
             spans.append(span)
         return Operation(
@@ -180,7 +142,11 @@ class FakeDriver:
         return None
 
     def finish(self, operation: Operation) -> tuple[Observation, ...]:
-        """Settle a drained operation: commit a removal in time, then record samples."""
+        """Settle a drained operation: commit a removal in time, then record samples.
+
+        Samples start and end at clock readings. Deriving one from a duration would
+        round at the scale of the clock and contradict the receipt far from zero.
+        """
         step, launch, end = operation.step, operation.launch, operation.end
         outcome = operation.outcome
         if step.action == "remove" and outcome == "succeeded" and end < launch.deadline:
@@ -190,23 +156,17 @@ class FakeDriver:
                 outcome = "failed"
         if end >= launch.deadline:
             outcome = "timed_out"
-        start, queue_end = launch.arrival, operation.admitted
+        arrival, admitted = launch.arrival, operation.admitted
+        local_end = operation.phases[0][1]
+        ready_end = local_end if operation.ready is None else operation.phases[1][1]
         values: list[Value] = [
-            ("queue_wait", launch.queue, start, queue_end),
-            ("selected_cli", operation.local, queue_end, queue_end + operation.local),
-            (
-                "readiness",
-                operation.ready,
-                start,
-                queue_end + operation.local
-                if operation.ready is None
-                else start + operation.ready,
-            ),
+            ("queue_wait", launch.queue, arrival, admitted),
+            ("selected_cli", operation.local, admitted, local_end),
+            ("readiness", operation.ready, arrival, ready_end),
         ]
         if step.action == "fault":
-            values.append(
-                ("recovery", operation.recovery, end - (operation.recovery or 0.0), end)
-            )
+            recovering = end if operation.recovery is None else admitted
+            values.append(("recovery", operation.recovery, recovering, end))
         return observations(step, launch, outcome, values)
 
     def lapse(

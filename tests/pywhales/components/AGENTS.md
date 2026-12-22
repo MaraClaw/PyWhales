@@ -36,6 +36,8 @@ For wrapper edits, read the production [component](../../../pywhales/components/
 - Buildx driver fixtures and imagetools call the global `docker` client; cases without `docker_client` remain unmarked. A patched test body can still enter live builder-selection fixtures.
 - Imagetools `dry_run=True` still launches the installed plugin and can use registry sources; it isn't a mock boundary.
 - `test_compose_build_with_dependencies` copies inputs to `tmp_path` but uses project `withdeps-test` and deletes/rebuilds fixed tags `withdeps_db` and `withdeps_app`.
+- The three live `test_compose_logs_*` cases share `_owned_logs_project`: unique project, one deadline, and streams closed plus `down --volumes` on every exit. `test_owned_logs_project_*` drive it without a daemon through `compose_logs_fakes.py`. `compose logs` writes a container's stdout and stderr both to its own stdout, so the marker text, not the pipe, identifies the container channel.
+- In `compose_logs.yml`, `my_service` waits on `/tmp/go` only when `PYWHALES_LOGS_HOLD` is set; otherwise it stays up 2 seconds, because `test_docker_compose_up_no_attach_services` shares the file and has to find it running.
 
 ## Explicit daemon-free samples
 

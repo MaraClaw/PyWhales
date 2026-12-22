@@ -26,6 +26,7 @@ from pywhales.telemetry import (
     TelemetryRecord,
 )
 from pywhales.utils import MappedProcessStream, stream_stdout_and_stderr
+from tests.pywhales.stand_ins import assert_not_rescued, rescued
 
 
 def command(
@@ -522,7 +523,10 @@ def test_stream_budget_overflow_finishes_telemetry_once_as_limit() -> None:
         stream = stream_stdout_and_stderr(
             command(
                 records,
-                "import os,threading; os.write(1,b'abcdefgh'); threading.Event().wait()",
+                rescued(
+                    "import os,threading; os.write(1,b'abcdefgh'); "
+                    "threading.Event().wait()"
+                ),
             )
         )
     try:
@@ -537,10 +541,12 @@ def test_stream_budget_overflow_finishes_telemetry_once_as_limit() -> None:
         completed = completion(records)
         assert completed.outcome == "limit"
         assert completed.return_code == stream._process.returncode
+        assert_not_rescued(completed.return_code)
         assert (completed.stdout_bytes, completed.stderr_bytes) == (5, 0)
         assert list(stream) == []
         assert completion(records) is completed
     finally:
+        stream._process.kill()
         stream.close()
 
 
@@ -551,17 +557,26 @@ def test_close_after_stream_overflow_keeps_the_limit_outcome() -> None:
         stream = stream_stdout_and_stderr(
             command(
                 records,
-                "import os,threading; os.write(2,b'abcdefgh'); threading.Event().wait()",
+                rescued(
+                    "import os,threading; os.write(2,b'abcdefgh'); "
+                    "threading.Event().wait()"
+                ),
             )
         )
-    assert stream._released.wait(timeout=3)
+    try:
+        assert stream._released.wait(timeout=3)
 
-    stream.close()
+        stream.close()
 
-    assert completion(records).outcome == "limit"
-    with pytest.raises(ObservationLimitError):
-        next(stream)
-    assert completion(records).outcome == "limit"
+        completed = completion(records)
+        assert completed.outcome == "limit"
+        assert_not_rescued(completed.return_code)
+        with pytest.raises(ObservationLimitError):
+            next(stream)
+        assert completion(records).outcome == "limit"
+    finally:
+        stream._process.kill()
+        stream.close()
 
 
 def test_stream_budget_cut_short_by_a_deadline_keeps_the_earlier_stop() -> None:

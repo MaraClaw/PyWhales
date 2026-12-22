@@ -1,5 +1,92 @@
 # Changelog
 
+## 1.4.6
+
+### Behavior Changes And Fixes
+
+- `pywhales.test_utils.set_cache_validity_period()` now restores the previous
+  resource-cache validity period when its block raises or is interrupted. It
+  used to restore only after a normal exit, so one failure left the override in
+  place for the rest of the process. A nested use restores the enclosing override
+  first, and the setting is still process-wide. No other code in the installed
+  package changed since 1.4.5.
+- Offline fleet manifests now reject a repeated asset ID with exit status 2,
+  across kinds and ownership modes and even in identical entries. Such a manifest
+  used to load, although authorization and slot lookup could read different
+  entries for the same ID. Give each asset its own ID to migrate. That changes the
+  manifest fingerprint, so a report saved from the old manifest still imports but
+  can't be exported. Other manifests load, serialize and hash as before.
+- Importing an offline fleet report now recomputes what the report derives from
+  its own records. The operation digest must match the retained steps, the
+  distributions must match the samples, the load, cleanup and total times must
+  agree with the sample intervals and stop reasons, and the cleanup receipts must
+  match the resources still live after the load. A report that fails is rejected
+  before `export` or `decide` uses it. `export` also refuses resources whose
+  namespace, marker or kind isn't the manifest's. These checks show that a report
+  is consistent, not that it is authentic.
+- A queue lease too short to move the simulated clock, such as `1e-15` at `16.0`,
+  now times out once without launching instead of retrying at the same instant.
+  Saved reports that recorded such retries no longer import, so run the plan
+  again.
+- The offline fleet simulator no longer loses precision at large clock offsets.
+  Work cut short by a deadline ends exactly on it and times out, samples start and
+  end at clock readings, and `load_elapsed_seconds` is read just before cleanup
+  instead of being derived from the total. A scheduled load stopped by a launched
+  step scripted as `cancelled` no longer fails report validation.
+- Fleet assessment percentiles take their nearest rank from the decimal the
+  fraction is written as. The float product `0.55 * 100` is slightly above 55, so
+  the 0.55 percentile of 100 values picked the 56th value instead of the 55th.
+- Fleet manifests find overlapping address pools with one sorted scan instead of
+  comparing every pair, and capped exponential retry delays take constant time for
+  any attempt number. Results are unchanged.
+
+### Documentation
+
+- The consumer skill now explains that `compose.logs(stream=True)` labels every
+  container line `"stdout"`, because Compose writes both container channels to its
+  own stdout, and shows how to read each container's logs when the channel
+  matters. It also explains that `stack.remove()` returns before the stack is
+  gone, that `detach=False` waits only for task states, and what to poll before
+  reusing the stack name.
+- `python -m docs.autogen` now fails and names the page when a guide template is
+  missing, instead of publishing an empty page. If installing the new tree fails,
+  the previous one is put back. If that fails too, it is kept in
+  `docs/.generated_sources-backup-*` and the error names it.
+- `python -m docs.autogen --live-examples` checks every example page and its
+  marker before it runs any provider, limits each CLI launch to 300 seconds, and
+  shares one Ubuntu image and one Swarm membership across the run. It removes a
+  network, config or service whose create command failed after Docker had created
+  it, and a cleanup failure no longer hides the original error.
+
+### Release Process
+
+- The `seal`, `prepare`, `confirm`, `release` and `pages` delivery commands check
+  every environment variable they read before the first request, directory or
+  file. A missing, empty or malformed one, including a `GH_TOKEN` with spaces or
+  non-ASCII characters, exits with status 1 and names the variable, never its
+  value.
+- A new push to a pull request cancels that pull request's earlier CI run. Branch
+  pushes never cancel or replace each other's runs.
+- CI provisioning waits up to 60 seconds for the Docker daemon to answer after its
+  restart and stops before installing plugins if it doesn't. The final
+  `docker info` check is limited to 30 seconds.
+- The Docker plugin installer limits each download to 120 seconds, accepts a last
+  checksum row without a newline, and refuses a directory where a plugin belongs.
+  If activation fails or is interrupted, it restores the previous plugins.
+  `scripts/install-uv.sh` runs the uv installer only after a complete, nonempty
+  download.
+- The Windows CI job also runs the real-pipe tests for paused output, deadlines,
+  cancellation and blocked uploads.
+
+### Internals
+
+- `scripts/benchmark_docker_overhead.py` uses the locked project dependencies, so
+  `uv run --offline --locked` and the project interpreter report the same counts.
+- Integration tests wait for registry readiness and for complete stack and Swarm
+  teardown instead of sleeping. Compose log tests no longer need public network
+  access and always remove their project. Stand-in CLIs in the runtime tests end
+  on their own timer, so a missed stop fails the test instead of hanging the job.
+
 ## 1.4.5
 
 ### Behavior Changes And Fixes

@@ -1,10 +1,12 @@
 """Conditional no-go and semantic comparison behavior with no candidate launches."""
 
+import json
 import socket
 import subprocess
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
 from scripts.fleet_harness.experiment import Baseline, Comparison, Experiment, decide
 from scripts.fleet_harness.runner import run
@@ -70,17 +72,23 @@ def test_matched_simulation_when_contracts_agree_does_not_authorize_adoption() -
     ],
 )
 def test_semantic_mismatch_when_candidate_is_faster_rejects(field: str) -> None:
-    result = run(manifest(), plan())
+    # Given a candidate whose operations take a tenth of the scripted CLI time.
+    recipe = plan()
+    faster = tuple(
+        step.model_copy(update={"local_seconds": step.local_seconds / 10})
+        for step in recipe.steps
+    )
     contract = semantics()
     candidate = contract.model_copy(
         update={field: ("v2.0",) if field == "api_versions" else "incompatible"}
     )
     comparison = Comparison(
-        cli=result,
-        candidate=result.model_copy(update={"elapsed_seconds": 0.01}),
+        cli=run(manifest(), recipe),
+        candidate=run(manifest(), recipe.model_copy(update={"steps": faster})),
         cli_contract=contract,
         candidate_contract=candidate,
     )
+    assert comparison.candidate.elapsed_seconds < comparison.cli.elapsed_seconds
 
     decision = decide(Experiment(comparison=comparison))
 
@@ -93,11 +101,12 @@ def test_semantic_mismatch_when_candidate_is_faster_rejects(field: str) -> None:
 
 
 def test_scope_mismatch_when_operation_inputs_change_rejects() -> None:
-    result = run(manifest(), plan())
-    candidate = result.model_copy(update={"operation_digest": "sha256:" + "f" * 64})
+    recipe = plan()
+    first = recipe.steps[0].model_copy(update={"scenario": "other"})
+    changed = recipe.model_copy(update={"steps": (first, *recipe.steps[1:])})
     comparison = Comparison(
-        cli=result,
-        candidate=candidate,
+        cli=run(manifest(), recipe),
+        candidate=run(manifest(), changed),
         cli_contract=semantics(),
         candidate_contract=semantics(),
     )
@@ -184,3 +193,36 @@ def test_matched_simulation_when_duration_finishes_is_not_incomplete() -> None:
     assert decision.comparison_status == "matched_simulation"
     assert decision.mismatches == () and decision.decision == "no_go"
     assert decision.candidate_launches == 0
+
+
+@pytest.mark.parametrize("route", ["cli", "candidate"])
+@pytest.mark.parametrize("defect", ["step", "digest"])
+def test_experiment_rejects_an_operation_digest_copied_between_routes(
+    route: str, defect: str
+) -> None:
+    # Given two valid runs of one manifest that differ in one operation.
+    recipe = plan()
+    first = recipe.steps[0].model_copy(update={"scenario": "other"})
+    changed = recipe.model_copy(update={"steps": (first, *recipe.steps[1:])})
+    experiment = Experiment(
+        comparison=Comparison(
+            cli=run(manifest(), recipe),
+            candidate=run(manifest(), changed),
+            cli_contract=semantics(),
+            candidate_contract=semantics(),
+        )
+    )
+
+    # When one side is made to look like the other by copying its digest or steps.
+    raw = json.loads(experiment.model_dump_json())
+    sides = raw["comparison"]
+    other = sides["candidate" if route == "cli" else "cli"]
+    name = "operation_digest" if defect == "digest" else "steps"
+    sides[route][name] = other[name]
+
+    # Then the import fails on that side, before anything is compared.
+    with pytest.raises(ValidationError) as caught:
+        Experiment.model_validate_json(json.dumps(raw))
+    assert [(error["type"], error["loc"]) for error in caught.value.errors()] == [
+        ("operation_digest", ("comparison", route))
+    ]

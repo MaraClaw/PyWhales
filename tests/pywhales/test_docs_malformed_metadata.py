@@ -26,6 +26,7 @@ DEMOS: Final[dict[Demo, Callable[[], str]]] = {
     "images": docs_utils.generate_code_demo_images,
     "plugins": docs_utils.generate_code_demo_plugins,
 }
+pytestmark = pytest.mark.usefixtures("launches")
 IDENTIFIER: Final = UUID(int=0)
 RESOURCE_NAME: Final = f"pywhales-docs-{IDENTIFIER.hex}"
 PLUGIN_NAME: Final = "mochoa/s3fs-volume-plugin"

@@ -8,13 +8,18 @@ import runpy
 import sys
 from pathlib import Path
 from shutil import copytree
-from typing import Final
+from typing import TYPE_CHECKING, Final
+from unittest.mock import MagicMock
 
 import pytest
 from pytest_mock import MockerFixture
 
 from docs import autogen, docs_utils
+from pywhales.exceptions import DockerTimeout
 from pywhales.utils import PROJECT_ROOT
+
+if TYPE_CHECKING:
+    from tests.pywhales.conftest import FakeDockerCLI, Launches
 
 EXAMPLES: Final = (
     "plugins",
@@ -30,12 +35,13 @@ EXAMPLES: Final = (
 
 
 @pytest.fixture
-def docs_root(tmp_path: Path, mocker: MockerFixture) -> Path:
+def docs_root(tmp_path: Path, mocker: MockerFixture, launches: Launches) -> Path:
     """Copy templates into a temporary project and reject external operations.
 
     Args:
         tmp_path: Per-test project root owned by pytest.
         mocker: Redirects generator paths and disables real Docker/subprocess use.
+        launches: Routes bounded launches to the rejecting subprocess replacement.
 
     Returns:
         The root containing the copied docs/template tree.
@@ -46,6 +52,16 @@ def docs_root(tmp_path: Path, mocker: MockerFixture) -> Path:
     mocker.patch.object(docs_utils, "docker", spec_set=())
     mocker.patch("subprocess.run", side_effect=AssertionError("external command"))
     return tmp_path
+
+
+def mock_providers(mocker: MockerFixture) -> list[MagicMock]:
+    """Replace every live provider so a test can assert that none ran."""
+    return [
+        mocker.patch.object(
+            docs_utils, f"generate_code_demo_{example}", return_value=example
+        )
+        for example in EXAMPLES
+    ]
 
 
 def snapshot_tree(root: Path) -> list[tuple[Path, bytes | None]]:
@@ -134,6 +150,105 @@ def test_generator_removes_stale_entries_when_replacing_existing_tree(
     }
 
 
+def fail_renames(
+    mocker: MockerFixture, destination: Path, failures: dict[str, BaseException]
+) -> None:
+    """Raise once for each named publication rename: aside, install or restore."""
+    rename = Path.rename
+
+    def failing(source: Path, target: Path) -> Path:
+        if source == destination:
+            step = "aside"
+        elif source.name == destination.name:
+            step = "install"
+        else:
+            step = "restore"
+        if (error := failures.pop(step, None)) is not None:
+            raise error
+        return rename(source, target)
+
+    mocker.patch.object(Path, "rename", autospec=True, side_effect=failing)
+
+
+@pytest.mark.parametrize(
+    ("step", "failure"),
+    [
+        ("aside", OSError("aside")),
+        ("install", OSError("install")),
+        ("install", KeyboardInterrupt()),
+    ],
+)
+def test_generator_restores_previous_tree_when_publication_fails(
+    step: str, failure: BaseException, docs_root: Path, mocker: MockerFixture
+) -> None:
+    destination = docs_root / "docs" / "generated_sources"
+    autogen.mkdoc_autogen()
+    (destination / "retired.bin").write_bytes(b"\x00\xff")
+    previous = snapshot_tree(docs_root / "docs")
+    fail_renames(mocker, destination, {step: failure})
+
+    with pytest.raises(type(failure)) as raised:
+        autogen.mkdoc_autogen()
+
+    assert raised.value is failure
+    assert snapshot_tree(docs_root / "docs") == previous
+
+    autogen.mkdoc_autogen()
+
+    assert not (destination / "retired.bin").exists()
+    assert set((docs_root / "docs").iterdir()) == {
+        docs_root / "docs" / "template",
+        destination,
+    }
+
+
+def test_generator_keeps_reported_backup_when_restoring_also_fails(
+    docs_root: Path, mocker: MockerFixture
+) -> None:
+    destination = docs_root / "docs" / "generated_sources"
+    autogen.mkdoc_autogen()
+    (destination / "retired.bin").write_bytes(b"\x00\xff")
+    previous = snapshot_tree(destination)
+    install, restore = OSError("install"), OSError("restore")
+    fail_renames(mocker, destination, {"install": install, "restore": restore})
+
+    with pytest.raises(ExceptionGroup) as raised:
+        autogen.mkdoc_autogen()
+
+    assert raised.value.exceptions == (install, restore)
+    (backup,) = (
+        path for path in (docs_root / "docs").iterdir() if path.name != "template"
+    )
+    assert str(backup) in str(raised.value)
+    assert snapshot_tree(backup) == previous
+
+    autogen.mkdoc_autogen()
+
+    assert destination.is_dir()
+    assert snapshot_tree(backup) == previous
+
+
+@pytest.mark.parametrize("failure", [OSError("install"), KeyboardInterrupt()])
+def test_generator_leaves_no_partial_tree_when_first_publication_fails(
+    failure: BaseException, docs_root: Path, mocker: MockerFixture
+) -> None:
+    destination = docs_root / "docs" / "generated_sources"
+    previous = snapshot_tree(docs_root / "docs")
+    fail_renames(mocker, destination, {"install": failure})
+
+    with pytest.raises(type(failure)):
+        autogen.mkdoc_autogen()
+
+    assert snapshot_tree(docs_root / "docs") == previous
+
+    autogen.mkdoc_autogen()
+
+    assert set((docs_root / "docs").iterdir()) == {
+        docs_root / "docs" / "template",
+        destination,
+    }
+
+
 def test_generator_preserves_guide_body_when_template_name_differs(
     docs_root: Path,
 ) -> None:
@@ -164,6 +279,72 @@ def test_generator_renders_api_when_template_is_intentionally_absent(
     assert (
         rendered.strip() == "## ::: pywhales.components.context.cli_wrapper.ContextCLI"
     )
+
+
+@pytest.mark.parametrize(
+    ("template", "page"),
+    [
+        ("user_guide/admission.md", "user_guide/admission.md"),
+        (
+            "user_guide/running_pydocker_inside_a_container.md",
+            "user_guide/running_pywhales_inside_a_container.md",
+        ),
+    ],
+)
+def test_generator_rejects_missing_guide_template_before_any_live_call(
+    template: str, page: str, docs_root: Path, mocker: MockerFixture
+) -> None:
+    autogen.mkdoc_autogen()
+    missing = docs_root / "docs" / "template" / template
+    missing.unlink()
+    previous = snapshot_tree(docs_root / "docs")
+    providers = mock_providers(mocker)
+
+    with pytest.raises(FileNotFoundError) as raised:
+        autogen.mkdoc_autogen(live_examples=True)
+
+    assert page in str(raised.value)
+    assert str(missing) in str(raised.value)
+    assert snapshot_tree(docs_root / "docs") == previous
+    for provider in providers:
+        provider.assert_not_called()
+
+
+def test_live_generation_rejects_late_page_without_marker_before_any_provider(
+    docs_root: Path, mocker: MockerFixture
+) -> None:
+    autogen.mkdoc_autogen()
+    template = docs_root / "docs" / "template" / "objects" / "services.md"
+    template.write_text(
+        template.read_text(encoding="utf-8").replace("@INSERT_GENERATED_CODE@", ""),
+        encoding="utf-8",
+    )
+    previous = snapshot_tree(docs_root / "docs")
+    providers = mock_providers(mocker)
+
+    with pytest.raises(ValueError, match=r"services\.md"):
+        autogen.mkdoc_autogen(live_examples=True)
+
+    assert snapshot_tree(docs_root / "docs") == previous
+    for provider in providers:
+        provider.assert_not_called()
+
+
+def test_live_examples_reject_missing_late_page_before_rewriting_any(
+    docs_root: Path, mocker: MockerFixture
+) -> None:
+    destination = docs_root / "docs" / "generated_sources"
+    autogen.md_generate(autogen.pages, docs_root / "docs" / "template", destination)
+    (destination / "objects" / "services.md").unlink()
+    previous = snapshot_tree(destination)
+    providers = mock_providers(mocker)
+
+    with pytest.raises(FileNotFoundError, match=r"services\.md"):
+        docs_utils.add_all_code_examples(destination, live_examples=True)
+
+    assert snapshot_tree(destination) == previous
+    for provider in providers:
+        provider.assert_not_called()
 
 
 @pytest.mark.parametrize("api", ["generator", "examples", "cli"])
@@ -219,6 +400,20 @@ def test_generation_preserves_previous_tree_when_live_provider_fails(
     assert snapshot_tree(docs_root / "docs") == previous
     first_provider.assert_called_once_with()
     later_provider.assert_not_called()
+
+
+def test_generation_preserves_previous_tree_when_live_command_stalls(
+    docs_root: Path, docker_cli: FakeDockerCLI
+) -> None:
+    autogen.mkdoc_autogen()
+    (docs_root / "docs/generated_sources/retired.bin").write_bytes(b"\x00\xff")
+    previous = snapshot_tree(docs_root / "docs")
+    docker_cli.stalled = {"buildx ls"}
+
+    with pytest.raises(DockerTimeout):
+        autogen.mkdoc_autogen(live_examples=True)
+
+    assert snapshot_tree(docs_root / "docs") == previous
 
 
 @pytest.mark.parametrize("published", [False, True])

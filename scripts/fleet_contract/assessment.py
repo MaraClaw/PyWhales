@@ -1,5 +1,6 @@
 """Population-aware measurement completeness and preregistered criteria."""
 
+import fractions
 from collections import Counter
 from math import ceil
 
@@ -33,6 +34,17 @@ class Assessment(Contract):
     missing: tuple[Token, ...]
     failed: bool
     distributions: tuple[DistributionReport, ...]
+
+
+def nearest_rank(ordered: list[float], fraction: float) -> float:
+    """Return the nearest-rank value at `fraction` of nonempty ordered values.
+
+    The rank is computed from the decimal the fraction is written as (its
+    shortest JSON form), because a float product such as `0.55 * 100` can land
+    just above the rank it means. Zero selects the minimum and one the maximum.
+    """
+    rank = ceil(fractions.Fraction(repr(fraction)) * len(ordered))
+    return ordered[max(1, rank) - 1]
 
 
 def assess(
@@ -89,10 +101,7 @@ def assess(
             missing.add("latency_excluded")
         percentiles = (
             tuple(
-                Percentile(
-                    fraction=fraction,
-                    seconds=values[max(0, ceil(fraction * len(values)) - 1)],
-                )
+                Percentile(fraction=fraction, seconds=nearest_rank(values, fraction))
                 for fraction in requirement.percentiles
             )
             if values

@@ -1,6 +1,7 @@
 """Strict simulation inputs and resolved contributor declarations."""
 
 import hashlib
+import math
 import struct
 from collections.abc import Sequence
 from typing import Annotated, Final, Literal, Self, assert_never
@@ -92,19 +93,23 @@ class QueueRetryExponential(Contract):
         return self
 
     def delay(self, attempt: int, submission: int = 1) -> float:
-        """Return `min(max, initial * 2**(attempt - 1))` by capped doubling.
+        """Return `min(max, initial * 2**(attempt - 1))` in constant time.
 
-        The cap is reached within a few thousand doublings of any finite float,
-        so a large `attempt` neither loops long nor overflows. Declared jitter
-        then lowers the capped delay for this `submission`; the delay never
-        exceeds `max_seconds`, and `submission` is ignored without jitter.
+        The distance between the binary exponents of the two bounds tells whether
+        the cap is passed, so `ldexp` only ever scales to a finite value: exactly,
+        subnormal initial delays included. No `attempt` loops, overflows or builds
+        a large power here. Declared jitter then lowers the capped delay for this
+        `submission`, hashing both numbers as unsigned 64-bit integers; the delay
+        never exceeds `max_seconds`, and `submission` is ignored without jitter.
         """
-        delay = self.initial_seconds
-        for _ in range(attempt - 1):
-            if delay >= self.max_seconds - delay:
-                delay = self.max_seconds
-                break
-            delay *= 2
+        doublings = attempt - 1
+        _, first = math.frexp(self.initial_seconds)
+        _, last = math.frexp(self.max_seconds)
+        delay = (
+            self.max_seconds
+            if doublings > last - first
+            else min(self.max_seconds, math.ldexp(self.initial_seconds, doublings))
+        )
         if self.jitter is None:
             return delay
         return self.jitter.apply(delay, submission, attempt)
@@ -348,13 +353,13 @@ def deadline_reasons(manifest: RunnableManifest) -> tuple[str, ...]:
             assert_never(unreachable)
 
 
-def exhausted(manifest: RunnableManifest, now: float, submitted: int) -> bool:
+def exhausted(workload: Workload, now: float, submitted: int) -> bool:
     """Report whether a short script ended before the declared termination threshold."""
-    match manifest.workload.termination:
+    match workload.termination:
         case "duration":
-            return now < manifest.workload.duration_seconds
+            return now < workload.duration_seconds
         case "operation_count":
-            return submitted < (manifest.workload.termination_operations or 0)
+            return submitted < (workload.termination_operations or 0)
         case unreachable:
             assert_never(unreachable)
 
@@ -395,6 +400,8 @@ def authorize(manifest: RunnableManifest, plan: Plan) -> tuple[str, ...]:
         reasons.append("opt_in_required")
     if plan.provider != "fake":
         reasons.append("real_adapter_unqualified")
+    if not manifest.ownership.unambiguous:
+        reasons.append("asset_ambiguous")
     auth = manifest.authorization
     aliases = {
         alias.name: alias.effective_endpoint for alias in manifest.platform.aliases

@@ -6,6 +6,7 @@ benchmark itself substitutes subprocess responses and denies process launches.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -21,9 +22,8 @@ from scripts.benchmark_docker_overhead import (
     run_benchmark,
 )
 
-SCRIPT: Final = (
-    Path(__file__).resolve().parents[2] / "scripts" / "benchmark_docker_overhead.py"
-)
+ROOT: Final = Path(__file__).resolve().parents[2]
+SCRIPT: Final = ROOT / "scripts" / "benchmark_docker_overhead.py"
 
 
 def test_counts_when_real_library_uses_simulated_execution(
@@ -87,6 +87,42 @@ def test_json_schema_when_cli_runs_without_docker(tmp_path: Path) -> None:
         timing = scenario["simulated_wrapper_timing"]
         assert set(timing) == {"min_ns", "median_ns", "max_ns"}
         assert 0 <= timing["min_ns"] <= timing["median_ns"] <= timing["max_ns"]
+
+
+def test_uv_and_interpreter_launches_report_the_same_counts() -> None:
+    uv = shutil.which("uv")
+    assert uv is not None
+    launches = (
+        [uv, "run", "--offline", "--locked", "scripts/benchmark_docker_overhead.py"],
+        [sys.executable, "scripts/benchmark_docker_overhead.py"],
+    )
+
+    reports = []
+    for launch in launches:
+        completed = subprocess.run(
+            [*launch, "--repetitions", "2"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        data = json.loads(completed.stdout)
+        assert data["schema_version"] == 1
+        assert data["docker_executed"] is False
+        for scenario in data["scenarios"]:
+            del scenario["simulated_wrapper_timing"]
+        reports.append(data["scenarios"])
+
+    assert reports[0] == reports[1]
+    assert [scenario["name"] for scenario in reports[0]] == [
+        "bake_default",
+        "bake_without_config",
+        "build_image",
+        "build_push",
+        "build_export",
+    ]
 
 
 def test_fake_execution_when_image_id_file_is_requested(tmp_path: Path) -> None:

@@ -1,13 +1,8 @@
 """Preflight-gated offline execution with bounded load and exact cleanup."""
 
-import hashlib
-import json
-import math
 import platform
 from importlib.metadata import version
 from typing import Literal
-
-from scripts.fleet_contract.workload import Boundary
 
 from .fake import FakeDriver, Launch
 from .models import (
@@ -24,7 +19,6 @@ from .models import (
 from .records import (
     Binding,
     Cleanup,
-    Distribution,
     Environment,
     Load,
     Observation,
@@ -32,42 +26,12 @@ from .records import (
     RunReport,
     Schedule,
     fingerprint,
+    operation_digest,
+    summarize,
     terminal_outcomes,
 )
 from .scheduler import Simulation
 from .slots import AssetLimit, Slots
-
-
-def summarize(samples: tuple[Observation, ...]) -> tuple[Distribution, ...]:
-    """Summarize each boundary including failure timings and unavailable counts."""
-    boundaries: tuple[Boundary, ...] = (
-        "queue_wait",
-        "selected_cli",
-        "readiness",
-        "recovery",
-    )
-    summaries: list[Distribution] = []
-    for boundary in boundaries:
-        matching = [sample for sample in samples if sample.boundary == boundary]
-        values = tuple(
-            sorted(sample.seconds for sample in matching if sample.seconds is not None)
-        )
-        summaries.append(
-            Distribution(
-                boundary=boundary,
-                recorded=len(matching),
-                unavailable=sum(sample.seconds is None for sample in matching),
-                values_seconds=values,
-                p50_seconds=values[math.ceil(len(values) * 0.5) - 1]
-                if values
-                else None,
-                p95_seconds=values[math.ceil(len(values) * 0.95) - 1]
-                if values
-                else None,
-                maximum_seconds=values[-1] if values else None,
-            )
-        )
-    return tuple(summaries)
 
 
 def sequential(manifest: RunnableManifest, plan: Plan, driver: FakeDriver) -> Load:
@@ -112,7 +76,7 @@ def sequential(manifest: RunnableManifest, plan: Plan, driver: FakeDriver) -> Lo
             manifest.workload.termination_operations or 0
         ):
             break
-    if not reasons and exhausted(manifest, driver.now, submitted):
+    if not reasons and exhausted(manifest.workload, driver.now, submitted):
         reasons.append("plan_exhausted")
     return Load(tuple(samples), submitted, tuple(reasons))
 
@@ -129,6 +93,7 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
         "rejected" if reasons else "completed"
     )
     driver: FakeDriver | None = None
+    load_elapsed = 0.0
     load = Load(
         (),
         0,
@@ -153,27 +118,12 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
                 else sequential(manifest, plan, driver)
             )
         finally:
+            load_elapsed = driver.now
             cleanup = driver.cleanup(plan, manifest.budgets.cleanup_timeout_seconds)
         reasons.extend(load.reasons)
         if cleanup.residual:
             reasons.append("cleanup_residual")
         status = "stopped" if reasons else "completed"
-    keys = {"scenario", "endpoint", "action", "asset", "fault"}
-    if plan.scheduled:
-        keys.add("arrival_seconds")
-    keys.update(
-        {
-            "queue_lease_seconds",
-            "max_queue_attempts",
-            "queue_retry_backoff_seconds",
-            "queue_retry_exponential",
-        }
-    )
-    operations = [step.model_dump(include=keys) for step in plan.steps]
-    operation_digest = (
-        "sha256:"
-        + hashlib.sha256(json.dumps(operations, sort_keys=True).encode()).hexdigest()
-    )
     environment = Environment(
         python=platform.python_version(),
         library=version("pywhales"),
@@ -186,7 +136,7 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
         reasons=tuple(sorted(set(reasons))),
         manifest_revision=manifest.identity.revision,
         workload_digest=manifest.identity.workload_digest,
-        operation_digest=operation_digest,
+        operation_digest=operation_digest(plan.steps),
         workload=manifest.workload,
         repetitions=plan.repetitions,
         steps=plan.steps,
@@ -208,6 +158,6 @@ def run(manifest: RunnableManifest, plan: Plan) -> RunReport:
         ledger=tuple(driver.ledger) if driver else (),
         cleanup=cleanup,
         elapsed_seconds=driver.now if driver else 0.0,
-        load_elapsed_seconds=(driver.now - cleanup.elapsed_seconds) if driver else 0.0,
+        load_elapsed_seconds=load_elapsed,
         schedule=load.schedule,
     )

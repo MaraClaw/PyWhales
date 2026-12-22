@@ -53,6 +53,16 @@ from pywhales.telemetry import CompletionRecord, LaunchRecord, TelemetryRecord
 from pywhales.utils import run, stream_stdout_and_stderr
 from tests.pywhales.components.log_cap_fakes import KILLED
 from tests.pywhales.process_groups import Grandchild, holder, stdin_from
+from tests.pywhales.stand_ins import (
+    RESCUE_AFTER,
+    assert_not_rescued,
+    reap,
+    recorded_children,
+    rescued,
+)
+
+# A stand-in that only the runtime under test is expected to end.
+WAITS = rescued("import threading; threading.Event().wait()")
 
 
 def policy(response: int = 1024, argv: int = 65536) -> InspectionPolicy:
@@ -206,51 +216,31 @@ def test_expired_scope_never_launches(tmp_path: Path) -> None:
     assert not marker.exists()
 
 
-def test_cancellation_interrupts_read_and_reaps_child() -> None:
+def test_cancellation_interrupts_read_and_reaps_child(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
     cancel = Event()
-    processes: list[subprocess.Popen[bytes]] = []
-    popen = subprocess.Popen
-
-    def launch(
-        args: list[str],
-        *,
-        stdout: int,
-        stderr: int,
-        env: Mapping[str, str],
-        pass_fds: Sequence[int],
-        start_new_session: bool,
-    ) -> subprocess.Popen[bytes]:
-        process = popen(
-            args,
-            stdout=stdout,
-            stderr=stderr,
-            env=env,
-            pass_fds=pass_fds,
-            start_new_session=start_new_session,
-        )
-        processes.append(process)
-        return process
-
     timer = Thread(target=lambda: (time.sleep(0.3), cancel.set()))
     timer.start()
     try:
         with (
-            patch("pywhales._bounded_capture.subprocess.Popen", side_effect=launch),
             pytest.raises(ObservationCancelled),
             observation(policy(), cancel=cancel),
         ):
-            run([sys.executable, "-c", "import threading; threading.Event().wait()"])
+            run([sys.executable, "-c", WAITS])
     finally:
-        timer.join()
-    assert len(processes) == 1
-    process = processes[0]
-    assert process.returncode is not None
+        timer.join(timeout=5)
+        assert not timer.is_alive()
+    (process,) = children
+    assert_released(process)
     assert process.stdout is not None and process.stdout.closed
     assert process.stderr is not None and process.stderr.closed
 
 
 @pytest.mark.parametrize("selected_first", [True, False])
-def test_earliest_deadline_wins(selected_first: bool) -> None:
+def test_earliest_deadline_wins(
+    selected_first: bool, children: list[subprocess.Popen[bytes]]
+) -> None:
     expected = DockerTimeout if selected_first else ObservationTimeout
     with (
         pytest.raises(expected),
@@ -259,13 +249,17 @@ def test_earliest_deadline_wins(selected_first: bool) -> None:
         ),
     ):
         run(
-            [sys.executable, "-c", "import threading; threading.Event().wait()"],
+            [sys.executable, "-c", WAITS],
             timeout=0.2 if selected_first else 2,
         )
+    (process,) = children
+    assert_released(process)
 
 
 @pytest.mark.parametrize("raw", [False, True])
-def test_selected_timeout_preserves_partial_output_and_diagnostics(raw: bool) -> None:
+def test_selected_timeout_preserves_partial_output_and_diagnostics(
+    raw: bool, children: list[subprocess.Popen[bytes]]
+) -> None:
     secret = "partial-secret"
     config = ClientConfig(client_call=[sys.executable], raw_diagnostics=raw)
     with pytest.raises(DockerTimeout) as failure, observation(policy()):
@@ -273,12 +267,17 @@ def test_selected_timeout_preserves_partial_output_and_diagnostics(raw: bool) ->
             [
                 *config.docker_cmd,
                 "-c",
-                f"import os,threading; os.write(1,{secret.encode()!r}); threading.Event().wait()",
+                rescued(
+                    f"import os,threading; os.write(1,{secret.encode()!r}); "
+                    "threading.Event().wait()"
+                ),
             ],
             timeout=0.5,
         )
     assert failure.value.stdout == secret
     assert (secret in str(failure.value)) is raw
+    (process,) = children
+    assert_released(process)
 
 
 @pytest.mark.parametrize("raw", [False, True])
@@ -321,10 +320,13 @@ def test_scope_deadline_interrupts_descendant_pipe_after_direct_child_exit(
     status_read, status_write = os.pipe()
     try:
         code = (
-            "import os,sys\n"
+            "import os,select,sys\n"
             "release,status=map(int,sys.argv[1:])\n"
             "if os.fork()==0:\n"
-            " os.write(status,b'R'); os.read(release,1); os._exit(0)\n"
+            " os.write(status,b'R')\n"
+            f" if not select.select([release],[],[],{RESCUE_AFTER!r})[0]:\n"
+            "  os.write(status,b'X')\n"
+            " os._exit(0)\n"
             "os._exit(0)\n"
         )
         with (
@@ -341,6 +343,7 @@ def test_scope_deadline_interrupts_descendant_pipe_after_direct_child_exit(
         os.close(release_read)
         os.close(status_write)
         os.close(release_write)
+        # An X here means the descendant left on its own: the deadline was missed.
         assert os.read(status_read, 1) == b""
         os.close(status_read)
 
@@ -457,36 +460,42 @@ def test_capture_notices_exit_independently_of_pipe_eof_without_polling(
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descriptors")
 def test_selected_timeout_waits_for_the_remaining_time_in_one_wait(
-    ready_timeouts: list[float | None],
+    ready_timeouts: list[float | None], children: list[subprocess.Popen[bytes]]
 ) -> None:
     before = set(threading.enumerate())
 
     with observation(policy()), pytest.raises(DockerTimeout):
-        run(
-            [sys.executable, "-c", "import threading; threading.Event().wait()"],
-            timeout=0.6,
-        )
+        run([sys.executable, "-c", WAITS], timeout=0.6)
 
     assert 1 <= len(ready_timeouts) <= 2
     assert ready_timeouts[0] is not None and 0.3 < ready_timeouts[0] <= 0.6
     assert set(threading.enumerate()) == before
+    (process,) = children
+    assert_released(process)
 
 
-def test_cancel_token_keeps_bounded_waits(ready_timeouts: list[float | None]) -> None:
+def test_cancel_token_keeps_bounded_waits(
+    ready_timeouts: list[float | None], children: list[subprocess.Popen[bytes]]
+) -> None:
     cancel = Event()
-    capture = capture_in_thread(
-        [sys.executable, "-c", "import threading; threading.Event().wait()"],
-        cancel=cancel,
-    )
-    time.sleep(0.3)
+    capture = capture_in_thread([sys.executable, "-c", WAITS], cancel=cancel)
+    try:
+        time.sleep(0.3)
 
-    cancel.set()
-    capture.thread.join(3)
+        cancel.set()
+        capture.thread.join(3)
 
-    assert not capture.thread.is_alive()
-    assert isinstance(capture.outcome[0], ObservationCancelled)
-    assert ready_timeouts
-    assert all(timeout is not None and timeout <= 0.05 for timeout in ready_timeouts)
+        assert not capture.thread.is_alive()
+        assert isinstance(capture.outcome[0], ObservationCancelled)
+        assert ready_timeouts
+        assert all(
+            timeout is not None and timeout <= 0.05 for timeout in ready_timeouts
+        )
+        (process,) = children
+        assert_released(process)
+    finally:
+        reap(children)
+        capture.thread.join(timeout=5)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX readiness descriptors")
@@ -678,31 +687,8 @@ def test_idle_bound_leaves_descendant_alive_when_pipes_reach_eof(scoped: bool) -
 
 
 def test_capture_helper_start_failure_unwinds_child_and_pipes(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, children: list[subprocess.Popen[bytes]]
 ) -> None:
-    processes: list[subprocess.Popen[bytes]] = []
-    popen = subprocess.Popen
-
-    def launch(
-        args: list[str],
-        *,
-        stdout: int,
-        stderr: int,
-        env: Mapping[str, str],
-        pass_fds: Sequence[int],
-        start_new_session: bool,
-    ) -> subprocess.Popen[bytes]:
-        process = popen(
-            args,
-            stdout=stdout,
-            stderr=stderr,
-            env=env,
-            pass_fds=pass_fds,
-            start_new_session=start_new_session,
-        )
-        processes.append(process)
-        return process
-
     class FailingThread(Thread):
         @override
         def start(self) -> None:
@@ -711,14 +697,10 @@ def test_capture_helper_start_failure_unwinds_child_and_pipes(
     monkeypatch.setattr(pywhales._readiness, "Thread", FailingThread)
     before = set(threading.enumerate())
 
-    with (
-        patch("pywhales._bounded_capture.subprocess.Popen", side_effect=launch),
-        observation(policy()),
-        pytest.raises(RuntimeError),
-    ):
-        run([sys.executable, "-c", "import threading; threading.Event().wait()"])
+    with observation(policy()), pytest.raises(RuntimeError):
+        run([sys.executable, "-c", WAITS])
 
-    (process,) = processes
+    (process,) = children
     assert process.returncode == -signal.SIGKILL
     assert process.stdout is not None and process.stdout.closed
     assert process.stderr is not None and process.stderr.closed
@@ -786,7 +768,7 @@ def test_unobserved_capture_setup_failure_kills_the_child_before_reaping_it(
 
 
 COUNT_STDIN = "import sys; sys.stdout.write(str(len(sys.stdin.buffer.read())))"
-NEVER_READS_STDIN = "import threading; threading.Event().wait()"
+NEVER_READS_STDIN = WAITS
 
 
 def stdin_policy(limit: int, *, response: int = 1024) -> InspectionPolicy:
@@ -805,39 +787,8 @@ def pieces(payload: bytes, size: int) -> Iterator[bytes]:
 
 @pytest.fixture
 def children() -> Generator[list[subprocess.Popen[bytes]]]:
-    """Record scoped captured, stream, and archive children, stdin pipe included."""
-    processes: list[subprocess.Popen[bytes]] = []
-    popen = subprocess.Popen
-
-    def launch(
-        args: list[str],
-        *,
-        stdout: int,
-        stderr: int | None,
-        env: Mapping[str, str],
-        pass_fds: Sequence[int] = (),
-        stdin: int | None = None,
-        bufsize: int = -1,
-        start_new_session: bool = False,
-    ) -> subprocess.Popen[bytes]:
-        process = popen(
-            args,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            env=env,
-            pass_fds=pass_fds,
-            bufsize=bufsize,
-            start_new_session=start_new_session,
-        )
-        processes.append(process)
-        return process
-
-    with (
-        patch("pywhales._bounded_capture.subprocess.Popen", side_effect=launch),
-        patch("pywhales.utils.Popen", side_effect=launch),
-        patch("pywhales.components.image.cli_wrapper.Popen", side_effect=launch),
-    ):
+    """Record the launched children and reap any a failing case left behind."""
+    with recorded_children() as processes:
         yield processes
 
 
@@ -850,8 +801,8 @@ def owned_threads_end() -> Generator[None]:
 
 
 def assert_released(process: subprocess.Popen[bytes]) -> None:
-    """Check the child was reaped and none of its pipes is left open."""
-    assert process.returncode is not None
+    """Check the child was reaped, not by its rescue timer, and its pipes closed."""
+    assert_not_rescued(process.returncode)
     assert all(
         pipe.closed
         for pipe in (process.stdin, process.stdout, process.stderr)
@@ -1020,6 +971,7 @@ def test_a_blocked_upload_stops_on_its_first_stop_and_reaps_the_child(
     finally:
         if canceller is not None:
             canceller.join(timeout=10)
+            assert not canceller.is_alive()
 
     assert 0 < scopes[0].stdin_accounts[0].consumed < len(payload)
     assert_released(children[0])
@@ -1204,7 +1156,10 @@ def test_interrupted_child_is_reaped_without_refunding_its_launch(
                 [
                     sys.executable,
                     "-c",
-                    "import threading; print('ready', flush=True); threading.Event().wait()",
+                    rescued(
+                        "import threading; print('ready', flush=True); "
+                        "threading.Event().wait()"
+                    ),
                 ]
             )
         cancel.clear()
@@ -1297,21 +1252,12 @@ def test_copied_contexts_compete_for_shared_child_slots_and_reuse_after_close(
         try:
             with observation(replace(bounds, max_concurrent_children=1)):
                 start.wait(timeout=5)
-                outcomes.append(
-                    stream_stdout_and_stderr(
-                        [
-                            sys.executable,
-                            "-c",
-                            "import threading; threading.Event().wait()",
-                        ]
-                    )
-                )
+                outcomes.append(stream_stdout_and_stderr([sys.executable, "-c", WAITS]))
         except BaseException as error:
             outcomes.append(error)
 
     with observation(bounds) as state:
         workers = [Thread(target=copy_context().run, args=(launch,)) for _ in range(6)]
-        streams: list[ProcessStream] = []
         try:
             for worker in workers:
                 worker.start()
@@ -1336,8 +1282,9 @@ def test_copied_contexts_compete_for_shared_child_slots_and_reuse_after_close(
             assert state.launch_accounts[0].consumed == 3
             assert state.child_accounts[0].consumed == 1
         finally:
-            for stream in streams:
-                stream.close()
+            for value in outcomes:
+                if isinstance(value, ProcessStream):
+                    value.close()
         assert state.child_accounts[0].consumed == 0
     assert len(children) == 3
     for child in children:
@@ -1491,9 +1438,7 @@ def test_lazy_save_releases_at_reap_before_resume_and_close_never_releases_twice
             assert owners[0]._scope is iterator
             assert owners[0]._reaper is not None
             assert owners[0]._remaining() is None
-            with stream_stdout_and_stderr(
-                [sys.executable, "-c", "import threading; threading.Event().wait()"]
-            ):
+            with stream_stdout_and_stderr([sys.executable, "-c", WAITS]):
                 saved.close()
                 saved.close()
                 assert iterator.child_accounts[0].consumed == 1
@@ -1519,7 +1464,9 @@ def test_terminal_child_paths_return_capacity_without_refunding_attempts(
     code = (
         "raise SystemExit(7)"
         if ending == "exit"
-        else "import os, threading; os.write(1,b'ready\\n'); threading.Event().wait()"
+        else rescued(
+            "import os, threading; os.write(1,b'ready\\n'); threading.Event().wait()"
+        )
     )
     client = DockerClient(client_call=[sys.executable, "-c", code])
     bounds = replace(
@@ -1655,9 +1602,7 @@ def test_partial_worker_and_pipe_setup_failure_reaps_before_returning_capacity(
     def failing_blocking(fd: int, blocking: bool) -> None:
         raise RuntimeError("pipe setup")
 
-    client = DockerClient(
-        client_call=[sys.executable, "-c", "import threading; threading.Event().wait()"]
-    )
+    client = DockerClient(client_call=[sys.executable, "-c", WAITS])
     bounds = replace(policy(), max_concurrent_children=1, max_total_launch_attempts=2)
     with observation(bounds) as state:
         with monkeypatch.context() as setup:
@@ -1953,16 +1898,17 @@ def test_archive_save_ending_exactly_at_the_aggregate_succeeds_with_no_lock_held
     assert state.io_accounts[0].consumed == 6
 
 
+FLOODS_AND_WAITS = rescued(
+    "import os,threading; os.write(1,b'x'*100); threading.Event().wait()"
+)
+
+
 @pytest.mark.usefixtures("owned_threads_end")
-def test_archive_save_overflow_reaps_the_child_and_never_charges_its_drain() -> None:
+def test_archive_save_overflow_reaps_the_child_and_never_charges_its_drain(
+    children: list[subprocess.Popen[bytes]],
+) -> None:
     owners: list[ArchiveDeadline] = []
-    client = DockerClient(
-        client_call=[
-            sys.executable,
-            "-c",
-            "import os,threading; os.write(1,b'x'*100); threading.Event().wait()",
-        ]
-    )
+    client = DockerClient(client_call=[sys.executable, "-c", FLOODS_AND_WAITS])
     with (
         patch.object(client.image, "inspect", return_value=[]),
         patch(
@@ -1972,9 +1918,13 @@ def test_archive_save_overflow_reaps_the_child_and_never_charges_its_drain() -> 
         observation(aggregate_policy(10)) as state,
     ):
         archive = client.image.save("sample")
-        with pytest.raises(ObservationLimitError) as failure:
-            next(archive)
-        assert list(archive) == []
+        assert isinstance(archive, Generator)
+        try:
+            with pytest.raises(ObservationLimitError) as failure:
+                next(archive)
+            assert list(archive) == []
+        finally:
+            archive.close()
 
     (owner,) = owners
     assert (failure.value.reason, failure.value.limit, failure.value.measured) == (
@@ -1985,20 +1935,15 @@ def test_archive_save_overflow_reaps_the_child_and_never_charges_its_drain() -> 
     # The watchdog drained the other 89 bytes for telemetry without charging them.
     assert (state.io_accounts[0].consumed, owner.stdout_bytes) == (11, 100)
     assert owner.process.returncode is not None and not owner.thread.is_alive()
+    assert_released(children[0])
 
 
 @pytest.mark.usefixtures("owned_threads_end")
 @pytest.mark.parametrize("diagnostics", [None, 4])
 def test_archive_stream_budget_wins_a_same_read_tie_with_the_aggregate(
-    diagnostics: int | None,
+    diagnostics: int | None, children: list[subprocess.Popen[bytes]]
 ) -> None:
-    client = DockerClient(
-        client_call=[
-            sys.executable,
-            "-c",
-            "import os,threading; os.write(1,b'x'*100); threading.Event().wait()",
-        ]
-    )
+    client = DockerClient(client_call=[sys.executable, "-c", FLOODS_AND_WAITS])
     bounds = replace(
         policy(),
         max_total_stream_bytes=5,
@@ -2014,6 +1959,8 @@ def test_archive_stream_budget_wins_a_same_read_tie_with_the_aggregate(
 
     assert (failure.value.reason, failure.value.limit) == ("total_stream", 5)
     assert state.stream_accounts[0].consumed == state.io_accounts[0].consumed == 6
+    (process,) = children
+    assert_released(process)
 
 
 LOAD_SAMPLE = "import sys; sys.stdin.buffer.read(); print('Loaded image: sample')"
@@ -3135,7 +3082,7 @@ def test_observed_run_stop_kills_the_cli_process_group(
             if stop == "cancel":
                 canceller.start()
             run(
-                [sys.executable, "-c", holder(tail), *grandchild.argv],
+                [sys.executable, "-c", holder(rescued(tail)), *grandchild.argv],
                 pass_fds=grandchild.fds,
                 input=b"",
                 timeout=0.5 if stop == "deadline" else None,

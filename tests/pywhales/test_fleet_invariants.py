@@ -1,13 +1,19 @@
 """Regression boundaries for complete offline evidence, never qualification."""
 
 import json
+import random
+from ipaddress import IPv4Network, IPv6Network
+from itertools import combinations
 from pathlib import Path
+from sys import monitoring
+from types import CodeType
 from typing import Final, Literal, assert_never
 
 import pytest
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from scripts.fleet_contract.__main__ import safe_errors
+from scripts.fleet_contract.platform import Ownership, Topology
 from scripts.fleet_contract.report import Evidence, classify
 from scripts.fleet_contract.results import RunResult, Sample
 
@@ -309,3 +315,171 @@ def test_observed_versions_rejected_when_they_contain_pending_markers(
 
     with pytest.raises(ValidationError):
         Evidence.model_validate_json(raw)
+
+
+def ownership(*assets: tuple[str, str], cap: int = 9) -> str:
+    """Return the fixture evidence owning one asset per (ID, template) pair."""
+    data = JSON_OBJECT.validate_json((FIXTURES / "synthetic-runnable.json").read_text())
+    ledger = data["ownership"]
+    assert isinstance(ledger, dict) and isinstance(ledger["assets"], list)
+    templates = dict(zip(("removable", "borrowed"), ledger["assets"], strict=True))
+    rows: list[JsonValue] = []
+    for name, template in assets:
+        row = templates[template]
+        assert isinstance(row, dict)
+        rows.append({**row, "id": name})
+    ledger.update(assets=rows, maximum_created_assets=cap)
+    auth = data["authorization"]
+    assert isinstance(auth, dict)
+    auth["maximum_created_assets"] = cap
+    return changed((("manifest", data),))
+
+
+@pytest.mark.parametrize(
+    "assets",
+    [
+        (("shared", "borrowed"), ("shared", "removable")),
+        (("shared", "removable"), ("shared", "borrowed")),
+        (("shared", "removable"), ("shared", "removable")),
+        (("shared", "borrowed"), ("other", "removable"), ("shared", "borrowed")),
+    ],
+)
+def test_asset_ledger_rejects_a_repeated_id_in_any_order_kind_or_ownership(
+    assets: tuple[tuple[str, str], ...],
+) -> None:
+    with pytest.raises(ValidationError) as caught:
+        Evidence.model_validate_json(ownership(*assets))
+
+    assert "duplicate_asset" in {error["type"] for error in caught.value.errors()}
+
+
+def test_asset_ledger_accepts_distinct_ids_of_one_kind_and_keeps_the_cap() -> None:
+    assets = (("first", "removable"), ("second", "removable"), ("kept", "borrowed"))
+
+    evidence = Evidence.model_validate_json(ownership(*assets, cap=2))
+
+    assert isinstance(evidence.manifest.ownership, Ownership)
+    assert [asset.id for asset in evidence.manifest.ownership.assets] == [
+        "first",
+        "second",
+        "kept",
+    ]
+    with pytest.raises(ValidationError) as caught:
+        Evidence.model_validate_json(ownership(*assets, cap=1))
+    assert "asset_cap" in {error["type"] for error in caught.value.errors()}
+
+
+def pools(ipv4: tuple[str, ...], ipv6: tuple[str, ...]) -> dict[str, JsonValue]:
+    """Return the fixture topology with these pools in this order."""
+    data = JSON_OBJECT.validate_json((FIXTURES / "synthetic-runnable.json").read_text())
+    topology = data["topology"]
+    assert isinstance(topology, dict)
+    return {
+        **topology,
+        "ipv4": bool(ipv4),
+        "ipv6": bool(ipv6),
+        "ipv4_pools": list(ipv4),
+        "ipv6_pools": list(ipv6),
+    }
+
+
+def test_pool_overlap_matches_a_pairwise_reference_over_shuffled_families() -> None:
+    # Given small address spaces, so duplicates, containment and neighbors all occur.
+    rng = random.Random(33)
+    decisions: set[bool] = set()
+
+    for _ in range(400):
+        ipv4 = tuple(
+            f"192.0.2.{rng.randrange(2 ** (p - 24)) << (32 - p)}/{p}"
+            for p in rng.choices(range(26, 33), k=rng.randrange(4))
+        )
+        ipv6 = tuple(
+            f"2001:db8::{rng.randrange(2 ** (p - 120)) << (128 - p):x}/{p}"
+            for p in rng.choices(range(122, 129), k=rng.randrange(4))
+        )
+        if not ipv4 and not ipv6:
+            continue
+
+        # When a topology declares them, in a random order.
+        raw = json.dumps(pools(ipv4, ipv6))
+        overlapping = any(
+            left.overlaps(right)
+            for family in (map(IPv4Network, ipv4), map(IPv6Network, ipv6))
+            for left, right in combinations(family, 2)
+        )
+
+        # Then the decision equals comparing every pair, and the order survives.
+        decisions.add(overlapping)
+        if overlapping:
+            with pytest.raises(ValidationError) as caught:
+                Topology.model_validate_json(raw)
+            assert {error["type"] for error in caught.value.errors()} == {
+                "topology_bounds"
+            }
+        else:
+            kept = json.loads(Topology.model_validate_json(raw).model_dump_json())
+            assert (kept["ipv4_pools"], kept["ipv6_pools"]) == (
+                [str(IPv4Network(pool)) for pool in ipv4],
+                [str(IPv6Network(pool)) for pool in ipv6],
+            )
+    assert decisions == {True, False}
+
+
+@pytest.mark.parametrize(
+    ("ipv4", "ipv6", "accepted"),
+    [
+        (("192.0.2.128/25", "192.0.2.0/25"), (), True),
+        (("192.0.2.0/24", "198.51.100.0/24", "192.0.2.0/24"), (), False),
+        (("192.0.2.64/26", "198.51.100.0/24", "192.0.2.0/24"), (), False),
+        ((), ("2001:db8:1::/48", "2001:db8::/48"), True),
+        ((), ("2001:db8:0:7::/64", "2001:db9::/32", "2001:db8::/32"), False),
+        (("0.0.0.0/8",), ("::/8",), True),
+    ],
+)
+def test_pools_accept_adjacent_ranges_and_reject_duplicate_or_contained_ones(
+    ipv4: tuple[str, ...], ipv6: tuple[str, ...], accepted: bool
+) -> None:
+    raw = json.dumps(pools(ipv4, ipv6))
+
+    if accepted:
+        assert Topology.model_validate_json(raw)
+    else:
+        with pytest.raises(ValidationError) as caught:
+            Topology.model_validate_json(raw)
+        assert {error["type"] for error in caught.value.errors()} == {"topology_bounds"}
+
+
+def test_disjoint_pool_validation_work_grows_slower_than_a_pairwise_scan() -> None:
+    # Given disjoint networks of both families, declared in a random order.
+    def declared(count: int) -> str:
+        order = random.Random(count).sample(range(count), count)
+        return json.dumps(
+            pools(
+                tuple(f"10.{n >> 8}.{n & 255}.0/24" for n in order),
+                tuple(f"2001:db8:0:{n:x}::/64" for n in order),
+            )
+        )
+
+    def work(count: int) -> int:
+        """Count the bytecode instructions that validating this many pools runs."""
+        raw, tool, executed = declared(count), 3, 0
+
+        def step(_code: CodeType, _offset: int) -> None:
+            nonlocal executed
+            executed += 1
+
+        monitoring.use_tool_id(tool, "pool-validation")
+        try:
+            monitoring.register_callback(tool, monitoring.events.INSTRUCTION, step)
+            monitoring.set_events(tool, monitoring.events.INSTRUCTION)
+            Topology.model_validate_json(raw)
+        finally:
+            monitoring.set_events(tool, monitoring.events.NO_EVENTS)
+            monitoring.free_tool_id(tool)
+        return executed
+
+    # When the declaration grows eightfold.
+    small, large = work(32), work(256)
+
+    # Then the work grows with it, far from the 64 times of comparing every pair.
+    assert small > 32 and large <= 16 * small

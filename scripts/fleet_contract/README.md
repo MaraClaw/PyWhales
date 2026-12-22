@@ -78,8 +78,11 @@ Runtime checks reject:
 - Distribution bounds/shape/sample contradictions, incompatible units, operation
   shares not summing to one, duplicate actions, impossible concurrency or
   duration/operation-count termination contradictions.
-- Disabled/missing IP families/pools, overlapping pools, IPv6 MTU below 1280 or
-  MTU above 65535, destructive teardown of borrowed/persistent assets, and a
+- Disabled/missing IP families/pools, pools of one family that share an address
+  in any declaration order (duplicate and contained networks included; adjacent
+  ranges are fine), IPv6 MTU below 1280 or MTU above 65535.
+- A repeated asset ID, across kinds and ownership modes and even in identical
+  entries, destructive teardown of borrowed/persistent assets, and a
   created-asset ledger larger than its declared maximum.
 - Mismatched measurement populations, duplicate boundaries/metrics/percentiles,
   absent boundaries, omitted budgeted metrics or missing budget percentiles.
@@ -154,6 +157,17 @@ strict models (`missing` at `$.latency.N.samples.M.submission`), never reinterpr
 Link violations report fixed codes with field names and indices only. If results
 written before this change ever need to stay readable, version the result then.
 
+**Schema-version decision: version 1 does not move for unique asset IDs either.**
+An asset ID names one slot with one owner and one retention rule. A repeated ID
+never had a defined meaning: authorization could find a removable entry while slot
+lookup used a borrowed one. No field, unit or default changed, and the JSON Schema
+is the same. Manifests that repeat an ID used to load and are now rejected, drafts
+included, with exit 2 and an `invalid` code under `ownership`. Give each asset
+its own ID to migrate one. That changes the manifest's content fingerprint and the
+original no longer loads, so a simulation report saved from it still imports but
+can't be exported: rerun the simulation under the migrated manifest. Manifests
+without a repeated ID load, serialize and hash as before.
+
 Result files bind manifest revision, support row, observed versions,
 authorization reference, run namespace and safe endpoint aliases. They retain
 population counts, all terminal outcomes, raw per-outcome seconds, exclusion
@@ -183,7 +197,9 @@ never contribute to measured distributions.
 
 Percentiles use nearest rank over all observed, non-excluded seconds, including
 failure timings, alongside expected/recorded/measured/excluded counts and the raw
-outcomes. Percentile 0 selects the minimum; 1 selects the maximum. Missing,
+outcomes. The rank comes from the decimal the fraction is written as, not from a
+float product, so 0.55 of 100 values selects the 55th and any larger fraction the
+56th. Percentile 0 selects the minimum; 1 selects the maximum. Missing,
 excluded, zero-sized required populations, absent metrics/receipts, revision or
 environment mismatches, early stopping, incomplete stability collection and
 unexpected residual assets prevent completeness. Failed numerical budgets can

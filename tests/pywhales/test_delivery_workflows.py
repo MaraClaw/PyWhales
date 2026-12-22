@@ -4,11 +4,15 @@ All distribution archives and site files are synthetic. No test publishes,
 dispatches, deploys, runs Docker or contacts a production service.
 """
 
+import ast
 import base64
+import contextlib
 import io
 import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -19,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import IO, BinaryIO, override
 
 import pytest
@@ -86,6 +91,7 @@ PYPI = "https://pypi.org/pypi/pywhales/0.6.1/json"
 INTEGRITY = "https://pypi.org/integrity/pywhales/0.6.1"
 NOTES = "### Added\n\n- Sealed release notes."
 CHANGELOG = f"# Changelog\n\n## 0.6.1\n\n{NOTES}\n\n## 0.6.0\n\n- Earlier release.\n"
+TOKEN = "inert-delivery-token"
 
 
 def provenance_bundle(filename: str, digest: str) -> dict[str, JsonValue]:
@@ -372,9 +378,13 @@ class Service(Transport):
 
 
 @pytest.fixture
-def service(monkeypatch: pytest.MonkeyPatch) -> Service:
+def service(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Service:
     instance = Service()
     for key, value in {
+        "GH_TOKEN": TOKEN,
+        "GITHUB_OUTPUT": str(tmp_path_factory.mktemp("step") / "output"),
         "GITHUB_REPOSITORY": "owner/repo",
         "GITHUB_REPOSITORY_ID": "1",
         "GITHUB_RUN_ID": "200",
@@ -691,6 +701,49 @@ def test_native_arm64_smoke_job_is_required_and_runs_the_modern_suite() -> None:
     ].needs
 
 
+PIPE_MODULE = "tests/pywhales/test_telemetry_stop_runtime.py"
+PIPE_CASES = (
+    "test_a_paused_stand_in_delivers_exact_bytes_up_to_eof",
+    "test_real_deadline_projects_the_same_reason_across_execution_families",
+    "test_cancellation_stops_a_silent_stand_in",
+    "test_a_blocked_upload_is_stopped",
+    "test_a_missed_stop_fails_the_deadline_case_through_its_rescue",
+)
+
+
+def test_windows_job_runs_the_real_pipe_cases_beside_its_other_checks() -> None:
+    jobs = workflow_jobs()
+    job = jobs["build-windows"]
+    steps = [" ".join(s.split()) for s in re.split(r"(?m)^      - ", job.text)[1:]]
+    cases = " ".join(f"{PIPE_MODULE}::{case}" for case in PIPE_CASES)
+
+    assert job.names == {"build-windows"}
+    assert job.runs_on == "windows-latest"
+    assert job.keys == {"runs-on", "steps"}
+    assert job.ident in jobs["delivery-eligible"].needs
+    assert "name: Install locked dependencies run: uv sync --locked" in steps
+    # Whole steps, so a condition, a filter or an ignored failure can't slip in.
+    assert steps[-3:] == [
+        "name: Test capped pipe capture run: uv run --locked pytest -q "
+        f"{PIPE_MODULE}::test_client_capture_cap_records_one_response_stop",
+        "name: Test pipe pauses and shutdown run: >- "
+        f"uv run --locked pytest -vv -ra {cases}",
+        "name: Run single test run: | uv run --locked pytest -vv --no-runtime-skip "
+        "tests/pywhales/components/test_volume.py::test_simple_volume",
+    ]
+
+
+def test_windows_pipe_cases_have_no_way_to_skip() -> None:
+    module = ast.parse((ROOT / PIPE_MODULE).read_text(encoding="utf-8"))
+    names = {node.id for node in ast.walk(module) if isinstance(node, ast.Name)}
+    names |= {n.attr for n in ast.walk(module) if isinstance(n, ast.Attribute)}
+
+    assert set(PIPE_CASES) <= {
+        node.name for node in module.body if isinstance(node, ast.FunctionDef)
+    }
+    assert names.isdisjoint({"skip", "skipif", "importorskip", "xfail", "pytestmark"})
+
+
 def test_release_notes_job_is_a_dedicated_required_check() -> None:
     jobs = workflow_jobs()
     job, neighbor = jobs["release-notes"], jobs["build-distributions"]
@@ -708,6 +761,88 @@ def test_release_notes_job_is_a_dedicated_required_check() -> None:
     assert "release-notes" in jobs["delivery-eligible"].needs
     assert "  pull_request: {}" in triggers
     assert "  push:\n    branches:\n      - main" in triggers
+
+
+def concurrency(workflow: Path) -> dict[str, str]:
+    """Return the workflow-level `concurrency` settings, folded lines joined."""
+    head = workflow.read_text().split("\njobs:\n", 1)[0]
+    block = re.search(r"(?m)^concurrency:\n((?:  .+\n?)+)", head)
+    assert block, f"{workflow.name} has no workflow-level concurrency"
+    return {
+        str(key): " ".join(value.strip().removeprefix(">-").split())
+        for key, value in re.findall(
+            r"(?m)^  ([\w-]+):(.*(?:\n    .+)*)", block.group(1)
+        )
+    }
+
+
+def evaluate(template: str, github: SimpleNamespace) -> object:
+    """Evaluate a workflow string using `||`, `&&`, `==`, `format` and contexts.
+
+    Python's `or`, `and` and `==` keep GitHub's precedence and also return an
+    operand, so each expression is translated and evaluated without builtins.
+
+    Returns:
+        The expression's value when the string is one expression, else the
+        string with every expression interpolated.
+    """
+
+    def value(expression: str) -> object:
+        python = expression.strip().replace("||", " or ").replace("&&", " and ")
+        return eval(
+            python, {"__builtins__": {}, "github": github, "format": str.format}
+        )
+
+    whole = re.fullmatch(r"\$\{\{((?:(?!\}\}).)*)\}\}", template)
+    if whole:
+        return value(whole.group(1))
+    return re.sub(
+        r"\$\{\{(.*?)\}\}", lambda found: str(value(found.group(1))), template
+    )
+
+
+def run_context(event: str, run_id: int, number: int = 0) -> SimpleNamespace:
+    """Return one run's `github` context; all pull requests use one branch name."""
+    pull = event == "pull_request"
+    return SimpleNamespace(
+        workflow="Run tests",
+        event_name=event,
+        run_id=run_id,
+        ref=f"refs/pull/{number}/merge" if pull else "refs/heads/main",
+        head_ref="fix" if pull else "",
+        event=SimpleNamespace(
+            pull_request=SimpleNamespace(number=number) if pull else None
+        ),
+    )
+
+
+def test_only_a_newer_revision_of_the_same_pull_request_cancels_a_run() -> None:
+    settings = concurrency(WORKFLOW)
+
+    def decide(github: SimpleNamespace) -> tuple[object, object]:
+        return (
+            evaluate(settings["group"], github),
+            evaluate(settings["cancel-in-progress"], github),
+        )
+
+    first = decide(run_context("pull_request", 1001, number=7))
+    revision = decide(run_context("pull_request", 1002, number=7))
+    # Another fork's pull request whose head branch has the same name.
+    other = decide(run_context("pull_request", 1003, number=8))
+    pushed, pushed_again = (
+        decide(run_context("push", 1004)),
+        decide(run_context("push", 1005)),
+    )
+    # A push whose run ID equals a pull request number.
+    numbered = decide(run_context("push", 7))
+
+    assert first == revision == ("Run tests-pr-7", True)
+    assert other == ("Run tests-pr-8", True)
+    assert pushed == ("Run tests-push-1004", False)
+    assert pushed_again == ("Run tests-push-1005", False)
+    assert numbered == ("Run tests-push-7", False)
+    publish = concurrency(WORKFLOW.with_name("python-publish.yml"))
+    assert publish["cancel-in-progress"] == "false"
 
 
 def arm_faults(jobs: tuple[Job, ...], fault: str) -> tuple[Job, ...]:
@@ -1596,6 +1731,259 @@ def test_real_module_cli_help_and_invalid_input() -> None:
         assert result.returncode == expected, result.stderr
         if arguments == ["--help"]:
             assert "notes" in result.stdout
+
+
+SETTINGS = (
+    "GH_TOKEN",
+    "GITHUB_REPOSITORY",
+    "GITHUB_REPOSITORY_ID",
+    "GITHUB_OUTPUT",
+    "GITHUB_RUN_ID",
+    "GITHUB_RUN_ATTEMPT",
+    "GITHUB_SHA",
+    "PRODUCER_ATTEMPT",
+    "PUBLISHER_ATTEMPT",
+    "DIST_ARTIFACT_ID",
+    "DIST_ARTIFACT_DIGEST",
+    "SITE_ARTIFACT_ID",
+    "SITE_ARTIFACT_DIGEST",
+)
+ANCHOR = ("GH_TOKEN", "GITHUB_REPOSITORY", "GITHUB_REPOSITORY_ID")
+# Written out by hand, not read from the CLI, so a dropped requirement fails.
+OPERATION_SETTINGS = {
+    "seal": (
+        *ANCHOR,
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_SHA",
+        "DIST_ARTIFACT_ID",
+        "DIST_ARTIFACT_DIGEST",
+        "SITE_ARTIFACT_ID",
+        "SITE_ARTIFACT_DIGEST",
+    ),
+    "prepare": (*ANCHOR, "PRODUCER_ATTEMPT", "GITHUB_OUTPUT"),
+    "confirm": (
+        *ANCHOR,
+        "PRODUCER_ATTEMPT",
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_SHA",
+    ),
+    "release": (*ANCHOR, "PUBLISHER_ATTEMPT"),
+    "pages": ANCHOR,
+}
+FIELDS = [
+    (operation, field)
+    for operation, fields in OPERATION_SETTINGS.items()
+    for field in fields
+]
+NUMERIC_FIELDS = [pair for pair in FIELDS if pair[1].endswith(("_ID", "_ATTEMPT"))]
+# Arabic-Indic and superscript digits pass `str.isdigit`, and 5,000 digits are
+# more than `int()` parses.
+BAD_NUMBERS = ("abc", "0", "-1", "1.5", "+1", " 1", "1_0", "\u0661", "\u00b2")
+
+
+def ready(
+    operation: str, service: Service, monkeypatch: pytest.MonkeyPatch, work: Path
+) -> list[str]:
+    """Arrange an `operation` that succeeds with exactly its documented variables.
+
+    Calls recorded during setup are cleared, so any later one is the operation's.
+
+    Returns:
+        The CLI arguments; relative outputs land in `work`, the new directory.
+    """
+    monkeypatch.chdir(work)
+    run_id = "100"
+    match operation:
+        case "seal":
+            checkout(work)
+            uploaded(service, monkeypatch)
+        case "prepare":
+            monkeypatch.setenv("GITHUB_OUTPUT", "step-output")
+        case "confirm":
+            service.published()
+        case "release" | "pages":
+            service.receipted()
+            service.released()
+            run_id = "200"
+    for key in SETTINGS:
+        if key not in OPERATION_SETTINGS[operation]:
+            monkeypatch.delenv(key, raising=False)
+    service.calls.clear()
+    return [operation, "--run-id", run_id, "--output", "result"]
+
+
+def assert_refused(
+    field: str,
+    value: str | None,
+    arguments: list[str],
+    service: Service,
+    monkeypatch: pytest.MonkeyPatch,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Assert that one bad variable is named before any request or file."""
+    if value is None:
+        monkeypatch.delenv(field)
+    else:
+        monkeypatch.setenv(field, value)
+    before = sorted(work.rglob("*"))
+    capsys.readouterr()
+
+    assert invoke(monkeypatch, *arguments) == 1, (field, value)
+
+    error = capsys.readouterr().err
+    assert error.startswith(f"delivery rejected: {field} "), error
+    assert len(error.splitlines()) == 1, error
+    assert TOKEN not in error
+    assert value is None or value == "" or value not in error
+    assert service.calls == []
+    assert sorted(work.rglob("*")) == before
+
+
+@pytest.mark.parametrize("operation", OPERATION_SETTINGS)
+def test_cli_runs_each_operation_with_exactly_its_environment(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+
+    assert invoke(monkeypatch, *arguments) == 0
+    assert service.calls
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["absent", "empty"])
+@pytest.mark.parametrize(("operation", "field"), FIELDS)
+def test_cli_refuses_a_missing_or_empty_variable_before_any_work(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    field: str,
+    value: str | None,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+
+    assert_refused(field, value, arguments, service, monkeypatch, tmp_path, capsys)
+
+
+@pytest.mark.parametrize(("operation", "field"), NUMERIC_FIELDS)
+def test_cli_refuses_a_malformed_number_before_any_work(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    field: str,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+
+    for value in (*BAD_NUMBERS, "9" * 5000):
+        assert_refused(field, value, arguments, service, monkeypatch, tmp_path, capsys)
+
+
+@pytest.mark.parametrize(
+    ("operation", "field", "value"),
+    [
+        ("seal", "GITHUB_SHA", "A" * 40),
+        ("confirm", "GITHUB_SHA", "c" * 39),
+        ("seal", "DIST_ARTIFACT_DIGEST", "sha256:" + "c" * 64),
+        ("seal", "SITE_ARTIFACT_DIGEST", "c" * 63),
+        ("pages", "GITHUB_REPOSITORY", "justaname"),
+        ("release", "GITHUB_REPOSITORY", "acme/tool/extra"),
+        ("prepare", "GITHUB_REPOSITORY", "acme /tool"),
+        ("pages", "GH_TOKEN", "two words"),
+        ("release", "GH_TOKEN", "inert\nsecond-line"),
+        ("prepare", "GITHUB_OUTPUT", "a-directory"),
+        ("prepare", "GITHUB_OUTPUT", "missing-parent/output"),
+    ],
+)
+def test_cli_refuses_a_malformed_value_before_any_work(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    field: str,
+    value: str,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+    (tmp_path / "a-directory").mkdir()
+
+    assert_refused(field, value, arguments, service, monkeypatch, tmp_path, capsys)
+
+
+@pytest.mark.parametrize(
+    ("operation", "field", "reason"),
+    [
+        ("prepare", "PRODUCER_ATTEMPT", "triggering producer attempt mismatch"),
+        ("confirm", "PRODUCER_ATTEMPT", "triggering producer attempt mismatch"),
+        ("release", "PUBLISHER_ATTEMPT", "triggering publisher attempt mismatch"),
+    ],
+)
+def test_cli_still_refuses_a_well_formed_attempt_that_does_not_match(
+    service: Service,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    field: str,
+    reason: str,
+) -> None:
+    arguments = ready(operation, service, monkeypatch, tmp_path)
+    monkeypatch.setenv(field, "2")
+    capsys.readouterr()
+
+    assert invoke(monkeypatch, *arguments) == 1
+    assert capsys.readouterr().err == f"delivery rejected: {reason}\n"
+    assert not (tmp_path / "result").exists()
+
+
+@pytest.mark.parametrize("operation", ["smoke", "verify-pages"])
+def test_cli_local_operations_need_no_github_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    for key in SETTINGS:
+        monkeypatch.delenv(key, raising=False)
+    ran: list[object] = []
+    monkeypatch.setattr(cli, "smoke", ran.append)
+    monkeypatch.setattr(cli, "verify_pages_tar", lambda *paths: ran.append(paths))
+
+    assert invoke(monkeypatch, operation, "--archive", str(tmp_path / "a.tar")) == 0
+    assert ran
+
+
+def test_real_module_names_a_missing_variable_without_a_traceback(
+    tmp_path: Path,
+) -> None:
+    # No `curl` can be found, so a gap in validation can't reach the network.
+    environment = {
+        "PATH": str(tmp_path / "no-tools"),
+        "PYTHONPATH": str(ROOT),
+        "GH_TOKEN": TOKEN,
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_REPOSITORY_ID": "1",
+        "PRODUCER_ATTEMPT": "1",
+    }
+    command = ["-m", "scripts.delivery", "prepare", "--run-id", "100"]
+
+    result = subprocess.run(
+        [sys.executable, *command, "--output", "upload"],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr == "delivery rejected: GITHUB_OUTPUT is not set\n"
+    assert result.stdout == ""
+    assert not list(tmp_path.iterdir())
 
 
 def test_file_hashes_reject_repacked_tampering_with_valid_archive_digest(
@@ -3779,3 +4167,254 @@ def test_release_requests_send_unicode_notes_as_ascii_json_bytes(
     assert fake.current == Release(
         id=1, tag_name="v0.6.1", draft=False, prerelease=False, body=JSON_NOTES
     )
+
+
+SCRIPTS = ROOT / "scripts"
+PROBE = "docker version --format {{.Server.Version}}"
+INSTALL = "download-docker-plugins.sh"
+ANSWER = "echo 29.9.3"
+REFUSE = "echo 'Cannot connect to the Docker daemon' >&2; exit 1"
+# Ignores TERM, so only `timeout --kill-after` or the harness cutoff ends it.
+HANG = 'echo $$ >> "$HUNG"; trap "" TERM; exec /bin/sleep 60'
+PROVISION_CUTOFF = 20
+CI_LIMITS = {
+    "add-local-docker-registry.sh": (
+        "daemon_wait_seconds",
+        "probe_seconds",
+        "kill_after_seconds",
+        "retry_pause_seconds",
+    ),
+    "ci-setup.sh": ("info_seconds", "kill_after_seconds"),
+}
+
+
+def answers_after(probes: int, until_then: str) -> str:
+    """Return `docker version` stub code that answers once `probes` probes failed."""
+    return (
+        f"(( $(grep -c '^docker version' \"$CALLS\") > {probes} )) && "
+        f"{{ {ANSWER}; exit 0; }}\n{until_then}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Provisioning:
+    """Outcome of one sandboxed `ci-setup.sh` run."""
+
+    code: int
+    errors: tuple[str, ...]
+    calls: tuple[str, ...]
+    daemon_json: str | None
+    unshortened: tuple[str, ...]
+
+
+def provision(
+    root: Path,
+    *,
+    version: str = ANSWER,
+    info: str = "true",
+    restart: str = "true",
+    **shortened: int,
+) -> Provisioning:
+    """Run copies of the CI provisioning scripts against inert commands.
+
+    The copies keep `daemon.json` under `root`, and the `sudo` stub only runs
+    `tee` there or the `service` stub, so the host is never touched.
+
+    Args:
+        root: Empty directory for the copies, the stubs and their records.
+        version: Shell code the `docker version` stub runs after recording.
+        info: Shell code the `docker info` stub runs after recording.
+        restart: Shell code the `service` stub runs after recording.
+        shortened: Values that replace the same-named limits in the copies.
+
+    Returns:
+        The exit code, stderr lines, recorded commands in order, the written
+        `daemon.json` and the requested limits a script doesn't declare.
+
+    Raises:
+        subprocess.TimeoutExpired: If the run outlives the cutoff; its
+            processes are killed first.
+    """
+    copy, stubs = root / "scripts", root / "bin"
+    copy.mkdir()
+    stubs.mkdir()
+    daemon_json, calls, hung = root / "daemon.json", root / "calls", root / "hung"
+    calls.touch()
+    record = f"CALLS={shlex.quote(str(calls))}\nHUNG={shlex.quote(str(hung))}\n"
+
+    def executable(path: Path, body: str) -> None:
+        path.write_text(f"#!/usr/bin/env bash\n{record}{body}\n")
+        path.chmod(0o755)
+
+    executable(
+        stubs / "sudo",
+        'case "$1" in\n'
+        f'tee) [[ "$2" == {shlex.quote(str(root))}/* ]] || exit 97; exec tee "$2" ;;\n'
+        f'service) shift; exec {shlex.quote(str(stubs / "service"))} "$@" ;;\n'
+        "*) exit 97 ;;\n"
+        "esac",
+    )
+    executable(stubs / "service", f'echo "service $*" >> "$CALLS"\n{restart}')
+    executable(
+        stubs / "docker",
+        'echo "docker $*" >> "$CALLS"\n'
+        f'case "$1" in\nversion) {version} ;;\ninfo) {info} ;;\n*) exit 64 ;;\nesac',
+    )
+    executable(stubs / "sleep", 'echo "sleep $*" >> "$CALLS"\nexec /bin/sleep "$@"')
+    executable(copy / INSTALL, f'echo {INSTALL} >> "$CALLS"')
+
+    unshortened: list[str] = []
+    for script, names in CI_LIMITS.items():
+        text = (SCRIPTS / script).read_text()
+        text = text.replace("/etc/docker/daemon.json", shlex.quote(str(daemon_json)))
+        assert "/etc/" not in text
+        for limit in shortened.keys() & set(names):
+            text, found = re.subn(
+                rf"(?m)^{limit}=\d+$", f"{limit}={shortened[limit]}", text
+            )
+            if found != 1:
+                unshortened.append(f"{script}:{limit}")
+        (copy / script).write_text(text)
+        (copy / script).chmod(0o755)
+
+    process = subprocess.Popen(
+        [str(copy / "ci-setup.sh")],
+        cwd=root,
+        env={"PATH": f"{stubs}:/usr/bin:/bin", "LC_ALL": "C"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        # Returns only once every process holding the pipes exited, so a hung
+        # stub that outlives its limit trips the cutoff too.
+        _, errors = process.communicate(timeout=PROVISION_CUTOFF)
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            # `timeout` moves its command into another process group.
+            for pid in hung.read_text().split() if hung.exists() else ():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), signal.SIGKILL)
+            process.communicate()
+    return Provisioning(
+        code=process.returncode,
+        errors=tuple(errors.splitlines()),
+        calls=tuple(calls.read_text().splitlines()),
+        daemon_json=daemon_json.read_text() if daemon_json.exists() else None,
+        unshortened=tuple(unshortened),
+    )
+
+
+def test_ci_setup_continues_on_the_first_daemon_answer(tmp_path: Path) -> None:
+    run = provision(tmp_path)
+
+    assert run.code == 0, run.errors
+    assert run.calls == ("service docker restart", PROBE, INSTALL, "docker info")
+    assert run.daemon_json == '{"insecure-registries" : [ "localhost:5000" ]}\n'
+
+
+def test_ci_setup_pauses_between_failed_probes_until_the_daemon_answers(
+    tmp_path: Path,
+) -> None:
+    run = provision(
+        tmp_path,
+        version=answers_after(2, REFUSE),
+        daemon_wait_seconds=30,
+        retry_pause_seconds=1,
+    )
+
+    assert run.code == 0, run.errors
+    assert run.calls == (
+        "service docker restart",
+        PROBE,
+        "sleep 1",
+        PROBE,
+        "sleep 1",
+        PROBE,
+        INSTALL,
+        "docker info",
+    )
+    assert not run.unshortened
+
+
+def test_ci_setup_kills_a_probe_that_ignores_term_and_probes_again(
+    tmp_path: Path,
+) -> None:
+    run = provision(
+        tmp_path,
+        version=answers_after(1, HANG),
+        daemon_wait_seconds=30,
+        probe_seconds=2,
+        kill_after_seconds=1,
+        retry_pause_seconds=1,
+    )
+
+    assert run.code == 0, run.errors
+    assert run.calls == (
+        "service docker restart",
+        PROBE,
+        "sleep 1",
+        PROBE,
+        INSTALL,
+        "docker info",
+    )
+    assert not run.unshortened
+
+
+def test_ci_setup_stops_before_the_installer_when_the_daemon_never_answers(
+    tmp_path: Path,
+) -> None:
+    run = provision(
+        tmp_path, version=REFUSE, daemon_wait_seconds=4, retry_pause_seconds=1
+    )
+
+    assert run.code != 0
+    assert "error: Docker daemon did not answer within 4s of its restart" in run.errors
+    restart, *attempts = run.calls
+    assert restart == "service docker restart"
+    # Spaced a second apart rather than spinning. `SECONDS` counts whole seconds,
+    # so one pause can cross two of them and leave no time for another probe.
+    assert 1 <= attempts.count(PROBE) <= 5
+    assert attempts == ([PROBE, "sleep 1"] * len(attempts))[: len(attempts)]
+    assert not run.unshortened
+
+
+def test_ci_setup_shortens_a_hung_probe_to_what_is_left_of_the_wait(
+    tmp_path: Path,
+) -> None:
+    run = provision(
+        tmp_path,
+        version=HANG,
+        daemon_wait_seconds=3,
+        probe_seconds=100,
+        kill_after_seconds=1,
+    )
+
+    assert run.code != 0
+    assert "error: Docker daemon did not answer within 3s of its restart" in run.errors
+    assert run.calls == ("service docker restart", PROBE)
+    assert not run.unshortened
+
+
+def test_ci_setup_stops_when_the_daemon_restart_fails(tmp_path: Path) -> None:
+    run = provision(tmp_path, restart="exit 3")
+
+    assert run.code != 0
+    assert "error: Docker daemon restart failed" in run.errors
+    assert run.calls == ("service docker restart",)
+
+
+def test_ci_setup_bounds_the_final_daemon_check(tmp_path: Path) -> None:
+    run = provision(tmp_path, info=HANG, info_seconds=1, kill_after_seconds=1)
+
+    assert run.code != 0
+    assert (
+        "error: docker info failed or exceeded 1s after plugin installation"
+        in run.errors
+    )
+    assert run.calls == ("service docker restart", PROBE, INSTALL, "docker info")
+    assert not run.unshortened

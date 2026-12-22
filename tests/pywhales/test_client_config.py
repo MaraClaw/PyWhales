@@ -15,7 +15,7 @@ from unittest.mock import patch
 import pytest
 from pytest_mock import MockerFixture
 
-from pywhales import Config, DockerClient, Node, Secret, Service, Volume
+from pywhales import Config, DockerClient, Node, Secret, Service, Volume, client_config
 from pywhales._execution_policy import get_execution_policy
 from pywhales._types import JsonObject
 from pywhales.client_config import (
@@ -761,6 +761,43 @@ def test_expiry_compares_monotonic_age_with_the_current_validity_period(
 
 def test_unpublished_handle_always_needs_a_reload() -> None:
     assert _Handle()._needs_reload() is True
+
+
+def test_cache_period_blocks_restore_the_enclosing_value_on_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_config, "CACHE_VALIDITY_PERIOD", 42.0)
+    with set_cache_validity_period(3600):
+        with set_cache_validity_period(0):
+            assert client_config.CACHE_VALIDITY_PERIOD == 0
+        assert client_config.CACHE_VALIDITY_PERIOD == 3600
+    assert client_config.CACHE_VALIDITY_PERIOD == 42.0
+
+
+@pytest.mark.parametrize("inner", [0, 0.25])
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_cache_period_blocks_restore_the_enclosing_value_on_failure(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[BaseException], inner: float
+) -> None:
+    monkeypatch.setattr(client_config, "CACHE_VALIDITY_PERIOD", 42.0)
+    error = error_type("inner block failed")
+
+    with set_cache_validity_period(3600):
+        with pytest.raises(error_type) as caught, set_cache_validity_period(inner):
+            assert inner == client_config.CACHE_VALIDITY_PERIOD
+            raise error
+        assert caught.value is error
+        assert client_config.CACHE_VALIDITY_PERIOD == 3600
+    assert client_config.CACHE_VALIDITY_PERIOD == 42.0
+
+    with pytest.raises(error_type) as caught, set_cache_validity_period(3600):
+        try:
+            with set_cache_validity_period(inner):
+                raise error
+        finally:
+            assert client_config.CACHE_VALIDITY_PERIOD == 3600
+    assert caught.value is error
+    assert client_config.CACHE_VALIDITY_PERIOD == 42.0
 
 
 @pytest.mark.parametrize("wall_clock", [datetime(1970, 1, 1), datetime(2999, 1, 1)])

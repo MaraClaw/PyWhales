@@ -31,7 +31,9 @@ Paths are relative to `tests/`. Repository-wide checks and safety rules are in t
 
 Read module-level code and fixtures before calling a selection unit-only. Fake CLIs and real Python/shell children don't imply daemon use or process-free tests.
 `pywhales/test_delivery_workflows.py` runs a loopback HTTP server, `tar`, `python -m scripts.delivery`, and an offline `uv` install
-smoke (`UV_OFFLINE=1`), so don't call that module install-free; fleet, installer, and benchmark tests need no Docker.
+smoke (`UV_OFFLINE=1`), so don't call that module install-free. It also runs copies of the CI provisioning scripts in real bash against
+stub `sudo`, `service` and `docker`. Fleet, installer, and benchmark tests need no Docker; one benchmark case launches the script through
+both `uv run --locked` and the interpreter, offline.
 
 ## Runtime regression contracts
 
@@ -40,7 +42,9 @@ Filenames in this section are relative to `pywhales/`.
   reject invalid timeouts before launch, keep inspect/pull preflights outside the budget, and cover partial output, once-only errors, early close/draining.
 - Use real children to prove reaping, closed pipes, stopped reader/watchdog threads, early close before consumption, and saturated-queue backpressure.
   Mocks don't prove cleanup or launch-time snapshots. `test_logging.py` keeps concurrent-client command/list composition and `copy()`/`deepcopy()` isolation.
-- Process-group termination uses `process_groups.py`: `holder()` stand-in CLIs fork a grandchild that holds stdout and stderr and reports on a status pipe only it keeps open, so `Grandchild.assert_gone()` waits for EOF instead of polling. Give launches explicit stdin (a pipe, or `stdin_from()` with the null device) so isolation doesn't depend on how pytest was started, and keep the terminal-facing `os.openpty()` case. Tests that replace `subprocess.run` still receive isolated plain launches through the autouse `plain_launch_fakes` fixture in the top-level `tests/conftest.py`.
+- Process-group termination uses `process_groups.py`: `holder()` stand-in CLIs fork a grandchild that holds stdout and stderr and reports on a status pipe only it keeps open, so `Grandchild.assert_gone()` waits for EOF instead of polling; a grandchild nobody released leaves after `RESCUE_AFTER` seconds with an `X`, which fails that check. Give launches explicit stdin (a pipe, or `stdin_from()` with the null device) so isolation doesn't depend on how pytest was started, and keep the terminal-facing `os.openpty()` case. Tests that replace `subprocess.run` still receive isolated plain launches through the autouse `plain_launch_fakes` fixture in the top-level `tests/conftest.py`.
+- Start any stand-in CLI that would wait forever with `stand_ins.rescued()` and check it with `assert_not_rescued()`: the child leaves on its own timer with a distinctive status, so a missed stop fails the test instead of hanging the job.
+- `test_telemetry_stop_runtime.py` also covers cancellation, a blocked upload and output that pauses before EOF, over real pipes in all four families. The `build-windows` job runs those cases, so keep the module free of skips, `fork`, passed descriptors and POSIX-only `signal` names; `test_delivery_workflows.py` pins the step and rejects a skip.
 - Empty streaming image pull is a repeatedly closeable/context-managed `EmptyImageStream` without executable resolution:
   runtime cases are in `components/test_image.py`; static returns in `test_type_contracts.py` and `test_command_deadline_types.py`.
 - Hydrated listing cases in the four resource modules, and the Swarm task producers (`components/test_task_hydration.py`, `test_service_hydration.py`, `test_node.py`, `test_stack.py`, `test_stack_cli29.py`, using the helper's task kind), use `components/hydration_fakes.py` without real children. The `test_observed_*` cases in `test_container_observed_*.py`, `test_service_observed_listings.py` and `test_task_observed.py` instead launch real recording Python children (`argv_fakes.py`) under `observation()`, with their helpers in `components/observed_fakes.py`: chunk sizes at the exact-fit and one-byte-short argv bound for every producer, the `--format {{.ID}}` resolver and `inspect --type task`, `max_references` for containers and both service launch kinds, the launch environment counted against the native limit (containers), the planned environment frozen across bisection and an unfittable reference refused with one refusal record (containers and services), and cancellation, spent attempts and bad responses never retried as a disappearance (containers). Resource `repr()` cases use `components/repr_fakes.py` to fail on any launch. Keep exact-ID/name matching, bounded launch counts, affected-chunk disappearance re-probes, image CLI ordering, pin release and fresh container cleanup. `test_client_config.py` covers monotonic/negative-age expiry, current validity periods, copy/pickle resets, failed reload pin preservation and unpinned bulk publication.
@@ -94,24 +98,30 @@ Filenames in this section are relative to `pywhales/`.
 - Leadership cases in `test_convergence_node_leadership.py` cover omitted-false versus explicit malformed values, enabled designated managers only, zero/one/multiple leaders, changing leaders across clear passes and partial-cycle detail. Keep `leader_mismatch_managers` bounded in type and store contracts.
 - Offline `test_fleet_harness.py` keeps FIFO head blocking under per-action caps, global/per-action peaks, and queue expiry without counting unlaunched actions in peaks.
   Leased retry cases in `test_fleet_harness.py`, `test_fleet_harness_cli*.py`, and `test_fleet_report.py` cover attempt lineage, FIFO, the original deadline, one logical outcome and queue sample, and legacy digest compatibility. Preserve old sequential report imports and reject contradictory schedules; CLI tests check safe export/decide import rejection without candidate launches.
-- `test_fleet_backoff.py` covers fixed and capped exponential backoff outside capacity, deadline/tie ordering, stop/drain, overflow/subnormal arithmetic, mixed policies, rejected-plan versions, independently authored histories and tampered imports. Imports must reject an unlaunched terminal after another cancellation establishes early stop, while permitting active drain and same-time expiry. Legacy schedules stay implicit v1, fixed-only plans use local v2, and any exponential policy selects v3, including rejected plans; binding stays v1 and legacy operation digests stay unchanged.
+- `test_fleet_backoff.py` covers fixed and capped exponential backoff outside capacity, deadline/tie ordering, stop/drain, overflow/subnormal arithmetic, mixed policies, rejected-plan versions, independently authored histories, leases below the clock's resolution and tampered imports. Imports must reject an unlaunched terminal after another cancellation establishes early stop, while permitting active drain and same-time expiry. Legacy schedules stay implicit v1, fixed-only plans use local v2, and any exponential policy selects v3, including rejected plans; binding stays v1 and legacy operation digests stay unchanged.
 - `test_fleet_binding.py` covers canonical manifest/sanitized-environment fingerprints, same-revision policy rebinding refusal, tampered environments, legacy unbound reports and baseline environment mismatches. Keep run/export/decide offline, permanently unqualified and `no_go`, with CLI routing and zero candidate connections.
 - Oversized-count fleet cases use `sys.maxsize + 1` submissions and the decimal `2**1024` stability count (`test_transport_experiment*.py`, `test_fleet_harness_cli*.py`, `test_fleet_contract.py`, `test_fleet_cli.py`): a regressed bound fails at once, whereas a smaller huge count would allocate first. `test_fleet_contract.py` also keeps `0.1 * 10` fitting a `1.0` window, so the float path isn't replaced by exact arithmetic.
 
 ## Runtime fixtures and shared state
 
 - `conftest.py` supplies session-scoped `docker_client`; function-scoped `ctr_client` returns that same client, not an isolated
-  daemon. It probes `<executable> version` for 10 seconds; a missing executable, failed probe, or timeout skips, or fails with
-  `--no-runtime-skip`. `--docker-exe` configures only this fixture, not global or separately built clients or plugin availability.
+  daemon. It probes `<executable> version` for 10 seconds; an executable that is missing or can't start (a directory, no execute permission), a failed probe, or a
+  timeout skips with the reason, or fails with `--no-runtime-skip`. `test_docker_client.py` checks this in nested `pytester` sessions with a fake
+  `subprocess.run`; it loads `pytester` itself, and the nested sessions load `tests.conftest` as a plugin. `--docker-exe` configures only this fixture, not global or separately built clients or plugin availability.
 - Registry fixtures can pull `mhenry07/apache2-utils` and `registry:2`, bind host port 5000, and yield `localhost:5000`. Colocate the
   runner with the disposable daemon so `localhost` registries, published ports, and bind mounts resolve; a remote `DOCKER_HOST` alone
   doesn't. `docker_registry` logs in and out with test credentials, changing local login state; `docker_registry_without_login` doesn't.
   Don't run host CI provisioning scripts to fix workstation access. `swarm_mode` initializes Swarm with fixed advertise address
-  `172.31.155.129` and force-leaves during teardown.
+  `172.31.155.129` and force-leaves during teardown, only after a successful init.
+- Registry fixtures wait up to 30 seconds for `/v2/` to answer 401 with a Basic challenge before any login, retrying only refused or
+  dropped connections. `swarm_mode` and the stack-test teardown each wait up to 60 seconds through `conftest.wait_until`, Docker calls
+  included, for the node to report `inactive` or for the stack's containers and networks to disappear. Register stack teardown right
+  after a successful deploy, and test these waits with the `fake_clock` fixture instead of sleeping.
 - Integration tests include daemon-wide pruning in `pywhales/components/test_system.py` and builder-cache pruning in the Buildx suite.
   Pydantic 2 deprecation warnings are errors; component-specific collection and shared-state hazards are in the linked selection guide.
-- Documentation `pywhales/conftest.py::daemon` mocks `docs.docs_utils.docker` (named resources, context cleanup, inventory/name helpers)
-  and makes `subprocess.run` raise `AssertionError`. `pywhales/test_docs_live.py` exercises that mock, not a live daemon.
+- Documentation `pywhales/conftest.py::daemon` mocks `docs.docs_utils.docker` and `DockerClient` (named resources, inventory/name
+  helpers) and makes `subprocess.run` raise `AssertionError`; `docker_cli` runs a real client over `FakeDockerCLI`. Neither uses a
+  live daemon. Bounded live launches bypass `subprocess.run`, so any other fake also needs the `launches` fixture.
 
 ## JSON fixture rules
 

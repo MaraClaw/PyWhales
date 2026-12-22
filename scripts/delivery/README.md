@@ -13,7 +13,9 @@ release or deployment operations locally against the production repository.
    installs both exact artifacts using isolated Python outside the checkout.
    The rendered site and distributions are uploaded under run/attempt-qualified
    names. `Seal tested delivery` depends on every check, including each matrix
-   result. PR runs still test/build but cannot seal deliverable material.
+   result. PR runs still test/build but cannot seal deliverable material. A new
+   revision of a pull request cancels that pull request's earlier run; every push
+   has its own concurrency group, so no push cancels or replaces another.
 2. The seal records schema version 2, repository name/numeric ID, workflow
    numeric ID/path, run ID/attempt, source commit, exact job IDs, project version,
    the release notes, artifact IDs/names, ZIP SHA256 and every extracted file
@@ -87,6 +89,14 @@ release or deployment operations locally against the production repository.
    Manual `workflow_dispatch` requires
    `publisher_run_id` and invokes precisely the same checks. Non-main dispatch
    refs cannot enter the privileged job.
+
+Before its first request, directory or file, each GitHub-facing operation checks
+the variables it reads (`REQUIRED` in `__main__.py`). `seal`, `prepare`,
+`confirm`, `release` and `pages` need the token, the `owner/name` repository and
+its numeric ID; the first four also need their own attempt, commit, artifact or
+`GITHUB_OUTPUT` values. A missing, empty or malformed one exits 1 as
+`delivery rejected: <NAME> ...` without printing the value. `smoke`, `notes` and
+`verify-pages` need none.
 
 ## Fail-Closed Reruns And Retention
 
@@ -214,8 +224,10 @@ uv run --locked python -m scripts.delivery --help
 
 The tests drive the real helper decisions and CLI against stubbed REST,
 artifact-download, PyPI and release boundaries. They do not pin YAML prose or
-publish production packages. The parent CI still owns full SDK integration,
-documentation, package builds, and destructive disposable-daemon coverage.
+publish production packages. The same module runs copies of the CI provisioning
+scripts against stubbed `sudo`, `service`, `docker` and plugin installer. The
+parent CI still owns full SDK integration, documentation, package builds, and
+destructive disposable-daemon coverage.
 
 ## API Contracts
 

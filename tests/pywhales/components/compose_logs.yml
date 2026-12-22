@@ -3,11 +3,26 @@ version: "3.7"
 services:
   my_service:
     image: busybox
-    command: ping -c 2 www.google.com
+    # Writes the stdout marker and, by default, ends on its own 2 seconds later:
+    # test_docker_compose_up_no_attach_services still has to find it running.
+    # With PYWHALES_LOGS_HOLD set to a number of seconds it instead waits at most
+    # that long for a line written to /tmp/go, then writes the later marker.
+    command:
+      - sh
+      - -c
+      - |
+        hold='${PYWHALES_LOGS_HOLD:-}'
+        if [ -n "$$hold" ]; then mkfifo /tmp/go; fi
+        echo compose-logs-stdout-marker
+        if [ -n "$$hold" ]; then
+          timeout "$$hold" cat /tmp/go > /dev/null && echo compose-logs-later-marker
+        else
+          sleep 2
+        fi
     deploy:
       replicas: 4
   my_other_service:
     image: busybox
-    command: sh -c '>&2 echo error with my_other_service'
+    command: sh -c '>&2 echo compose-logs-stderr-marker'
     deploy:
       replicas: 2

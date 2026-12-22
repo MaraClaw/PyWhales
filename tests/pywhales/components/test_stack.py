@@ -1,22 +1,68 @@
+import json
+import sys
 import time
 from collections.abc import Callable, Generator, Iterable
+from functools import partial
 from pathlib import Path
 from subprocess import CompletedProcess
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from pywhales import DockerClient, Service
 from pywhales.client_config import ClientConfig
 from pywhales.components.stack.cli_wrapper import Stack
-from pywhales.exceptions import NotASwarmManager
+from pywhales.components.system.models import SystemInfo
+from pywhales.exceptions import DockerException, NotASwarmManager
 from pywhales.utils import PROJECT_ROOT
+from tests import conftest
+from tests.conftest import FakeClock, wait_until
 from tests.pywhales.components.hydration_fakes import (
     INSPECT_FAILURES,
     FakeCli,
     fake_daemon,
     identity_of,
 )
+
+pytest_plugins = ["pytester"]
+
+
+def _remove_stack(docker_client: DockerClient, stack: Stack, limit: float = 60) -> None:
+    """Remove a deployed stack and wait for its containers and networks to go.
+
+    `stack remove` returns first, and a force-leave with attached task
+    containers leaves a stale network that the next deploy reuses instead of
+    creating.
+
+    Args:
+        docker_client: Client targeting the daemon that runs the stack.
+        stack: Handle returned by the successful deploy.
+        limit: Seconds allowed for the removal and the whole wait.
+
+    Raises:
+        AssertionError: Something remained, or a Docker call didn't finish in time.
+    """
+    namespace = ("label", f"com.docker.stack.namespace={stack.name}")
+
+    def leftovers() -> str | None:
+        containers = docker_client.container.list(
+            all=True, filters=[namespace], hydrate=True
+        )
+        networks = docker_client.network.list(filters=[namespace], hydrate=True)
+        if not containers and not networks:
+            return None
+        return (
+            f"containers {[container.name for container in containers]}, "
+            f"networks {[network.name for network in networks]}"
+        )
+
+    wait_until(
+        leftovers,
+        action=stack.remove,
+        deadline=time.monotonic() + limit,
+        failure=f"stack {stack.name} not removed after {limit:g} seconds",
+    )
 
 
 @pytest.fixture
@@ -27,14 +73,15 @@ def stack(
 
     Requires a disposable daemon and its Swarm setup. Use small multi-platform
     services and let the scale CLI wait for convergence before listing tasks.
-    Teardown waits for the stack's task containers and networks to disappear,
-    because `stack remove` returns first and a force-leave with attached task
-    containers leaves a stale `some_stack_default` network that the next
-    deploy reuses instead of creating.
 
     Yields:
         The converged stack handle, removed during teardown even on failure.
     """
+    yield from _some_stack(docker_client, tmp_path)
+
+
+def _some_stack(docker_client: DockerClient, tmp_path: Path) -> Generator[Stack]:
+    """Yield a converged some_stack and remove it; a failed deploy cleans nothing."""
     compose_file = tmp_path / "stack.yml"
     compose_file.write_text(
         "services:\n"
@@ -54,14 +101,7 @@ def stack(
         )
         yield some_stack
     finally:
-        some_stack.remove()
-        namespace = ("label", "com.docker.stack.namespace=some_stack")
-        deadline = time.monotonic() + 60
-        while docker_client.container.list(
-            all=True, filters=[namespace]
-        ) or docker_client.network.list(filters=[namespace]):
-            assert time.monotonic() < deadline, "some_stack resources remain"
-            time.sleep(0.25)
+        _remove_stack(docker_client, some_stack)
 
 
 @pytest.mark.usefixtures("stack")
@@ -108,12 +148,15 @@ def test_stack_ps_and_services(docker_client: DockerClient, stack: Stack) -> Non
 
 
 @pytest.mark.usefixtures("swarm_mode")
-def test_stack_variables(docker_client: DockerClient) -> None:
-    docker_client.stack.deploy(
+def test_stack_variables(
+    docker_client: DockerClient, request: pytest.FixtureRequest
+) -> None:
+    other_stack = docker_client.stack.deploy(
         "other_stack",
         [PROJECT_ROOT / "tests/pywhales/components/test-stack-file.yml"],
         variables={"SOME_VARIABLE": "hello-world"},
     )
+    request.addfinalizer(partial(_remove_stack, docker_client, other_stack))
 
     agent_service = docker_client.service.inspect("other_stack_agent")
     expected = "SOME_OTHER_VARIABLE=hello-world"
@@ -123,12 +166,11 @@ def test_stack_variables(docker_client: DockerClient) -> None:
     assert agent_service.spec.task_template.container_spec.env is not None
     assert expected in agent_service.spec.task_template.container_spec.env
 
-    docker_client.stack.remove("other_stack")
-    time.sleep(1)
-
 
 @pytest.mark.usefixtures("swarm_mode")
-def test_stack_env_files(docker_client: DockerClient, tmp_path: Path) -> None:
+def test_stack_env_files(
+    docker_client: DockerClient, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     env_file = tmp_path / "some.env"
     env_file.write_text('SOME_VARIABLE="--tls=true" # some var \n # some comment')
     third_stack = docker_client.stack.deploy(
@@ -136,6 +178,7 @@ def test_stack_env_files(docker_client: DockerClient, tmp_path: Path) -> None:
         [PROJECT_ROOT / "tests/pywhales/components/test-stack-file.yml"],
         env_files=[env_file],
     )
+    request.addfinalizer(partial(_remove_stack, docker_client, third_stack))
 
     agent_service = docker_client.service.inspect("third_stack_agent")
     expected = 'SOME_OTHER_VARIABLE="--tls=true"'
@@ -146,9 +189,6 @@ def test_stack_env_files(docker_client: DockerClient, tmp_path: Path) -> None:
     assert expected in agent_service.spec.task_template.container_spec.env
 
     assert docker_client.stack.list() == [third_stack]
-    time.sleep(1)
-    docker_client.stack.remove(third_stack)
-    time.sleep(1)
 
 
 @pytest.mark.parametrize("raw_diagnostics", [False, True])
@@ -396,3 +436,330 @@ def test_stack_deploy_rejects_operand_before_reading_env_files(tmp_path: Path) -
 
     assert "--bad" not in str(rejected.value)
     assert "--bad" not in repr(rejected.value.args)
+
+
+# Runs one real deployment test under pytest against a recording client, with
+# the real swarm_mode fixture, and writes what the client was asked to do.
+_DEPLOYMENT_SESSION = """
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from pywhales.components.system.models import SystemInfo
+from pywhales.exceptions import DockerException
+from tests.pywhales.components.test_stack import __TEST__
+
+SCENARIO = "__SCENARIO__"
+
+
+@pytest.fixture
+def docker_client():
+    client = MagicMock()
+    deployed = client.stack.deploy.return_value
+    deployed.name = "__NAME__"
+    environment = [
+        "SOME_OTHER_VARIABLE=hello-world",
+        'SOME_OTHER_VARIABLE="--tls=true"',
+    ]
+    client.service.inspect.return_value.spec.task_template.container_spec.env = (
+        [] if SCENARIO == "assertion" else environment
+    )
+    if SCENARIO == "inspect":
+        client.service.inspect.side_effect = DockerException(["docker"], 1)
+    if SCENARIO == "deploy":
+        client.stack.deploy.side_effect = DockerException(["docker"], 1)
+    client.stack.list.return_value = [deployed]
+    client.container.list.return_value = []
+    client.network.list.return_value = []
+    client.system.info.return_value = SystemInfo.model_validate(
+        {"Swarm": {"LocalNodeState": "inactive"}}
+    )
+    yield client
+    calls = [name for name, *_ in client.mock_calls]
+    queries = client.container.list.call_args_list
+    listed = [query.kwargs["filters"][0][1] for query in queries]
+    Path("session.json").write_text(json.dumps({"calls": calls, "listed": listed}))
+"""
+
+
+@pytest.mark.parametrize("scenario", ["success", "assertion", "inspect", "deploy"])
+@pytest.mark.parametrize(
+    ("deployment", "name"),
+    [("test_stack_variables", "other_stack"), ("test_stack_env_files", "third_stack")],
+)
+def test_deployment_tests_remove_their_stack_before_leaving_the_swarm(
+    pytester: pytest.Pytester, deployment: str, name: str, scenario: str
+) -> None:
+    source = _DEPLOYMENT_SESSION.replace("__TEST__", deployment)
+    pytester.makepyfile(
+        source.replace("__SCENARIO__", scenario).replace("__NAME__", name)
+    )
+
+    result = pytester.runpytest_inprocess("-p", "tests.conftest", "-p", "no:asyncio")
+
+    result.assert_outcomes(
+        passed=int(scenario == "success"), failed=int(scenario != "success")
+    )
+    session = json.loads((pytester.path / "session.json").read_text())
+    teardown = ["swarm.leave", "system.info"]
+    removal = ["stack.deploy().remove", "container.list", "network.list"]
+    listed = [f"com.docker.stack.namespace={name}"]
+    if scenario == "deploy":
+        removal, listed = [], []
+    assert session["calls"][-len(removal + teardown) :] == removal + teardown
+    assert session["calls"].count("stack.deploy().remove") == len(listed)
+    assert session["listed"] == listed
+
+
+def _named(*names: str) -> list[SimpleNamespace]:
+    return [SimpleNamespace(name=name) for name in names]
+
+
+def _stack_named(name: str) -> MagicMock:
+    stack = MagicMock()
+    stack.name = name
+    return stack
+
+
+def _empty_namespace_client() -> MagicMock:
+    client = MagicMock()
+    client.container.list.return_value = []
+    client.network.list.return_value = []
+    return client
+
+
+@pytest.mark.parametrize("failing", [None, "deploy", "scale"])
+def test_some_stack_is_removed_only_once_it_was_deployed(
+    tmp_path: Path, failing: str | None
+) -> None:
+    client = _empty_namespace_client()
+    deployed = client.stack.deploy.return_value
+    deployed.name = "some_stack"
+    if failing == "deploy":
+        client.stack.deploy.side_effect = DockerException(["docker"], 1)
+    if failing == "scale":
+        client.service.scale.side_effect = DockerException(["docker"], 1)
+    fixture = _some_stack(client, tmp_path)
+
+    if failing is None:
+        assert next(fixture) is deployed
+        deployed.remove.assert_not_called()
+        assert next(fixture, None) is None
+    else:
+        with pytest.raises(DockerException):
+            next(fixture)
+
+    assert deployed.remove.call_args_list == ([] if failing == "deploy" else [call()])
+    queries = client.container.list.call_args_list
+    assert [query.kwargs["filters"] for query in queries] == (
+        []
+        if failing == "deploy"
+        else [[("label", "com.docker.stack.namespace=some_stack")]]
+    )
+
+
+@pytest.mark.parametrize(
+    ("containers", "networks"),
+    [
+        pytest.param([[]], [[]], id="immediate"),
+        pytest.param(
+            [["a.1"], [], []], [["a_default"], ["a_default"], []], id="delayed"
+        ),
+    ],
+)
+def test_stack_teardown_finishes_as_soon_as_the_namespace_is_empty(
+    fake_clock: FakeClock, containers: list[list[str]], networks: list[list[str]]
+) -> None:
+    client = MagicMock()
+    client.container.list.side_effect = [_named(*names) for names in containers]
+    client.network.list.side_effect = [_named(*names) for names in networks]
+    stack = _stack_named("a")
+
+    _remove_stack(client, stack)
+
+    stack.remove.assert_called_once_with()
+    namespace = ("label", "com.docker.stack.namespace=a")
+    listing = call(all=True, filters=[namespace], hydrate=True)
+    assert client.container.list.call_args_list == [listing] * len(containers)
+    listing = call(filters=[namespace], hydrate=True)
+    assert client.network.list.call_args_list == [listing] * len(networks)
+    assert fake_clock.pauses == [0.25] * (len(containers) - 1)
+
+
+def test_stack_teardown_expiry_names_what_remains(fake_clock: FakeClock) -> None:
+    client = MagicMock()
+    client.container.list.return_value = _named("a_web.1")
+    client.network.list.return_value = _named("a_default")
+    started = fake_clock.now
+
+    with pytest.raises(AssertionError) as expired:
+        _remove_stack(client, _stack_named("a"), limit=1)
+
+    assert str(expired.value) == (
+        "stack a not removed after 1 seconds: "
+        "containers ['a_web.1'], networks ['a_default']"
+    )
+    assert fake_clock.now - started == 1
+
+
+def _hanging_cli(hung: list[str], finished: Path) -> DockerClient:
+    """Return a client whose CLI sleeps on one command and succeeds on the others.
+
+    The sleeping child touches `finished` if nothing kills it first.
+    """
+    code = (
+        "import pathlib, sys, time\n"
+        f"if sys.argv[1:3] == {hung!r}:\n"
+        "    time.sleep(60)\n"
+        f"    pathlib.Path({str(finished)!r}).touch()\n"
+        "elif sys.argv[1:3] == ['system', 'info']:\n"
+        """    print('{"Swarm": {"LocalNodeState": "inactive"}}')\n"""
+    )
+    return DockerClient(client_call=[sys.executable, "-c", code])
+
+
+@pytest.mark.parametrize("hung", [["stack", "remove"], ["container", "list"]])
+def test_stack_teardown_deadline_cuts_off_a_hung_docker_call(
+    tmp_path: Path, hung: list[str]
+) -> None:
+    finished = tmp_path / "finished"
+    client = _hanging_cli(hung, finished)
+
+    with pytest.raises(AssertionError, match="cut off by the deadline"):
+        _remove_stack(client, Stack(client.client_config, "a"), limit=1)
+
+    assert not finished.exists()
+
+
+def _membership(state: str | None) -> SystemInfo:
+    swarm = {} if state is None else {"Swarm": {"LocalNodeState": state}}
+    return SystemInfo.model_validate(swarm)
+
+
+def test_consecutive_swarm_fixtures_each_confirm_inactive_membership(
+    fake_clock: FakeClock,
+) -> None:
+    client = MagicMock()
+    client.system.info.side_effect = [
+        DockerException(["docker"], 1),
+        _membership("pending"),
+        _membership("inactive"),
+        _membership("inactive"),
+    ]
+
+    for _ in range(2):
+        fixture = conftest._swarm_mode(client)
+        next(fixture)
+        assert next(fixture, None) is None
+
+    assert [name for name, *_ in client.mock_calls] == [
+        "swarm.init",
+        "swarm.leave",
+        "system.info",
+        "system.info",
+        "system.info",
+        "swarm.init",
+        "swarm.leave",
+        "system.info",
+    ]
+    assert client.swarm.leave.call_args_list == [call(force=True)] * 2
+    assert fake_clock.pauses == [0.25, 0.25]
+
+
+@pytest.mark.parametrize(
+    ("status", "report"),
+    [
+        (DockerException(["docker"], 1), "state unknown, system info failed"),
+        (_membership(""), "state unknown"),
+        (_membership(None), "state unknown"),
+        (_membership("active"), "local node state 'active'"),
+    ],
+    ids=["unreachable", "no-state", "no-swarm", "active"],
+)
+def test_swarm_teardown_expiry_does_not_take_that_for_inactive(
+    fake_clock: FakeClock, status: DockerException | SystemInfo, report: str
+) -> None:
+    client = MagicMock()
+    if isinstance(status, DockerException):
+        client.system.info.side_effect = status
+    else:
+        client.system.info.return_value = status
+    fixture = conftest._swarm_mode(client, limit=1)
+    next(fixture)
+
+    with pytest.raises(AssertionError) as expired:
+        next(fixture)
+
+    assert str(expired.value).startswith(
+        f"Swarm membership not confirmed inactive after 1 seconds: {report}"
+    )
+    assert sum(fake_clock.pauses) == 1
+
+
+def test_failed_swarm_init_leaves_nothing() -> None:
+    client = MagicMock()
+    client.swarm.init.side_effect = DockerException(["docker"], 1)
+
+    with pytest.raises(DockerException):
+        next(conftest._swarm_mode(client))
+
+    client.swarm.leave.assert_not_called()
+    client.system.info.assert_not_called()
+
+
+_FAILING_BODY_SESSION = """
+from unittest.mock import MagicMock
+
+import pytest
+
+from pywhales.components.system.models import SystemInfo
+
+
+@pytest.fixture
+def docker_client(fake_clock):
+    client = MagicMock()
+    client.system.info.return_value = SystemInfo.model_validate(
+        {"Swarm": {"LocalNodeState": "__STATE__"}}
+    )
+    yield client
+    client.swarm.leave.assert_called_once_with(force=True)
+
+
+@pytest.mark.usefixtures("swarm_mode")
+def test_body():
+    raise AssertionError("body failed")
+"""
+
+
+@pytest.mark.parametrize("state", ["inactive", "active"])
+def test_swarm_teardown_keeps_a_test_body_error_primary(
+    pytester: pytest.Pytester, state: str
+) -> None:
+    pytester.makepyfile(_FAILING_BODY_SESSION.replace("__STATE__", state))
+
+    result = pytester.runpytest_inprocess("-p", "tests.conftest", "-p", "no:asyncio")
+
+    result.assert_outcomes(failed=1, errors=int(state == "active"))
+    result.stdout.fnmatch_lines(["E *AssertionError: body failed"])
+    if state == "active":
+        result.stdout.fnmatch_lines(
+            ["E *not confirmed inactive after 60 seconds: local node state 'active'"]
+        )
+
+
+@pytest.mark.parametrize("hung", [["swarm", "leave"], ["system", "info"]])
+def test_swarm_teardown_deadline_cuts_off_a_hung_docker_call(
+    tmp_path: Path, hung: list[str]
+) -> None:
+    finished = tmp_path / "finished"
+    fixture = conftest._swarm_mode(_hanging_cli(hung, finished), limit=1)
+    next(fixture)
+
+    with pytest.raises(
+        AssertionError, match="state unknown; the last call was cut off"
+    ):
+        next(fixture)
+
+    assert not finished.exists()

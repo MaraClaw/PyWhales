@@ -22,6 +22,7 @@ from scripts.fleet_harness.records import (
     Peaks,
     RunReport,
     Schedule,
+    operation_digest,
 )
 from scripts.fleet_harness.runner import run
 
@@ -1523,3 +1524,747 @@ def test_aliases_of_one_endpoint_share_the_latest_identity_through_removals() ->
         "failed",
     ]
     assert report.cleanup.attempted == () and not report.cleanup.residual
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("borrowed_first", [False, True])
+def test_ambiguous_ownership_is_rejected_in_either_order_before_the_driver(
+    borrowed_first: bool, scheduled: bool
+) -> None:
+    # Given a removable and a borrowed asset under one ID, built past validation.
+    declaration = overlap_manifest(2) if scheduled else manifest()
+    removable, borrowed = declaration.ownership.assets
+    pair = (removable, borrowed.model_copy(update={"id": removable.id}))
+    ambiguous = declaration.model_copy(
+        update={
+            "ownership": declaration.ownership.model_copy(
+                update={"assets": pair[::-1] if borrowed_first else pair}
+            )
+        }
+    )
+    recipe = overlap_plan(at(0.0, 1.0, "create")) if scheduled else plan()
+
+    # When it is run with driver, slot lookup and scheduler construction forbidden.
+    with (
+        patch(
+            "scripts.fleet_harness.runner.FakeDriver",
+            side_effect=AssertionError("preflight called adapter"),
+        ),
+        patch(
+            "scripts.fleet_harness.runner.Slots",
+            side_effect=AssertionError("preflight resolved a slot"),
+        ),
+        patch(
+            "scripts.fleet_harness.runner.Simulation",
+            side_effect=AssertionError("preflight scheduled"),
+        ),
+    ):
+        report = run(ambiguous, recipe)
+
+    # Then the order changes nothing: the run is refused with no call or asset.
+    assert report.status == "rejected" and report.reasons == ("asset_ambiguous",)
+    assert report.provider_calls == report.command_count == report.submitted == 0
+    assert report.ledger == report.cleanup.attempted == ()
+    with pytest.raises(ValidationError):
+        RunnableManifest.model_validate_json(ambiguous.model_dump_json())
+
+
+def lasting(declaration: RunnableManifest, seconds: float) -> RunnableManifest:
+    """Return the manifest with this load duration, its later bounds raised to fit."""
+    raw = json.loads(declaration.model_dump_json())
+    raw["workload"]["duration_seconds"] = seconds
+    raw["budgets"]["sustained_duration_seconds"] = seconds
+    for group, field in (
+        ("budgets", "early_stop_duration_seconds"),
+        ("authorization", "maximum_run_seconds"),
+        ("authorization", "expires_after_seconds"),
+    ):
+        raw[group][field] = max(raw[group][field], seconds)
+    return RunnableManifest.model_validate_json(json.dumps(raw))
+
+
+def fractional_manifest(seconds: float, cleanup: float) -> RunnableManifest:
+    """Return a duration manifest ending at `seconds` with this cleanup budget."""
+    raw = json.loads(lasting(duration_manifest(), seconds).model_dump_json())
+    raw["budgets"]["cleanup_timeout_seconds"] = cleanup
+    raw["ownership"]["teardown_timeout_seconds"] = cleanup
+    return RunnableManifest.model_validate_json(json.dumps(raw))
+
+
+@pytest.mark.parametrize(
+    ("arrival", "local", "phase", "duration"),
+    [
+        (0.1, 1e8, {"recovery_seconds": 0.1}, 4e8),
+        (70000000.1, 3e8, {"readiness_seconds": 0.3}, 1e9),
+        # Cut at the deadline, which the remaining time added to the clock misses.
+        (40000000.3, 1e9, {}, 200000000.1),
+    ],
+)
+def test_scheduled_run_at_a_large_offset_passes_its_own_checks(
+    arrival: float, local: float, phase: dict[str, object], duration: float
+) -> None:
+    # Given times whose float spacing exceeds the tolerance of an import.
+    step = at(arrival, local, "fault", fault="synthetic-fault-not-authority", **phase)
+
+    report = run(
+        lasting(duration_manifest(), duration), overlap_plan(step, timeout=duration)
+    )
+
+    # Then every sample starts and ends exactly at a clock reading of its receipt.
+    (receipt,) = schedule(report).receipts
+    ends = {sample.ended_at_seconds for sample in report.samples}
+    assert max(ends) == receipt.terminal_seconds == report.load_elapsed_seconds
+    assert {sample.started_at_seconds for sample in report.samples} <= ends | {arrival}
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+def test_operation_cut_at_its_deadline_times_out_exactly_there() -> None:
+    # Given a removal from 1.1 seconds, cut by a deadline that rounding just misses.
+    assert 1.1 + (5.2 - 1.1) < 5.2
+    recipe = overlap_plan(at(0.0, 0.1, "create"), at(1.1, 9.0, "remove"))
+
+    report = run(lasting(overlap_manifest(error_fraction=1.0), 5.2), recipe)
+
+    # Then it neither succeeds an instant early nor removes the resource.
+    assert receipts(report)[1] == (1.1, 1.1, 5.2, "timed_out")
+    assert generations(report.cleanup.attempted) == ["fake-1"]
+    assert report.status == "completed"
+
+
+def test_sequential_wait_cut_at_its_deadline_launches_nothing() -> None:
+    # Given a second submission whose wait outlasts the same kind of deadline.
+    recipe = sequence(at(0.0, 1.1), at(0.0, 1.0, queue_seconds=9.0))
+
+    report = run(lasting(overlap_manifest(error_fraction=1.0), 5.2), recipe)
+
+    assert (report.submitted, report.command_count) == (2, 1)
+    assert report.outcomes.timed_out == 1
+    assert report.load_elapsed_seconds == 5.2
+
+
+@pytest.mark.parametrize("cleanup", [0.0, 0.1, 7.7, 1e6, 1e9])
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize(("local", "status"), [(19.7, "completed"), (19.6, "stopped")])
+def test_load_time_is_the_clock_before_cleanup_whatever_cleanup_takes(
+    local: float, status: str, scheduled: bool, cleanup: float
+) -> None:
+    # Given a creation ending at, or short of, a fractional duration target.
+    readings: list[float] = []
+
+    class Reading(FakeDriver):
+        @override
+        def cleanup(self, plan: Plan, seconds: float) -> Cleanup:
+            readings.append(self.now)
+            return super().cleanup(plan, seconds)
+
+    step = at(0.0, local, "create") | (
+        {} if scheduled else {"arrival_seconds": None, "asset": "example-container"}
+    )
+    recipe = overlap_plan(step, timeout=30.0).model_copy(
+        update={"cleanup_seconds_per_asset": cleanup}
+    )
+
+    # When only the time that cleanup takes varies.
+    with patch("scripts.fleet_harness.runner.FakeDriver", Reading):
+        report = run(fractional_manifest(19.7, 1e9), recipe)
+
+    # Then the load endpoint is exactly the reading taken before cleanup, and the
+    # total and the measured cleanup interval still include it.
+    assert readings == [local] and report.load_elapsed_seconds == local
+    assert report.status == status
+    assert report.elapsed_seconds == local + cleanup
+    assert report.cleanup.elapsed_seconds == report.elapsed_seconds - local
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_load_time_of_a_rejected_run_is_zero(scheduled: bool) -> None:
+    recipe = overlap_plan(at(0.0), at(25.0)) if scheduled else plan()
+    declaration = overlap_manifest(2) if scheduled else manifest()
+
+    report = run(declaration, recipe.model_copy(update={"opt_in": False}))
+
+    assert report.status == "rejected"
+    assert report.load_elapsed_seconds == report.elapsed_seconds == 0.0
+    assert report.cleanup.elapsed_seconds == 0.0
+
+
+def test_load_time_after_an_early_stop_ends_with_the_drain() -> None:
+    # Given a failure at one second while a creation runs on until 3.3 seconds.
+    recipe = overlap_plan(
+        at(0.0, 1.0, outcome="failed"), at(0.0, 3.3, "create"), at(2.0)
+    ).model_copy(update={"cleanup_seconds_per_asset": 1e6})
+    raw = json.loads(overlap_manifest(2).model_dump_json())
+    raw["budgets"]["cleanup_timeout_seconds"] = 1e6
+    raw["ownership"]["teardown_timeout_seconds"] = 1e6
+
+    # When the load stops early and cleanup then takes much longer than the load.
+    report = run(RunnableManifest.model_validate_json(json.dumps(raw)), recipe)
+
+    # Then the load ends exactly where the active work drained.
+    assert report.reasons == ("failure_limit",)
+    assert report.load_elapsed_seconds == 3.3
+
+
+def sequence(*steps: dict[str, object], repetitions: int = 1) -> Plan:
+    """Return a sequential plan of `at` steps, their arrival offsets removed."""
+    recipe = overlap_plan(*(step | {"arrival_seconds": None} for step in steps))
+    return Plan.model_validate_json(
+        json.dumps(
+            json.loads(recipe.model_dump_json())
+            | {"repetitions": repetitions, "maximum_samples": 1000}
+        )
+    )
+
+
+def imported(raw: object) -> list[str]:
+    """Return the error codes of importing this report JSON; empty when it is valid."""
+    try:
+        RunReport.model_validate_json(json.dumps(raw))
+    except ValidationError as error:
+        return [item["type"] for item in error.errors()]
+    return []
+
+
+def timing_reports() -> dict[str, RunReport]:
+    """Return one valid report for each way a load can end."""
+    refused = {"opt_in": False}
+    late = overlap_plan(at(0.0), at(25.0))
+    return {
+        "sequential": run(manifest(), plan()),
+        "sequential_duration": run(duration_manifest(), duration_plan(7.0, 3)),
+        "sequential_short": run(duration_manifest(), duration_plan(7.0, 2)),
+        "sequential_asset_limit": run(
+            overlap_manifest(assets=1),
+            sequence(at(0.0, 1.0, "create"), at(0.0, 1.0, "create")),
+        ),
+        "sequential_failure": run(
+            overlap_manifest(), sequence(at(0.0, 1.5, outcome="failed"), at(0.0))
+        ),
+        "sequential_rejected": run(manifest(), plan().model_copy(update=refused)),
+        "scheduled": overlapped(),
+        "scheduled_stopped": stopped(),
+        "scheduled_short": run(overlap_manifest(), overlap_plan(at(0.0), at(3.0))),
+        # An arrival past the deadline means that the load waited for the deadline.
+        "scheduled_duration": run(overlap_manifest(), late),
+        "scheduled_no_arrival": run(overlap_manifest(), overlap_plan(at(25.0))),
+        "scheduled_duration_limit": run(
+            overlap_manifest(2, "operation_count", 2), late
+        ),
+        # A reached operation count ends the load before that arrival is looked at.
+        "scheduled_count": run(overlap_manifest(2, "operation_count", 1), late),
+        "scheduled_count_short": run(
+            overlap_manifest(2, "operation_count", 5), overlap_plan(at(0.0), at(3.0))
+        ),
+        "scheduled_rejected": run(overlap_manifest(), late.model_copy(update=refused)),
+    }
+
+
+def test_reports_of_every_load_ending_import_unchanged() -> None:
+    reports = timing_reports()
+
+    for name, report in reports.items():
+        assert RunReport.model_validate_json(report.model_dump_json()) == report, name
+
+    # The endings really differ: a load may equal, miss or never start its duration.
+    assert {
+        name: (report.status, report.load_elapsed_seconds, report.reasons)
+        for name, report in reports.items()
+        if name not in {"sequential", "scheduled"}
+    } == {
+        "sequential_duration": ("completed", 20.0, ()),
+        "sequential_short": ("stopped", 14.0, ("plan_exhausted",)),
+        "sequential_asset_limit": ("stopped", 1.0, ("asset_limit",)),
+        "sequential_failure": ("stopped", 1.5, ("failure_limit",)),
+        "sequential_rejected": ("rejected", 0.0, ("opt_in_required",)),
+        "scheduled_stopped": ("stopped", 3.0, ("failure_limit",)),
+        "scheduled_short": ("stopped", 4.0, ("plan_exhausted",)),
+        "scheduled_duration": ("completed", 20.0, ()),
+        "scheduled_no_arrival": ("completed", 20.0, ()),
+        "scheduled_duration_limit": ("stopped", 20.0, ("duration_limit",)),
+        "scheduled_count": ("completed", 1.0, ()),
+        "scheduled_count_short": ("stopped", 4.0, ("plan_exhausted",)),
+        "scheduled_rejected": ("rejected", 0.0, ("opt_in_required",)),
+    }
+
+
+@pytest.mark.parametrize("cleanup", [0.1, 1e6, 1e9, 1e16])
+def test_report_whose_load_was_derived_from_the_total_still_imports(
+    cleanup: float,
+) -> None:
+    # Given a report saved before the load time was read from the clock directly.
+    recipe = overlap_plan(at(0.0, 19.7, "create"), timeout=30.0).model_copy(
+        update={"cleanup_seconds_per_asset": cleanup}
+    )
+    raw = json.loads(run(fractional_manifest(19.7, 1e16), recipe).model_dump_json())
+    raw["load_elapsed_seconds"] = (
+        raw["elapsed_seconds"] - raw["cleanup"]["elapsed_seconds"]
+    )
+
+    # Then its rounding, at the scale of the total, isn't taken for a contradiction.
+    assert imported(raw) == []
+
+
+def test_long_cleanup_does_not_hide_an_edited_load_time() -> None:
+    # Given a cleanup so long that the total can't resolve single seconds.
+    recipe = overlap_plan(at(0.0, 19.7, "create"), timeout=30.0).model_copy(
+        update={"cleanup_seconds_per_asset": 1e16}
+    )
+    raw = json.loads(run(fractional_manifest(19.7, 1e16), recipe).model_dump_json())
+    assert raw["load_elapsed_seconds"] == 19.7
+
+    raw["load_elapsed_seconds"] = 18.5
+
+    assert imported(raw) == ["elapsed_times"]
+
+
+@pytest.mark.parametrize("boundary", range(4))
+@pytest.mark.parametrize(
+    "field",
+    [
+        "recorded",
+        "unavailable",
+        "values_seconds",
+        "p50_seconds",
+        "p95_seconds",
+        "maximum_seconds",
+    ],
+)
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_report_rejects_a_distribution_its_samples_do_not_give(
+    scheduled: bool, field: str, boundary: int
+) -> None:
+    # Given a failure, an unmeasured readiness and, without faults, an empty recovery.
+    raw = json.loads((stopped() if scheduled else mixed()).model_dump_json())
+    summary = raw["distributions"][boundary]
+
+    # When one summary value of one boundary is altered.
+    match field:
+        case "recorded" | "unavailable":
+            summary[field] += 1
+        case "values_seconds":
+            summary[field] = [*summary[field], 9.0]
+        case _:
+            summary[field] = 0.125 if summary[field] is None else summary[field] + 0.125
+
+    # Then the import names the contradiction.
+    assert imported(raw) == ["distribution_samples"]
+
+
+def mixed() -> RunReport:
+    """Return a sequential run with a failure, a null readiness and no fault."""
+    return run(
+        overlap_manifest(error_fraction=1.0),
+        sequence(
+            at(0.0, 3.0),
+            at(0.0, 2.0, outcome="failed", readiness_seconds=1.0),
+            at(0.0, 1.0, readiness_seconds=0.5),
+        ),
+    )
+
+
+@pytest.mark.parametrize("change", ["unsorted", "successes", "missing", "swapped"])
+def test_report_rejects_distributions_that_break_the_summary_rules(change: str) -> None:
+    raw = json.loads(mixed().model_dump_json())
+    summaries = raw["distributions"]
+    local = summaries[1]
+    assert local["values_seconds"] == [1.0, 2.0, 3.0]
+    match change:
+        case "unsorted":
+            local["values_seconds"] = [3.0, 2.0, 1.0]
+        case "successes":
+            local.update(recorded=2, values_seconds=[1.0, 3.0], p50_seconds=1.0)
+        case "missing":
+            del summaries[3]
+        case _:
+            summaries[0], summaries[1] = summaries[1], summaries[0]
+
+    assert imported(raw) == ["distribution_samples"]
+
+
+@pytest.mark.parametrize("offset", [-0.25, 0.25])
+@pytest.mark.parametrize(
+    "path",
+    [("load_elapsed_seconds",), ("elapsed_seconds",), ("cleanup", "elapsed_seconds")],
+)
+def test_report_rejects_an_elapsed_time_its_samples_do_not_give(
+    path: tuple[str, ...], offset: float
+) -> None:
+    # Given every kind of ending, each with one elapsed time altered.
+    for name, report in timing_reports().items():
+        raw = json.loads(report.model_dump_json())
+        target = raw if len(path) == 1 else raw[path[0]]
+        target[path[-1]] += offset
+        if target[path[-1]] < 0:
+            continue
+
+        # Then no ending hides it, whether the load overlapped, stopped or never ran.
+        assert imported(raw) == ["elapsed_times"], name
+
+
+def test_report_rejects_load_and_total_moved_together() -> None:
+    # Given a load and total that agree with each other but not with the samples.
+    for name, report in timing_reports().items():
+        for offset in (-0.25, 0.25):
+            raw = json.loads(report.model_dump_json())
+            raw["load_elapsed_seconds"] += offset
+            raw["elapsed_seconds"] += offset
+            if raw["load_elapsed_seconds"] >= 0:
+                assert imported(raw) == ["elapsed_times"], (name, offset)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "outside_window",
+        "interval",
+        "reversed",
+        "overlap",
+        "gap",
+        "finished_early",
+        "duration_limit",
+        "rejected_samples",
+    ],
+)
+def test_report_rejects_sequential_times_that_contradict_each_other(
+    change: str,
+) -> None:
+    # Given three sequential inspections; the first has no readiness observation.
+    raw = json.loads(mixed().model_dump_json())
+    samples = raw["samples"]
+    assert [sample["submission"] for sample in samples] == [1, 1, 1, 2, 2, 2, 3, 3, 3]
+    match change:
+        case "outside_window":
+            # The last CLI interval keeps its length but leaves the load window.
+            samples[7].update(started_at_seconds=18.0, ended_at_seconds=19.0)
+        case "interval":
+            samples[4]["ended_at_seconds"] += 0.25
+        case "reversed":
+            assert samples[2]["seconds"] is None
+            samples[2]["started_at_seconds"] = samples[2]["ended_at_seconds"] + 0.25
+        case "overlap" | "gap":
+            # The last submission moves as a whole, and so does the reported load.
+            offset = -0.25 if change == "overlap" else 0.25
+            for sample in samples[6:]:
+                sample["started_at_seconds"] += offset
+                sample["ended_at_seconds"] += offset
+            raw["load_elapsed_seconds"] += offset
+            raw["elapsed_seconds"] += offset
+        case "finished_early":
+            # A duration run that ended at 7.5 of 20 seconds can't have completed.
+            raw.update(status="completed", reasons=[])
+        case "duration_limit":
+            raw["reasons"] = ["duration_limit"]
+        case _:
+            raw.update(status="rejected", reasons=["opt_in_required"])
+
+    assert imported(raw) == ["elapsed_times"]
+
+
+def faulted() -> RunReport:
+    """Return a run whose first fault recovers and whose second never reports it."""
+    raw = json.loads(plan().model_dump_json())
+    fault = raw["steps"][-1] | {"local_seconds": 1.0}
+    raw.update(
+        maximum_samples=20,
+        steps=[
+            fault | {"readiness_seconds": 0.5, "recovery_seconds": 0.75},
+            fault | {"readiness_seconds": None, "recovery_seconds": None},
+            fault | {"readiness_seconds": 0.5, "recovery_seconds": None},
+        ],
+    )
+    return run(manifest(), Plan.model_validate_json(json.dumps(raw)))
+
+
+@pytest.mark.parametrize("offset", [-0.25, 0.25])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ("seconds",),
+        ("started_at_seconds",),
+        ("ended_at_seconds",),
+        ("started_at_seconds", "ended_at_seconds"),
+    ],
+)
+def test_report_rejects_any_sample_time_that_moves_on_its_own(
+    fields: tuple[str, ...], offset: float
+) -> None:
+    # Given every boundary, measured and unavailable, of overlapping or serial runs.
+    reports = timing_reports() | {"mixed": mixed(), "faulted": faulted()}
+    assert {
+        (sample.boundary, sample.seconds is None)
+        for sample in reports["faulted"].samples
+    } >= {("readiness", True), ("recovery", True), ("recovery", False)}
+
+    # When one duration, edge or whole interval of one sample moves.
+    moved = 0
+    for name, report in reports.items():
+        for index in range(len(report.samples)):
+            raw = json.loads(report.model_dump_json())
+            sample = raw["samples"][index]
+            if any(sample[field] is None for field in fields) or any(
+                sample[field] + offset < 0 for field in fields
+            ):
+                continue
+            for field in fields:
+                sample[field] += offset
+            moved += 1
+
+            # Then the rest of its submission still tells that it moved.
+            assert len(codes := imported(raw)) == 1, (name, index)
+            assert codes[0] in {
+                "distribution_samples",
+                "elapsed_times",
+                "schedule_times",
+            }, (name, index)
+    assert moved > 10
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "reasons"),
+    [
+        # The load reached its duration, by working or by waiting for an arrival.
+        ("sequential_duration", "stopped", ["plan_exhausted"]),
+        ("scheduled_duration", "stopped", ["plan_exhausted"]),
+        # It submitted its one operation, or two of five.
+        ("scheduled_count", "stopped", ["plan_exhausted"]),
+        ("scheduled_count_short", "completed", []),
+        # A script only counts as exhausted when nothing else stopped the load.
+        ("scheduled_short", "stopped", ["failure_limit", "plan_exhausted"]),
+    ],
+)
+def test_report_rejects_an_ending_that_its_load_contradicts(
+    name: str, status: str, reasons: list[str]
+) -> None:
+    raw = json.loads(timing_reports()[name].model_dump_json())
+
+    raw.update(status=status, reasons=reasons)
+
+    assert imported(raw) == ["elapsed_times"]
+
+
+def reused(cleanup: float = 0.1, fail: bool = False) -> RunReport:
+    """Return a run that acquired one slot three times and removed the second.
+
+    `fake-1` and `fake-4` are live when cleanup starts; `fake-2` is stale.
+    """
+    recipe = sequence(
+        at(0.0, 1.0, "create"),
+        at(0.0, 1.0, "create"),
+        at(0.0, 1.0, "remove"),
+        at(0.0, 1.0, "create"),
+    ).model_copy(
+        update={
+            "cleanup_seconds_per_asset": cleanup,
+            "cleanup_fail_assets": ("example-container",) if fail else (),
+        }
+    )
+    return run(overlap_manifest(1, "operation_count", 4, assets=3), recipe)
+
+
+def generations(resources: tuple[OwnedResource, ...]) -> list[str]:
+    """Return the identity of each resource, in order."""
+    return [resource.identity for resource in resources]
+
+
+@pytest.mark.parametrize(
+    ("report", "attempted", "removed", "residual", "timed_out"),
+    [
+        (reused(), ["fake-4", "fake-1"], ["fake-4", "fake-1"], [], False),
+        (reused(fail=True), ["fake-4", "fake-1"], [], ["fake-1", "fake-4"], False),
+        # The budget runs out during the second removal, or right after the first.
+        (reused(3.0), ["fake-4", "fake-1"], ["fake-4"], ["fake-1"], True),
+        (reused(5.0), ["fake-4"], ["fake-4"], ["fake-1"], True),
+        (reused(6.0), ["fake-4"], [], ["fake-1", "fake-4"], True),
+        (stopped(), ["fake-2"], ["fake-2"], [], False),
+        (overlapped(), [], [], [], False),
+    ],
+    ids=["full", "failed", "clipped", "unattempted", "none", "stopped", "empty"],
+)
+def test_valid_cleanup_receipts_round_trip(
+    report: RunReport,
+    attempted: list[str],
+    removed: list[str],
+    residual: list[str],
+    timed_out: bool,
+) -> None:
+    # Given a full, failed, partial or empty cleanup of a reused slot.
+    cleanup = report.cleanup
+    assert generations(cleanup.attempted) == attempted
+    assert generations(cleanup.removed) == removed
+    assert generations(cleanup.residual) == residual
+    assert cleanup.timed_out is timed_out
+
+    # Then it imports unchanged, with one provider call for each attempt.
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+    assert report.provider_calls == report.command_count + len(attempted)
+
+
+@pytest.mark.parametrize("entry", ["attempted", "removed", "residual", "ledger"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("endpoint", "other-daemon"),
+        ("namespace", "other-run"),
+        ("marker", "other-marker"),
+        ("kind", "volume"),
+        ("slot", "other-slot"),
+        ("identity", "fake-3"),
+    ],
+)
+def test_report_rejects_a_cleanup_owner_field_the_ledger_does_not_have(
+    entry: str, field: str, value: str
+) -> None:
+    # Given a partial cleanup with one attempt removed and one left behind.
+    raw = json.loads(reused(3.0).model_dump_json())
+    rows = raw["ledger"] if entry == "ledger" else raw["cleanup"][entry]
+
+    # When one owner field of one entry changes and every count stays the same.
+    # In the ledger it is the generation that the workload itself removed.
+    rows[1 if entry == "ledger" else 0][field] = value
+
+    assert imported(raw) == ["cleanup_receipts"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "stale_attempt",
+        "stale_residual",
+        "repeated_attempt",
+        "repeated_removal",
+        "unattempted_removal",
+        "removed_and_residual",
+        "oldest_first",
+        "residual_dropped",
+        "residual_reordered",
+        "not_timed_out",
+        "timed_out_when_empty",
+        "residual_reason",
+        "unearned_removal",
+        "ledger_reordered",
+        "ledger_extended",
+    ],
+)
+def test_report_rejects_cleanup_receipts_that_contradict_the_inventory(
+    change: str,
+) -> None:
+    # Given one valid cleanup per contradiction; provider calls always still add up.
+    base = {
+        "repeated_removal": reused(),
+        "oldest_first": reused(),
+        "timed_out_when_empty": reused(),
+        "unattempted_removal": reused(5.0),
+        "not_timed_out": reused(5.0),
+        "residual_reordered": reused(fail=True),
+    }.get(change, reused(3.0))
+    raw = json.loads(base.model_dump_json())
+    cleanup, ledger = raw["cleanup"], raw["ledger"]
+    first, stale, last = ledger
+    match change:
+        case "stale_attempt":
+            cleanup["attempted"] = [last, stale]
+        case "stale_residual":
+            cleanup["residual"] = [stale]
+        case "repeated_attempt":
+            cleanup["attempted"] = [last, last]
+        case "repeated_removal":
+            cleanup["removed"] = [last, last]
+        case "unattempted_removal":
+            cleanup.update(removed=[last, first], residual=[], timed_out=False)
+            raw.update(status="completed", reasons=[])
+        case "removed_and_residual":
+            cleanup["residual"] = [first, last]
+        case "oldest_first":
+            cleanup.update(attempted=[first, last], removed=[first, last])
+        case "residual_dropped":
+            cleanup.update(residual=[], timed_out=False)
+            raw.update(status="completed", reasons=[])
+        case "residual_reordered":
+            cleanup["residual"] = [last, first]
+        case "not_timed_out":
+            cleanup["timed_out"] = False
+        case "timed_out_when_empty":
+            cleanup["timed_out"] = True
+        case "residual_reason":
+            raw.update(status="completed", reasons=[])
+        case "unearned_removal":
+            # The workload's own removal is relabelled as a failure.
+            for sample in raw["samples"]:
+                if sample["submission"] == 3:
+                    sample.update(outcome="failed", reason="operation_failed")
+            raw["outcomes"].update(succeeded=3, failed=1)
+        case "ledger_reordered":
+            ledger[0], ledger[1] = ledger[1], ledger[0]
+        case _:
+            ledger.append(last | {"identity": "fake-5"})
+
+    assert imported(raw) == ["cleanup_receipts"]
+
+
+def test_overlapping_removal_receipts_follow_the_generation_live_at_admission() -> None:
+    # Given a removal admitted while the first generation was the latest, and a
+    # second generation created before that removal took effect.
+    report = run(
+        overlap_manifest(2, "operation_count", 3),
+        overlap_plan(
+            at(0.0, 1.0, "create"), at(1.0, 2.0, "remove"), at(1.5, 1.0, "create")
+        ),
+    )
+    first, second = report.ledger
+
+    # Then cleanup removes the second one, and a receipt naming the first is stale.
+    assert report.cleanup.attempted == report.cleanup.removed == (second,)
+    raw = json.loads(report.model_dump_json())
+    assert imported(raw) == []
+    raw["cleanup"].update(
+        attempted=[json.loads(first.model_dump_json())],
+        removed=[json.loads(first.model_dump_json())],
+    )
+    assert imported(raw) == ["cleanup_receipts"]
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+def test_instant_removals_of_one_slot_import_under_every_concurrency(
+    limit: int,
+) -> None:
+    # Given two live generations, then removals and a creation in one instant.
+    report = run(
+        overlap_manifest(limit, error_fraction=1.0, assets=3),
+        overlap_plan(
+            at(0.0, 0.0, "create"),
+            at(0.5, 0.0, "create"),
+            at(1.0, 0.0, "remove"),
+            at(1.0, 0.0, "remove"),
+            at(1.0, 0.0, "create"),
+            at(1.0, 0.5, "remove"),
+        ),
+    )
+
+    # Then the outcome depends on what was admitted together, and always imports.
+    outcomes = [row[3] for row in receipts(report)]
+    assert outcomes[2] == "succeeded"
+    assert outcomes[3] == ("succeeded" if limit == 1 else "failed")
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
+
+
+def test_report_without_steps_for_its_submissions_is_rejected() -> None:
+    raw = json.loads(run(manifest(), plan()).model_dump_json())
+    raw.update(steps=[], operation_digest=operation_digest(()))
+
+    assert imported(raw) == ["cleanup_receipts"]
+
+
+def test_scripted_cancellation_that_stops_the_load_is_reported() -> None:
+    # Given an operation that is launched, ends cancelled and so stops the load.
+    report = run(
+        overlap_manifest(1), overlap_plan(at(0.0, 1.0, outcome="cancelled"), at(0.5))
+    )
+
+    # Then the waiter is cancelled at that instant and the report still validates.
+    assert report.reasons == ("failure_limit",)
+    assert receipts(report) == [
+        (0.0, 0.0, 1.0, "cancelled"),
+        (0.5, None, 1.0, "cancelled"),
+    ]
+    assert RunReport.model_validate_json(report.model_dump_json()) == report

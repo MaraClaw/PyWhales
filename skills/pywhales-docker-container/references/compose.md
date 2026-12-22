@@ -65,6 +65,19 @@ with client.compose.logs(["app"], tail="20", stream=True) as logs:
         print(source, chunk.decode(errors="replace"), end="")
 ```
 
+`source` names the pipe of the local CLI, and `compose logs` writes container
+stdout and stderr both to its own stdout. Every container line therefore arrives
+as `"stdout"`, so don't look for service errors by checking for `"stderr"`. When
+the channel matters, stream each container's own logs, which keep the two apart
+unless the service has a TTY:
+
+```python
+for container in client.compose.ps(["app"], all=True):
+    with client.container.logs(container, tail=20, stream=True) as logs:
+        for source, chunk in logs:
+            print(source, chunk.decode(errors="replace"), end="")
+```
+
 Guard a possible `None` before using optional streams in a `with` block. The
 typed return annotations don't change existing empty-selection behavior.
 
