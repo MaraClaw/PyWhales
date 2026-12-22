@@ -112,8 +112,9 @@ Filenames in this section are relative to `pywhales/`.
   Don't run host CI provisioning scripts to fix workstation access. `swarm_mode` initializes Swarm with fixed advertise address
   `172.31.155.129` and force-leaves during teardown, only after a successful init.
 - Registry fixtures wait up to 30 seconds for `/v2/` to answer 401 with a Basic challenge before any login, retrying only refused or
-  dropped connections. `swarm_mode` waits up to 60 seconds for the node to report `inactive`. Both waits run through
-  `conftest.wait_until`, Docker calls included; test them with the `fake_clock` fixture instead of sleeping.
+  dropped connections. `swarm_mode` and the stack-test teardown each wait up to 60 seconds through `conftest.wait_until`, Docker calls
+  included, for the node to report `inactive` or for the stack's containers and networks to disappear. Register stack teardown right
+  after a successful deploy, and test these waits with the `fake_clock` fixture instead of sleeping.
 - Integration tests include daemon-wide pruning in `pywhales/components/test_system.py` and builder-cache pruning in the Buildx suite.
   Pydantic 2 deprecation warnings are errors; component-specific collection and shared-state hazards are in the linked selection guide.
 - Documentation `pywhales/conftest.py::daemon` mocks `docs.docs_utils.docker` and `DockerClient` (named resources, inventory/name
