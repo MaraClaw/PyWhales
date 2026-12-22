@@ -2,14 +2,16 @@
 
 import hashlib
 import json
+import math
 import os
+import random
 import socket
 import subprocess
 import sys
 from collections.abc import Iterable
 from itertools import product
 from pathlib import Path
-from typing import Final, Literal, assert_never
+from typing import Final, Literal, assert_never, override
 from unittest.mock import patch
 
 import pytest
@@ -1334,3 +1336,120 @@ def test_worst_case_queue_records_are_attained_and_never_exceeded() -> None:
         retained = len(receipt.attempts or ()) + len(receipt.backoffs or ())
         assert retained <= step.queue_records
     assert sum(step.queue_records for step in recipe.steps) == 7
+
+
+def doubled(initial: float, cap: float, attempt: int) -> float:
+    """Return the capped delay by doubling once per expired attempt, up to the cap."""
+    delay = initial
+    for _ in range(attempt - 1):
+        if delay >= cap - delay:
+            return cap
+        delay *= 2
+    return delay
+
+
+@pytest.mark.parametrize("jitter", [None, RetryJitter(seed=11, fraction=0.75)])
+def test_delay_equals_bounded_doubling_for_subnormal_near_cap_and_late_attempts(
+    jitter: RetryJitter | None,
+) -> None:
+    # Given delays across the whole float range, subnormal ones included, and caps on,
+    # one step below and one step above a power-of-two multiple, or unrelated to it.
+    rng = random.Random(35)
+    smallest, largest = math.ulp(0.0), sys.float_info.max
+    pairs = [(smallest, smallest), (smallest, largest), (largest, largest)]
+    for _ in range(300):
+        initial = math.ldexp(rng.uniform(0.5, 1.0), rng.randrange(-1073, 1000))
+        multiple = math.ldexp(initial, rng.randrange(20))
+        pairs += [
+            (initial, multiple),
+            (initial, max(initial, math.nextafter(multiple, 0.0))),
+            (initial, math.nextafter(multiple, math.inf)),
+            (initial, max(initial, rng.uniform(0.5, 1.0) * largest)),
+        ]
+
+    for initial, cap in pairs:
+        policy = QueueRetryExponential(
+            initial_seconds=initial, max_seconds=cap, jitter=jitter
+        )
+        reached = math.frexp(cap)[1] - math.frexp(initial)[1]
+        for attempt in {1, 2, 3, max(1, reached), reached + 1, reached + 2, 10**15}:
+            # When a delay is computed, then it is exactly the doubled one, and the
+            # declared jitter only ever lowers the capped value.
+            expected = doubled(initial, cap, attempt)
+            if jitter is not None:
+                unit = jitter_unit(11, 3, attempt)
+                expected = expected * (1 - 0.75 * unit) or expected
+            assert policy.delay(attempt, 3) == expected
+    assert QueueRetryExponential(initial_seconds=1.0, max_seconds=9.0).delay(
+        10**400
+    ) == pytest.approx(9.0, abs=0)
+
+
+def test_late_attempts_do_no_more_arithmetic_than_the_first() -> None:
+    # Given the widest finite range, 2,098 doublings, in floats that count their use.
+    class Counting(float):
+        touched = 0
+
+        def counted(self, value: float) -> Counting:
+            Counting.touched += 1
+            return Counting(value)
+
+        @override
+        def __mul__(self, other: float) -> Counting:
+            return self.counted(float(self) * other)
+
+        @override
+        def __add__(self, other: float) -> Counting:
+            return self.counted(float(self) + other)
+
+        @override
+        def __sub__(self, other: float) -> Counting:
+            return self.counted(float(self) - other)
+
+        @override
+        def __ge__(self, other: float) -> bool:
+            Counting.touched += 1
+            return float(self) >= other
+
+        @override
+        def __gt__(self, other: float) -> bool:
+            Counting.touched += 1
+            return float(self) > other
+
+    policy = QueueRetryExponential.model_construct(
+        initial_seconds=Counting(math.ulp(0.0)),
+        max_seconds=Counting(sys.float_info.max),
+        jitter=None,
+    )
+
+    # When the attempts just before, at and long after the cap are asked repeatedly.
+    work: list[int] = []
+    for attempt in (1, 1000, 2098, 2099, 2100, 10**12) * 3:
+        Counting.touched = 0
+        assert policy.delay(attempt) == doubled(
+            math.ulp(0.0), sys.float_info.max, attempt
+        )
+        work.append(Counting.touched)
+
+    # Then no attempt repeats the doublings before it.
+    assert max(work) <= 4
+
+
+def test_long_capped_history_matches_the_reference_and_still_validates() -> None:
+    # Given a waiter whose sixty retries reach a one-second cap at the fourth.
+    policy = {
+        "queue_lease_seconds": 0.0625,
+        "max_queue_attempts": 60,
+        "queue_retry_exponential": {"initial_seconds": 0.125, "max_seconds": 1.0},
+    }
+    report = run(
+        overlap_manifest(1, error_fraction=1.0),
+        overlap_plan(at(0.0, 0.5), at(0.0, 20.0), at(0.0) | policy, timeout=20.0),
+    )
+
+    # Then each recorded wait is the reference delay, and the import accepts them.
+    row = schedule(report).receipts[2]
+    assert row.backoffs is not None and len(row.backoffs) > 15
+    waits = [b.ended_seconds - b.started_seconds for b in row.backoffs[:-1]]
+    assert waits == [doubled(0.125, 1.0, n) for n in range(1, len(waits) + 1)]
+    assert RunReport.model_validate_json(report.model_dump_json()) == report
