@@ -1716,6 +1716,79 @@ def sequence(*steps: dict[str, object], repetitions: int = 1) -> Plan:
     )
 
 
+def imported(raw: object) -> list[str]:
+    """Return the error codes of importing this report JSON; empty when it is valid."""
+    try:
+        RunReport.model_validate_json(json.dumps(raw))
+    except ValidationError as error:
+        return [item["type"] for item in error.errors()]
+    return []
+
+
+@pytest.mark.parametrize("boundary", range(4))
+@pytest.mark.parametrize(
+    "field",
+    [
+        "recorded",
+        "unavailable",
+        "values_seconds",
+        "p50_seconds",
+        "p95_seconds",
+        "maximum_seconds",
+    ],
+)
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_report_rejects_a_distribution_its_samples_do_not_give(
+    scheduled: bool, field: str, boundary: int
+) -> None:
+    # Given a failure, an unmeasured readiness and, without faults, an empty recovery.
+    raw = json.loads((stopped() if scheduled else mixed()).model_dump_json())
+    summary = raw["distributions"][boundary]
+
+    # When one summary value of one boundary is altered.
+    match field:
+        case "recorded" | "unavailable":
+            summary[field] += 1
+        case "values_seconds":
+            summary[field] = [*summary[field], 9.0]
+        case _:
+            summary[field] = 0.125 if summary[field] is None else summary[field] + 0.125
+
+    # Then the import names the contradiction.
+    assert imported(raw) == ["distribution_samples"]
+
+
+def mixed() -> RunReport:
+    """Return a sequential run with a failure, a null readiness and no fault."""
+    return run(
+        overlap_manifest(error_fraction=1.0),
+        sequence(
+            at(0.0, 3.0),
+            at(0.0, 2.0, outcome="failed", readiness_seconds=1.0),
+            at(0.0, 1.0, readiness_seconds=0.5),
+        ),
+    )
+
+
+@pytest.mark.parametrize("change", ["unsorted", "successes", "missing", "swapped"])
+def test_report_rejects_distributions_that_break_the_summary_rules(change: str) -> None:
+    raw = json.loads(mixed().model_dump_json())
+    summaries = raw["distributions"]
+    local = summaries[1]
+    assert local["values_seconds"] == [1.0, 2.0, 3.0]
+    match change:
+        case "unsorted":
+            local["values_seconds"] = [3.0, 2.0, 1.0]
+        case "successes":
+            local.update(recorded=2, values_seconds=[1.0, 3.0], p50_seconds=1.0)
+        case "missing":
+            del summaries[3]
+        case _:
+            summaries[0], summaries[1] = summaries[1], summaries[0]
+
+    assert imported(raw) == ["distribution_samples"]
+
+
 def generations(resources: tuple[OwnedResource, ...]) -> list[str]:
     """Return the identity of each resource, in order."""
     return [resource.identity for resource in resources]

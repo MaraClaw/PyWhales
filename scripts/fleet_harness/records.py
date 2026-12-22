@@ -374,6 +374,13 @@ class RunReport(Contract):
             raise PydanticCustomError("operation_digest", "operation_digest")
         return self
 
+    @model_validator(mode="after")
+    def coherent_measurements(self) -> Self:
+        """Reject summaries that the retained samples do not give."""
+        if self.distributions != summarize(self.samples):
+            raise PydanticCustomError("distribution_samples", "distribution_samples")
+        return self
+
 
 @dataclass(frozen=True, slots=True)
 class Load:
