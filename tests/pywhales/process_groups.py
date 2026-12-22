@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from types import TracebackType
 from typing import Self
 
+from tests.pywhales.stand_ins import RESCUE_AFTER
+
 BOUNDED_WAIT = 5.0
 
 
@@ -20,9 +22,12 @@ def holder(tail: str, *, holds_output: bool = True) -> str:
 
     The code reads the release and status descriptors from ``sys.argv[1:3]``.
     The grandchild writes ``R`` to status, waits for a byte or EOF on release,
-    then writes ``D`` and exits. The CLI runs ``tail``, with ``os``,
-    ``signal`` and ``sys`` imported, only after the grandchild wrote ``R``
-    and the CLI closed its own copies of both descriptors.
+    then writes ``D`` and exits. If neither comes within ``RESCUE_AFTER`` seconds
+    it writes ``X`` instead, so a runtime that missed it can't hang the test and
+    its late exit can't pass for a termination. The CLI runs ``tail``, with
+    ``os``, ``signal`` and ``sys`` imported, only after the grandchild wrote
+    ``R`` and the CLI closed its own copies of both descriptors. Wrap a tail that
+    waits forever in ``stand_ins.rescued()``.
 
     Args:
         tail: Code the CLI runs afterwards, such as ``"signal.pause()\\n"``.
@@ -32,15 +37,15 @@ def holder(tail: str, *, holds_output: bool = True) -> str:
         Source for ``python -c``.
     """
     return (
-        "import os, signal, sys\n"
+        "import os, select, signal, sys\n"
         "release, status = map(int, sys.argv[1:3])\n"
         "ready, started = os.pipe()\n"
         "if os.fork() == 0:\n"
         + ("" if holds_output else "    os.close(1)\n    os.close(2)\n")
         + "    os.write(status, b'R')\n"
         "    os.write(started, b'R')\n"
-        "    os.read(release, 1)\n"
-        "    os.write(status, b'D')\n"
+        f"    released = select.select([release], [], [], {RESCUE_AFTER!r})[0]\n"
+        "    os.write(status, b'D' if released else b'X')\n"
         "    os._exit(0)\n"
         "os.read(ready, 1)\n"
         "os.close(release)\n"
