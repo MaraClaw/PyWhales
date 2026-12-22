@@ -334,6 +334,13 @@ class RunReport(Contract):
             raise PydanticCustomError(code, code)
         return self
 
+    @model_validator(mode="after")
+    def coherent_operations(self) -> Self:
+        """Reject steps edited apart from their digest, or a digest on its own."""
+        if self.operation_digest != operation_digest(self.steps):
+            raise PydanticCustomError("operation_digest", "operation_digest")
+        return self
+
 
 @dataclass(frozen=True, slots=True)
 class Load:
