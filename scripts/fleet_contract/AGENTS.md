@@ -9,12 +9,12 @@ This guide maps edits; `../AGENTS.md` covers the surrounding contributor tooling
 | --- | --- |
 | `common.py` | Strict frozen `Contract`, finite primitives, `Pending` and owned `Decision` references |
 | `workload.py` | Workload distributions, operation mix, termination, and measurement declarations |
-| `platform.py` | Endpoint aliases, topology, and asset ownership validators |
+| `platform.py` | Endpoint aliases, topology (pool overlap by one sorted scan per family; keep the declared order, which binding digests cover), and asset ownership validators (`Ownership.unambiguous` is shared with the harness preflight) |
 | `safety.py` | Budget, early-stop, and authorization declarations |
 | `manifest.py` | Cross-group coherence and resolved runnable-state gate |
 | `support.py` | Exact-version applicability, support promotion, and matrix decisions |
 | `results.py` | Outcome populations, required sample `submission` links, sample reasons, and result-local consistency |
-| `assessment.py` | Measurement accounting, per-submission outcome reconciliation, distributions, and numerical budget assessment |
+| `assessment.py` | Measurement accounting, per-submission outcome reconciliation, distributions with exact decimal `nearest_rank`, and numerical budget assessment |
 | `report.py` | `Evidence` binding and completeness classification, separate from qualification |
 | `__main__.py` | `SafeParser`, explicit-file loading, schema export, and closed error rendering |
 
@@ -22,7 +22,7 @@ This guide maps edits; `../AGENTS.md` covers the surrounding contributor tooling
 
 - Schema version 1 forbids extension keys and coercion. Keep finite bounds and frozen models;
   changes to accepted meaning need a schema-version review, not just a regenerated schema.
-  The README records why the required sample `submission` link kept version 1.
+  The README records why the required sample `submission` link and unique asset IDs kept version 1.
 - JSON Schema doesn't encode cross-field validators. Keep Python validation authoritative;
   add local checks to their owning model and cross-group checks to `Manifest.coherent`.
 - `Pending` markers aren't defaults. Preserve the exact owned decision/path checks in
